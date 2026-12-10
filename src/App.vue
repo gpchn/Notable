@@ -293,11 +293,6 @@ function onKeydown(e) {
   if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
     e.preventDefault()
     sidebarOpen.value = !sidebarOpen.value
-    return
-  }
-  if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'j') {
-    e.preventDefault()
-    setView('ai')
   }
 }
 
