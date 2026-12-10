@@ -685,8 +685,7 @@ input, textarea, select,
 .ai-input {
   display: flex;
   gap: 0;
-  padding: 12px;
-  border-top: 1px solid var(--border);
+  padding: 0;
   align-items: flex-end;
 }
 .send-btn {
