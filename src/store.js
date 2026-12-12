@@ -2,7 +2,7 @@ import { reactive, watch } from 'vue'
 import * as api from './lib/api'
 import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge'
 import { topLevelIds } from './lib/selection'
-import { alertDialog, saveChoiceDialog } from './dialog'
+import { alertDialog, confirmDialog, saveChoiceDialog } from './dialog'
 
 export const state = reactive({
   flat: [],
@@ -19,6 +19,9 @@ export const state = reactive({
   selectedIds: [],
   renamingId: null,
   renameDraft: '',
+  renamingColumnId: null,
+  renamingColumnSurface: '',
+  renameColumnDraft: '',
   boards: [],
   boardId: null,
   boardData: null,
@@ -180,13 +183,15 @@ export async function newNote(parentId = null) {
 }
 
 export async function persistNote(p) {
-  await api.updateNote(p.id, p.title, p.content)
+  const content = p.content && !p.content.endsWith('\n') ? `${p.content}\n` : p.content
+  await api.updateNote(p.id, p.title, content)
   const meta = state.flat.find((x) => x.id === p.id)
   if (meta && meta.title !== p.title) {
     meta.title = p.title
     state.tree = buildTree(state.flat)
   }
   syncCardTitle(p.id, p.title)
+  return content
 }
 
 export async function renameNote(id, title) {
@@ -228,6 +233,93 @@ export async function removeNotes(ids) {
   }
   await refreshTree()
   return true
+}
+
+async function deleteNotesOfCards(cards) {
+  const ids = [...new Set(cards.map((c) => c.note_id))]
+  if (!ids.length) return true
+  if (!(await flushPending())) return false
+  for (const noteId of topLevelIds(state.flat, ids)) {
+    await api.deleteNote(noteId)
+  }
+  return true
+}
+
+export async function createBoardNote(columnId) {
+  const id = await api.createBoardNote(columnId)
+  await refreshBoards()
+  if (state.boardId) await loadBoard(state.boardId)
+  await refreshTree()
+  await openNote(id, true)
+  return id
+}
+
+export async function removeBoardColumn(id) {
+  const ok = await confirmDialog({
+    title: '删除列',
+    message: '列里的卡片和笔记会一起移入回收站。',
+    confirmText: '删除',
+    danger: true
+  })
+  if (!ok) return
+  let cards = []
+  for (const data of Object.values(state.boardDetails)) {
+    if (data.columns.some((c) => c.id === id)) {
+      cards = data.cards.filter((c) => c.column_id === id)
+      break
+    }
+  }
+  try {
+    if (!(await deleteNotesOfCards(cards))) return
+    await api.deleteColumn(id)
+  } catch (e) {
+    await alertDialog({ title: '删除列失败', message: String(e) })
+    await refreshTree()
+    return
+  }
+  await refreshBoards()
+  if (state.boardId) await loadBoard(state.boardId)
+  await refreshTree()
+}
+
+export async function saveColumnName(col, name) {
+  const trimmed = name.trim()
+  if (!trimmed || trimmed === col.name) return
+  await api.renameColumn(col.id, trimmed)
+  await refreshBoards()
+  if (state.boardId) await loadBoard(state.boardId)
+}
+
+export function startColumnRename(col, surface) {
+  state.renamingColumnId = col.id
+  state.renamingColumnSurface = surface
+  state.renameColumnDraft = col.name
+}
+
+export function cancelColumnRename() {
+  state.renamingColumnId = null
+  state.renamingColumnSurface = ''
+}
+
+export async function commitColumnRename(col) {
+  if (state.renamingColumnId !== col.id) return
+  const name = state.renameColumnDraft
+  state.renamingColumnId = null
+  state.renamingColumnSurface = ''
+  await saveColumnName(col, name)
+}
+
+export async function deleteBoardContents(boardId) {
+  const cards = state.boardDetails[boardId]?.cards || []
+  try {
+    if (!(await deleteNotesOfCards(cards))) return false
+    await api.deleteBoard(boardId)
+    return true
+  } catch (e) {
+    await alertDialog({ title: '删除看板失败', message: String(e) })
+    await refreshTree()
+    return false
+  }
 }
 
 export function setBatchMode(on) {

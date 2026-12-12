@@ -1,51 +1,94 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, watch } from 'vue'
 import {
   state,
   loadBoard,
   openNote,
   refreshTree,
   setBoardBatchMode,
-  toggleCardSelected
+  toggleCardSelected,
+  createBoardNote,
+  removeBoardColumn,
+  startColumnRename,
+  commitColumnRename,
+  cancelColumnRename
 } from '../store'
 import * as api from '../lib/api'
-import { confirmDialog, promptDialog } from '../dialog'
-import LinkPicker from './LinkPicker.vue'
 import Icon from './Icon.vue'
 
-const pickingColumn = ref(null)
+const emit = defineEmits(['column-context'])
+
+const preview = reactive({ open: false, x: 0, y: 0, title: '', content: '', empty: false })
+let previewTimer = null
+let hoveredCardId = null
+
+function hidePreview() {
+  clearTimeout(previewTimer)
+  preview.open = false
+  hoveredCardId = null
+}
+
+function onCardEnter(card, e) {
+  if (state.boardBatchMode) return
+  clearTimeout(previewTimer)
+  preview.open = false
+  hoveredCardId = card.id
+  const el = e.currentTarget
+  previewTimer = setTimeout(async () => {
+    try {
+      const note = await api.getNote(card.note_id)
+      if (!note || hoveredCardId !== card.id) return
+      const rect = el.getBoundingClientRect()
+      const width = 360
+      const height = 260
+      let x = rect.right + 8
+      if (x + width > window.innerWidth - 12) x = rect.left - width - 8
+      x = Math.max(12, Math.min(x, window.innerWidth - width - 12))
+      let y = rect.bottom + 8
+      if (y + height > window.innerHeight - 12) y = rect.top - height - 8
+      y = Math.max(12, y)
+      const content = note.content || ''
+      preview.title = note.title || card.title || '未命名笔记'
+      preview.content = content.length > 600 ? `${content.slice(0, 600)}…` : content
+      preview.empty = !content.trim()
+      preview.x = x
+      preview.y = y
+      preview.open = true
+    } catch {}
+  }, 350)
+}
 
 onMounted(async () => {
+  window.addEventListener('resize', hidePreview)
   if (!state.boardId && state.boards.length) state.boardId = state.boards[0].id
   if (state.boardId && !state.boardData) await loadBoard(state.boardId)
 })
+
+onBeforeUnmount(() => {
+  hidePreview()
+  window.removeEventListener('resize', hidePreview)
+})
+
+watch(() => state.boardId, hidePreview)
+watch(
+  () => state.boardBatchMode,
+  (on) => {
+    if (on) hidePreview()
+  }
+)
 
 async function reload() {
   if (state.boardId) await loadBoard(state.boardId)
 }
 
-async function renameColumn(col) {
-  const name = await promptDialog({
-    title: '重命名列',
-    value: col.name,
-    placeholder: '列名称'
-  })
-  if (!name || name === col.name) return
-  await api.renameColumn(col.id, name)
-  await reload()
+function onColumnKey(e, col) {
+  if (e.key !== 'F2') return
+  e.preventDefault()
+  startColumnRename(col, 'main')
 }
 
 async function removeColumn(id) {
-  const ok = await confirmDialog({
-    title: '删除列',
-    message: '列里的卡片会移除，笔记本身不删除。',
-    confirmText: '删除',
-    danger: true
-  })
-  if (!ok) return
-  await api.deleteColumn(id)
-  await reload()
-  await refreshTree()
+  await removeBoardColumn(id)
 }
 
 function cardsOf(colId) {
@@ -53,21 +96,16 @@ function cardsOf(colId) {
 }
 
 function dragStart(e, cardId) {
+  hidePreview()
   if (state.boardBatchMode) return
   e.dataTransfer.setData('text/x-notable-card', String(cardId))
   e.dataTransfer.effectAllowed = 'move'
 }
 
 function onCardClick(card) {
+  hidePreview()
   if (state.boardBatchMode) toggleCardSelected(card.id)
   else openNote(card.note_id, true)
-}
-
-async function createCardNote(colId) {
-  const id = await api.createBoardNote(colId)
-  await reload()
-  await refreshTree()
-  await openNote(id, true)
 }
 
 async function dropOnColumn(e, colId) {
@@ -84,18 +122,8 @@ async function dropOnCard(e, card) {
   await reload()
 }
 
-function addCard(colId) {
-  pickingColumn.value = colId
-}
-
-async function pickCard(note) {
-  if (pickingColumn.value == null) return
-  await api.createCard(pickingColumn.value, note.id)
-  pickingColumn.value = null
-  await reload()
-}
-
 async function removeCard(id) {
+  hidePreview()
   await api.deleteCard(id)
   await reload()
   await refreshTree()
@@ -104,27 +132,43 @@ async function removeCard(id) {
 
 <template>
   <div class="board-view">
-    <div class="columns" v-if="state.boardData">
+    <div class="columns" v-if="state.boardData" @scroll.passive="hidePreview">
       <div
         class="column"
         v-for="col in state.boardData.columns"
         :key="col.id"
+        :data-column-id="col.id"
         @dragover.prevent
         @drop.prevent="dropOnColumn($event, col.id)"
       >
-        <div class="column-head">
+        <div
+          class="column-head"
+          tabindex="0"
+          @keydown="onColumnKey($event, col)"
+          @contextmenu.prevent="emit('column-context', col, $event)"
+        >
           <span class="col-title">
-            {{ col.name }}
+            <input
+              v-if="
+                state.renamingColumnId === col.id && state.renamingColumnSurface === 'main'
+              "
+              class="col-rename"
+              :value="state.renameColumnDraft"
+              @input="state.renameColumnDraft = $event.target.value"
+              @keydown.stop
+              @keydown.enter="commitColumnRename(col)"
+              @keydown.esc.prevent="cancelColumnRename"
+              @blur="commitColumnRename(col)"
+              @click.stop
+            />
+            <span v-else class="col-name">{{ col.name }}</span>
             <span class="col-count">{{ cardsOf(col.id).length }}</span>
           </span>
           <span v-if="!state.boardBatchMode" class="col-actions">
-            <button title="新建笔记" aria-label="新建笔记" @click="createCardNote(col.id)">
+            <button title="新建笔记" aria-label="新建笔记" @click="createBoardNote(col.id)">
               <Icon name="plus" :size="14" />
             </button>
-            <button title="添加已有笔记" aria-label="添加已有笔记" @click="addCard(col.id)">
-              <Icon name="link" :size="14" />
-            </button>
-            <button title="重命名列" aria-label="重命名列" @click="renameColumn(col)">
+            <button title="重命名列" aria-label="重命名列" @click="startColumnRename(col, 'main')">
               <Icon name="edit" :size="14" />
             </button>
             <button title="删除列" aria-label="删除列" @click="removeColumn(col.id)">
@@ -145,6 +189,8 @@ async function removeCard(id) {
             @dragstart="dragStart($event, card.id)"
             @dragover.prevent
             @drop.stop.prevent="dropOnCard($event, card)"
+            @mouseenter="onCardEnter(card, $event)"
+            @mouseleave="hidePreview"
             @click="onCardClick(card)"
           >
             <span
@@ -174,6 +220,16 @@ async function removeCard(id) {
       <p>还没有看板。先在左侧新建一个看板。</p>
     </div>
 
-    <LinkPicker v-if="pickingColumn" @close="pickingColumn = null" @pick="pickCard" />
+    <Teleport to="body">
+      <div
+        v-if="preview.open"
+        class="card-preview"
+        :style="{ left: preview.x + 'px', top: preview.y + 'px' }"
+      >
+        <div class="card-preview-title">{{ preview.title }}</div>
+        <div v-if="preview.empty" class="card-preview-empty">空笔记</div>
+        <div v-else class="card-preview-body">{{ preview.content }}</div>
+      </div>
+    </Teleport>
   </div>
 </template>

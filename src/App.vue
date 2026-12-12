@@ -13,6 +13,12 @@ import {
   setBatchMode,
   toggleSelected,
   setBoardBatchMode,
+  createBoardNote,
+  removeBoardColumn,
+  startColumnRename,
+  commitColumnRename,
+  cancelColumnRename,
+  deleteBoardContents,
   closeTab,
   refreshTree,
   refreshBoards,
@@ -39,6 +45,7 @@ const sidebarOpen = ref(true)
 const savedWidth = Number(localStorage.getItem('notable.sidebarWidth'))
 const sidebarWidth = ref(Number.isFinite(savedWidth) && savedWidth >= 200 ? savedWidth : 300)
 const menu = ref(null)
+const colMenu = ref(null)
 const tabsEl = ref(null)
 let unlistenClose = null
 let unlistenResize = null
@@ -138,6 +145,23 @@ function boardCards(boardId, columnId) {
   const data = state.boardDetails[boardId]
   if (!data) return []
   return data.cards.filter((c) => c.column_id === columnId && activeNoteIds.value.has(c.note_id))
+}
+
+function onSidebarCardDragStart(e, card) {
+  e.dataTransfer.setData('text/x-notable-card', String(card.id))
+  e.dataTransfer.effectAllowed = 'move'
+}
+
+async function dropCardOnColumn(e, boardId, columnId) {
+  const id = Number(e.dataTransfer.getData('text/x-notable-card'))
+  if (!id) return
+  const card = Object.values(state.boardDetails)
+    .flatMap((d) => d.cards)
+    .find((c) => c.id === id)
+  if (card?.column_id === columnId) return
+  await api.moveCard(id, columnId, null)
+  await refreshBoards()
+  if (state.boardId) await loadBoard(state.boardId)
 }
 
 async function openBoardNote(boardId, id) {
@@ -469,12 +493,12 @@ async function renameBoard(b) {
 async function removeBoard(b) {
   const ok = await confirmDialog({
     title: '删除看板',
-    message: '看板里的列和卡片会一起删除，笔记本身不会删除。',
+    message: '看板里的列、卡片和笔记会一起移入回收站。',
     confirmText: '删除',
     danger: true
   })
   if (!ok) return
-  await api.deleteBoard(b.id)
+  if (!(await deleteBoardContents(b.id))) return
   if (state.boardId === b.id) {
     setBoardBatchMode(false)
     state.boardId = null
@@ -485,8 +509,14 @@ async function removeBoard(b) {
   if (state.boardId) await loadBoard(state.boardId)
 }
 
+async function removeBoardNote(noteId) {
+  await remove(noteId)
+  if (state.boardId) await loadBoard(state.boardId)
+}
+
 function openMenu(e, id) {
   if (state.batchMode) return
+  colMenu.value = null
   const width = 160
   const height = 104
   menu.value = {
@@ -494,6 +524,60 @@ function openMenu(e, id) {
     x: Math.max(0, Math.min(e.clientX, window.innerWidth - width)),
     y: Math.max(0, Math.min(e.clientY, window.innerHeight - height))
   }
+}
+
+function openColumnMenu(col, e, surface = 'sidebar') {
+  menu.value = null
+  const width = 160
+  const height = 80
+  colMenu.value = {
+    col,
+    surface,
+    x: Math.max(0, Math.min(e.clientX, window.innerWidth - width)),
+    y: Math.max(0, Math.min(e.clientY, window.innerHeight - height))
+  }
+}
+
+watch(
+  () => state.renamingColumnId,
+  async (id) => {
+    if (id == null) return
+    await nextTick()
+    const el = document.querySelector('.col-rename')
+    el?.focus()
+    el?.select()
+  }
+)
+
+function onColumnKey(e, col) {
+  if (e.key !== 'F2') return
+  e.preventDefault()
+  startColumnRename(col, 'sidebar')
+}
+
+function renameColumnFromMenu() {
+  const col = colMenu.value?.col
+  const surface = colMenu.value?.surface || 'sidebar'
+  colMenu.value = null
+  if (col) startColumnRename(col, surface)
+}
+
+async function deleteColumnFromMenu() {
+  const id = colMenu.value?.col?.id
+  colMenu.value = null
+  if (id != null) await removeBoardColumn(id)
+}
+
+async function focusBoardColumn(boardId, columnId) {
+  if (state.boardId !== boardId) {
+    await openBoard(boardId)
+  } else {
+    state.view = 'boards'
+    if (state.mode !== 'boards') state.mode = 'boards'
+  }
+  await nextTick()
+  const el = document.querySelector(`.column[data-column-id="${columnId}"]`)
+  el?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' })
 }
 
 function startRename(id) {
@@ -517,8 +601,9 @@ function menuDelete() {
 
 function onKeydown(e) {
   if (e.defaultPrevented) return
-  if (e.key === 'Escape' && menu.value) {
+  if (e.key === 'Escape' && (menu.value || colMenu.value)) {
     menu.value = null
+    colMenu.value = null
     return
   }
   const mod = e.ctrlKey && !e.shiftKey && !e.altKey && !e.isComposing
@@ -759,9 +844,12 @@ onBeforeUnmount(() => {
           </div>
           <div class="search-results">
             <div v-if="searchError" class="side-muted" :title="searchError">搜索失败</div>
-            <div v-else-if="searchQ.trim() && !hits.length" class="side-muted">没有匹配</div>
+            <div v-else-if="searchQ.trim() && !hits.length" class="search-empty">
+              <Icon name="search" :size="22" />
+              <span>没有匹配的笔记</span>
+              <span class="search-empty-hint">试试其他关键词</span>
+            </div>
             <button v-for="h in hits" :key="h.id" class="search-hit" @click="pickHit(h.id)">
-              <Icon name="note" :size="13" />
               <span class="hit-main">
                 <span class="hit-title">{{ h.title || '未命名笔记' }}</span>
                 <span class="hit-snippet">{{ h.snippet }}</span>
@@ -782,7 +870,7 @@ onBeforeUnmount(() => {
           <div class="board-list">
             <div v-if="!state.boards.length" class="side-muted">还没有看板</div>
             <div v-for="b in state.boards" :key="b.id" class="board-entry">
-              <div class="board-row">
+              <div class="board-row" :class="{ active: b.id === state.boardId }">
                 <button
                   class="board-twisty"
                   :aria-label="state.expandedBoards[b.id] ? '收起看板' : '展开看板'"
@@ -793,16 +881,9 @@ onBeforeUnmount(() => {
                     :size="14"
                   />
                 </button>
-                <button
-                  class="board-item"
-                  :class="{ active: b.id === state.boardId }"
-                  @click="openBoard(b.id)"
-                >
-                  <Icon name="board" :size="13" /> {{ b.name }}
-                </button>
-                <span class="board-actions">
+                <button class="board-item" @click="openBoard(b.id)">{{ b.name }}</button>
+                <span class="row-actions">
                   <button
-                    class="icon-btn"
                     title="重命名看板"
                     aria-label="重命名看板"
                     @click.stop="renameBoard(b)"
@@ -810,7 +891,6 @@ onBeforeUnmount(() => {
                     <Icon name="edit" :size="13" />
                   </button>
                   <button
-                    class="icon-btn"
                     title="删除看板"
                     aria-label="删除看板"
                     @click.stop="removeBoard(b)"
@@ -830,7 +910,15 @@ onBeforeUnmount(() => {
                   v-for="col in state.boardDetails[b.id]?.columns || []"
                   :key="col.id"
                 >
-                  <div class="board-col-row">
+                  <div
+                    class="board-col-row"
+                    tabindex="0"
+                    @click="focusBoardColumn(b.id, col.id)"
+                    @keydown="onColumnKey($event, col)"
+                    @contextmenu.prevent.stop="openColumnMenu(col, $event)"
+                    @dragover.prevent
+                    @drop.prevent="dropCardOnColumn($event, b.id, col.id)"
+                  >
                     <button
                       class="board-twisty board-col-twisty"
                       :aria-label="
@@ -847,21 +935,76 @@ onBeforeUnmount(() => {
                         :size="14"
                       />
                     </button>
-                    <Icon name="board" :size="12" />
-                    <span class="board-col-name">{{ col.name }}</span>
-                    <span class="board-col-count">{{ boardCards(b.id, col.id).length }}</span>
+                    <input
+                      v-if="
+                        state.renamingColumnId === col.id &&
+                        state.renamingColumnSurface === 'sidebar'
+                      "
+                      class="col-rename board-col-name"
+                      :value="state.renameColumnDraft"
+                      @input="state.renameColumnDraft = $event.target.value"
+                      @keydown.stop
+                      @keydown.enter="commitColumnRename(col)"
+                      @keydown.esc.prevent="cancelColumnRename"
+                      @blur="commitColumnRename(col)"
+                      @click.stop
+                    />
+                    <span v-else class="board-col-name">{{ col.name }}</span>
+                    <span class="board-col-tail">
+                      <span class="row-actions">
+                        <button
+                          title="在本列新建笔记"
+                          aria-label="在本列新建笔记"
+                          @click.stop="createBoardNote(col.id)"
+                        >
+                          <Icon name="plus" :size="13" />
+                        </button>
+                        <button
+                          title="删除列"
+                          aria-label="删除列"
+                          @click.stop="removeBoardColumn(col.id)"
+                        >
+                          <Icon name="trash" :size="13" />
+                        </button>
+                      </span>
+                      <span class="board-col-count">{{ boardCards(b.id, col.id).length }}</span>
+                    </span>
                   </div>
                   <template v-if="state.expandedBoardColumns[col.id] !== false">
-                    <button
-                      v-for="card in boardCards(b.id, col.id)"
-                      :key="card.id"
-                      class="board-note"
-                      :class="{ active: card.note_id === state.currentId }"
-                      @click="openBoardNote(b.id, card.note_id)"
+                    <div
+                      class="board-cards"
+                      @dragover.prevent
+                      @drop.prevent="dropCardOnColumn($event, b.id, col.id)"
                     >
-                      <Icon name="note" :size="12" />
-                      <span>{{ card.title || '未命名笔记' }}</span>
-                    </button>
+                      <div
+                        v-for="card in boardCards(b.id, col.id)"
+                        :key="card.id"
+                        class="board-note-row"
+                        :class="{ active: card.note_id === state.currentId }"
+                        draggable="true"
+                        @dragstart="onSidebarCardDragStart($event, card)"
+                      >
+                        <button class="board-note" @click="openBoardNote(b.id, card.note_id)">
+                          <span>{{ card.title || '未命名笔记' }}</span>
+                        </button>
+                        <span class="row-actions">
+                          <button
+                            title="在本列新建笔记"
+                            aria-label="在本列新建笔记"
+                            @click.stop="createBoardNote(col.id)"
+                          >
+                            <Icon name="plus" :size="13" />
+                          </button>
+                          <button
+                            title="移入回收站"
+                            aria-label="移入回收站"
+                            @click.stop="removeBoardNote(card.note_id)"
+                          >
+                            <Icon name="trash" :size="13" />
+                          </button>
+                        </span>
+                      </div>
+                    </div>
                   </template>
                 </template>
               </div>
@@ -1028,7 +1171,10 @@ onBeforeUnmount(() => {
             <Icon name="plus" :size="15" /> 新建笔记
           </button>
         </div>
-        <BoardView v-if="state.mode === 'boards'" />
+        <BoardView
+          v-if="state.mode === 'boards'"
+          @column-context="(col, e) => openColumnMenu(col, e, 'main')"
+        />
       </main>
     </div>
 
@@ -1046,6 +1192,21 @@ onBeforeUnmount(() => {
       <button @click="startRename(menu.id)">重命名</button>
       <button @click="menuNewChild">新建子笔记</button>
       <button class="danger" @click="menuDelete">删除</button>
+    </div>
+
+    <div
+      v-if="colMenu"
+      class="context-backdrop"
+      @click="colMenu = null"
+      @contextmenu.prevent="colMenu = null"
+    ></div>
+    <div
+      v-if="colMenu"
+      class="context-menu"
+      :style="{ left: colMenu.x + 'px', top: colMenu.y + 'px' }"
+    >
+      <button @click="renameColumnFromMenu">重命名列</button>
+      <button class="danger" @click="deleteColumnFromMenu">删除列</button>
     </div>
 
     <SettingsModal v-if="settingsOpen" @close="settingsOpen = false" />

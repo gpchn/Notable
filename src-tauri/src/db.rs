@@ -312,7 +312,7 @@ pub fn create_board_note(conn: &Connection, column_id: i64) -> rusqlite::Result<
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only)
-         VALUES(NULL,'未命名笔记','',?1,?1,1)",
+         VALUES(NULL,'新任务','',?1,?1,1)",
         params![now],
     )?;
     let id = tx.last_insert_rowid();
@@ -1123,6 +1123,7 @@ mod tests {
             .find(|n| n.id == note)
             .unwrap();
         assert!(meta.board_only);
+        assert_eq!(meta.title, "新任务");
         let card = board_data(&conn, board_id)
             .unwrap()
             .cards

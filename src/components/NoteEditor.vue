@@ -54,7 +54,11 @@ async function flush() {
   state.saveState = '保存中…'
   saving = (async () => {
     try {
-      await persistNote(p)
+      const saved = await persistNote(p)
+      if (!pending && p.id === state.note?.id) {
+        state.note.content = saved
+        if (ready && vditor && vditor.getValue() !== saved) vditor.setValue(saved)
+      }
     } catch (e) {
       if (!pending) pending = p
       state.saveState = '保存失败'
@@ -95,9 +99,13 @@ function onInput() {
   syncFromEditor()
 }
 
+function withNewline(value) {
+  return value && !value.endsWith('\n') ? `${value}\n` : value
+}
+
 function syncFromEditor() {
   if (!ready || !vditor || !state.note || state.note.id !== renderedId) return
-  const value = vditor.getValue()
+  const value = withNewline(vditor.getValue())
   if (value === state.note.content) return
   state.note.content = value
   markDirty()
@@ -110,7 +118,7 @@ function onNativeInput() {
 function hasPendingChanges() {
   if (ready && vditor && state.note) {
     try {
-      if (vditor.getValue() !== state.note.content) return true
+      if (withNewline(vditor.getValue()) !== state.note.content) return true
     } catch {}
   }
   return !!pending || !!saving
@@ -119,7 +127,7 @@ function hasPendingChanges() {
 function discardPending() {
   if (ready && vditor && state.note) {
     // 让编辑器内容和内存状态对齐，随后的卸载/切换就不会再把这份内容写回。
-    state.note.content = vditor.getValue()
+    state.note.content = withNewline(vditor.getValue())
   }
   pending = null
   if (!saving) state.saveState = '已保存'
@@ -172,6 +180,19 @@ function onKey(e) {
     e.preventDefault()
     saveNow()
   }
+}
+
+function focusEditorEnd() {
+  if (!ready || !vditor) return
+  vditor.focus()
+  const pre = editorEl.value?.querySelector('.vditor-ir pre.vditor-reset')
+  if (!pre) return
+  const range = document.createRange()
+  range.selectNodeContents(pre)
+  range.collapse(false)
+  const sel = window.getSelection()
+  sel.removeAllRanges()
+  sel.addRange(range)
 }
 
 async function openExternalLink(href) {
@@ -253,7 +274,9 @@ onMounted(() => {
     after: () => {
       ready = true
       loadValue()
-      vditor?.focus()
+      const hasBody = !!(state.note?.content || '').trim()
+      // 空笔记不抢焦点，避免打开后立刻进入编辑状态。
+      if (hasBody) vditor?.focus()
     }
   })
   window.addEventListener('keydown', onKey)
@@ -340,7 +363,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="editor-body">
+    <div class="editor-body" @click.self="focusEditorEnd">
       <div class="vditor-wrap" ref="editorEl" @input="onNativeInput" @click.capture="onEditorClick"></div>
       <div v-if="childNotes.length" class="child-notes">
         <button
@@ -349,6 +372,7 @@ onBeforeUnmount(() => {
           class="child-note"
           @click="openNote(n.id)"
         >
+          <Icon name="note" :size="14" class="child-note-icon" />
           <span class="child-note-title">{{ n.title || '未命名笔记' }}</span>
           <Icon name="chevron-right" :size="13" class="child-note-arrow" />
         </button>

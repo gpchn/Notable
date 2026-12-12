@@ -81,7 +81,7 @@ async function openDataDir() {
     >
       <div class="settings-head">
         <h3 id="ai-settings-title">AI 设置</h3>
-        <p class="settings-sub">配置 OpenAI 兼容接口；Key 只保存在 Windows 凭据管理器。</p>
+        <p class="settings-sub">配置 OpenAI 兼容接口</p>
       </div>
 
       <div class="settings-group">
@@ -90,13 +90,13 @@ async function openDataDir() {
           <label for="ai-base">接口地址</label>
           <input id="ai-base" v-model="baseUrl" placeholder="https://api.deepseek.com/v1" />
           <span class="field-hint">
-            兼容 OpenAI 风格接口；填到 /v1 即可，完整的 /chat/completions 会自动去掉。
+            填到 /v1 即可，完整的 /chat/completions 会自动去掉
           </span>
         </div>
         <div class="settings-field">
           <label for="ai-model">模型</label>
           <input id="ai-model" v-model="model" placeholder="deepseek-chat" />
-          <span class="field-hint">服务商文档里的模型 ID，例如 deepseek-chat。</span>
+          <span class="field-hint">服务商提供的模型 ID</span>
         </div>
       </div>
 
@@ -116,7 +116,7 @@ async function openDataDir() {
             autocomplete="off"
             placeholder="留空则保持不变"
           />
-          <span class="field-hint">Key 存在 Windows 凭据管理器，不写进数据库。</span>
+          <span class="field-hint">Key 存在 Windows 凭据管理器，不写进数据库</span>
         </div>
         <div v-if="state.aiConfig.has_key" class="settings-field-actions">
           <button class="settings-btn danger" :disabled="saving" @click="clearKey">
@@ -128,7 +128,7 @@ async function openDataDir() {
       <div class="settings-group">
         <span class="settings-group-title">本地数据</span>
         <div class="settings-row">
-          <span class="field-hint">笔记保存在本机 SQLite 文件；备份就是复制这个目录。</span>
+          <span class="field-hint">笔记保存在本机 SQLite 文件；备份就是复制这个目录</span>
           <button class="settings-btn" @click="openDataDir">
             <Icon name="folder" :size="13" /> 打开数据目录
           </button>

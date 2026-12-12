@@ -1,3 +1,6 @@
+// MSVC 链接器会输出“正在创建库 .dll.lib / .exp”，这是 cdylib 的正常产物，不是错误。
+#![allow(linker_messages)]
+
 mod db;
 
 use std::sync::Mutex;
