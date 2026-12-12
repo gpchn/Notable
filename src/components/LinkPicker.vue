@@ -8,6 +8,7 @@ const q = ref('')
 const items = computed(() => {
   const s = q.value.trim().toLowerCase()
   return state.flat
+    .filter((n) => !n.board_only)
     .filter((n) => !s || (n.title || '').toLowerCase().includes(s))
     .slice(0, 200)
 })

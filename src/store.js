@@ -1,6 +1,8 @@
-import { reactive } from 'vue'
+import { reactive, watch } from 'vue'
 import * as api from './lib/api'
-import { alertDialog } from './dialog'
+import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge'
+import { topLevelIds } from './lib/selection'
+import { alertDialog, saveChoiceDialog } from './dialog'
 
 export const state = reactive({
   flat: [],
@@ -13,18 +15,30 @@ export const state = reactive({
   view: 'notes', // notes | search | boards | trash（活动栏）
   openTabs: [],
   saveState: '已保存',
+  batchMode: false,
+  selectedIds: [],
   renamingId: null,
   renameDraft: '',
   boards: [],
   boardId: null,
   boardData: null,
+  boardDetails: {},
+  boardNoteIds: [],
+  expandedBoards: {},
+  expandedBoardColumns: {},
+  boardBatchMode: false,
+  selectedCardIds: [],
   trash: [],
   aiConfig: { base_url: '', model: '', has_key: false }
 })
 
+let openSeq = 0
+
 function buildTree(flat) {
   const map = new Map()
-  for (const n of flat) map.set(n.id, { ...n, children: [] })
+  for (const n of flat) {
+    if (!n.board_only) map.set(n.id, { ...n, children: [] })
+  }
   const roots = []
   for (const n of map.values()) {
     const p = n.parent_id != null ? map.get(n.parent_id) : null
@@ -39,12 +53,30 @@ function buildTree(flat) {
   return roots
 }
 
+function rebuildBoardNoteIds() {
+  const ids = new Set()
+  for (const data of Object.values(state.boardDetails)) {
+    for (const card of data.cards) ids.add(card.note_id)
+  }
+  state.boardNoteIds = [...ids]
+}
+
+function syncCardTitle(id, title) {
+  for (const data of Object.values(state.boardDetails)) {
+    for (const card of data.cards) {
+      if (card.note_id === id) card.title = title
+    }
+  }
+}
+
 export async function refreshTree() {
   state.flat = await api.listTree()
   state.tree = buildTree(state.flat)
   state.trash = await api.listTrash()
   state.openTabs = state.openTabs.filter((id) => state.flat.some((n) => n.id === id))
+  state.selectedIds = state.selectedIds.filter((id) => state.flat.some((n) => n.id === id))
   if (state.currentId && !state.flat.some((n) => n.id === state.currentId)) {
+    openSeq++
     state.note = null
     state.currentId = null
   }
@@ -52,16 +84,48 @@ export async function refreshTree() {
 
 export async function refreshBoards() {
   state.boards = await api.listBoards()
+  if (state.boardId && !state.boards.some((b) => b.id === state.boardId)) {
+    state.boardId = null
+  }
   if (!state.boardId && state.boards.length) state.boardId = state.boards[0].id
+  if (!state.boards.length) state.boardData = null
+  const details = await Promise.allSettled(
+    state.boards.map(async (b) => [b.id, await api.boardData(b.id)])
+  )
+  state.boardDetails = Object.fromEntries(
+    details.filter((d) => d.status === 'fulfilled').map((d) => d.value)
+  )
+  rebuildBoardNoteIds()
 }
 
+let boardSeq = 0
+
 export async function loadBoard(id) {
+  if (state.boardId !== id) setBoardBatchMode(false)
+  const seq = ++boardSeq
   state.boardId = id
-  state.boardData = await api.boardData(id)
+  const data = await api.boardData(id)
+  if (seq !== boardSeq) return
+  state.boardData = data
+  state.boardDetails[id] = data
+  state.selectedCardIds = state.selectedCardIds.filter((cardId) =>
+    data.cards.some((c) => c.id === cardId)
+  )
+  rebuildBoardNoteIds()
 }
 
 export async function openNote(id, keepView = false) {
+  if (state.currentId === id && state.note) {
+    openSeq++
+    state.mode = 'notes'
+    if (!keepView) state.view = 'notes'
+    return
+  }
+  // 先保存当前笔记，再替换 state.note；失败就不切，避免 pending 被下一次输入覆盖。
+  if (!(await flushPending())) return
+  const seq = ++openSeq
   const note = await api.getNote(id)
+  if (seq !== openSeq) return
   if (!note) {
     if (state.currentId === id) {
       state.note = null
@@ -74,7 +138,6 @@ export async function openNote(id, keepView = false) {
   state.mode = 'notes'
   if (!keepView) state.view = 'notes'
   if (!state.openTabs.includes(id)) state.openTabs.push(id)
-  state.backlinks = await api.backlinks(id)
   // 展开所有祖先，保证侧栏能看到当前笔记
   let p = note.parent_id
   while (p != null) {
@@ -82,19 +145,29 @@ export async function openNote(id, keepView = false) {
     const meta = state.flat.find((n) => n.id === p)
     p = meta ? meta.parent_id : null
   }
+  const backlinks = await api.backlinks(id)
+  if (seq === openSeq) state.backlinks = backlinks
 }
 
 export async function closeTab(id) {
   const idx = state.openTabs.indexOf(id)
   if (idx < 0) return
+  if (state.currentId === id && hasPendingChanges()) {
+    const choice = await saveChoiceDialog()
+    if (!choice || choice === 'cancel') return
+    if (choice === 'save' && !(await flushPending())) return
+    if (choice === 'discard') discardPending()
+  }
   state.openTabs.splice(idx, 1)
   if (state.currentId !== id) return
   const next = state.openTabs[idx] ?? state.openTabs[idx - 1]
   if (next != null) {
     await openNote(next, true)
   } else {
+    openSeq++
     state.note = null
     state.currentId = null
+    if (state.view === 'boards') state.mode = 'boards'
   }
 }
 
@@ -113,21 +186,24 @@ export async function persistNote(p) {
     meta.title = p.title
     state.tree = buildTree(state.flat)
   }
+  syncCardTitle(p.id, p.title)
 }
 
 export async function renameNote(id, title) {
-  const note = await api.getNote(id)
-  if (!note) return
-  await api.updateNote(id, title, note.content)
+  await api.renameNote(id, title)
   const meta = state.flat.find((n) => n.id === id)
   if (meta) meta.title = title
   if (state.note?.id === id) state.note.title = title
+  syncCardTitle(id, title)
   state.tree = buildTree(state.flat)
 }
 
 export async function removeNote(id) {
+  // 删当前笔记前先落盘，保证回收站里是最新内容；失败则不删。
+  if (state.currentId === id && !(await flushPending())) return
   await api.deleteNote(id)
   if (state.currentId === id) {
+    openSeq++
     state.note = null
     state.currentId = null
   }
@@ -136,6 +212,44 @@ export async function removeNote(id) {
     state.note = null
     state.currentId = null
   }
+}
+
+export async function removeNotes(ids) {
+  if (!ids.length) return false
+  // 当前笔记可能在被删的子树里；先落盘，失败就整批不动。
+  if (!(await flushPending())) return false
+  const roots = topLevelIds(state.flat, ids)
+  try {
+    for (const id of roots) await api.deleteNote(id)
+  } catch (e) {
+    await alertDialog({ title: '批量删除失败', message: String(e) })
+    await refreshTree()
+    return false
+  }
+  await refreshTree()
+  return true
+}
+
+export function setBatchMode(on) {
+  state.batchMode = on
+  if (!on) state.selectedIds = []
+}
+
+export function toggleSelected(id) {
+  const idx = state.selectedIds.indexOf(id)
+  if (idx >= 0) state.selectedIds.splice(idx, 1)
+  else state.selectedIds.push(id)
+}
+
+export function setBoardBatchMode(on) {
+  state.boardBatchMode = on
+  if (!on) state.selectedCardIds = []
+}
+
+export function toggleCardSelected(id) {
+  const idx = state.selectedCardIds.indexOf(id)
+  if (idx >= 0) state.selectedCardIds.splice(idx, 1)
+  else state.selectedCardIds.push(id)
 }
 
 export async function moveNote(id, parentId) {
@@ -166,5 +280,36 @@ export async function emptyTrash() {
 export async function init() {
   await refreshTree()
   await refreshBoards()
+  let saved = null
+  try {
+    saved = JSON.parse(localStorage.getItem('notable.session') || 'null')
+  } catch {}
+  if (saved) {
+    const tabs = (saved.tabs || []).filter((id) => state.flat.some((n) => n.id === id))
+    state.openTabs = tabs
+    const target =
+      saved.currentId && tabs.includes(saved.currentId)
+        ? saved.currentId
+        : tabs[tabs.length - 1]
+    if (target != null) {
+      await openNote(target)
+      return
+    }
+    // 之前有标签但都被删了，退回最近一篇；之前就是零标签则保持空会话。
+    if (saved.tabs?.length && state.flat.length) await openNote(state.flat[0].id)
+    return
+  }
   if (state.flat.length) await openNote(state.flat[0].id)
 }
+
+watch(
+  () => state.openTabs.join(',') + '|' + state.currentId,
+  () => {
+    try {
+      localStorage.setItem(
+        'notable.session',
+        JSON.stringify({ tabs: state.openTabs, currentId: state.currentId })
+      )
+    } catch {}
+  }
+)

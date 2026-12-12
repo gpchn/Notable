@@ -13,7 +13,9 @@
     "windows": [
       { "title": "Notable", "width": 1360, "height": 840, "minWidth": 1000, "minHeight": 640, "theme": "Dark", "dragDropEnabled": false, "decorations": false }
     ],
-    "security": { "csp": null }
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 http://localhost:1420; object-src 'none'; base-uri 'self'; form-action 'none'; frame-src 'none'"
+    }
   },
   "bundle": {
     "active": true,

@@ -1,8 +1,15 @@
 <script setup>
 import { onMounted, ref } from 'vue'
-import { state, loadBoard, openNote } from '../store'
+import {
+  state,
+  loadBoard,
+  openNote,
+  refreshTree,
+  setBoardBatchMode,
+  toggleCardSelected
+} from '../store'
 import * as api from '../lib/api'
-import { confirmDialog } from '../dialog'
+import { confirmDialog, promptDialog } from '../dialog'
 import LinkPicker from './LinkPicker.vue'
 import Icon from './Icon.vue'
 
@@ -17,6 +24,17 @@ async function reload() {
   if (state.boardId) await loadBoard(state.boardId)
 }
 
+async function renameColumn(col) {
+  const name = await promptDialog({
+    title: '重命名列',
+    value: col.name,
+    placeholder: '列名称'
+  })
+  if (!name || name === col.name) return
+  await api.renameColumn(col.id, name)
+  await reload()
+}
+
 async function removeColumn(id) {
   const ok = await confirmDialog({
     title: '删除列',
@@ -27,6 +45,7 @@ async function removeColumn(id) {
   if (!ok) return
   await api.deleteColumn(id)
   await reload()
+  await refreshTree()
 }
 
 function cardsOf(colId) {
@@ -34,8 +53,21 @@ function cardsOf(colId) {
 }
 
 function dragStart(e, cardId) {
+  if (state.boardBatchMode) return
   e.dataTransfer.setData('text/x-notable-card', String(cardId))
   e.dataTransfer.effectAllowed = 'move'
+}
+
+function onCardClick(card) {
+  if (state.boardBatchMode) toggleCardSelected(card.id)
+  else openNote(card.note_id, true)
+}
+
+async function createCardNote(colId) {
+  const id = await api.createBoardNote(colId)
+  await reload()
+  await refreshTree()
+  await openNote(id, true)
 }
 
 async function dropOnColumn(e, colId) {
@@ -66,6 +98,7 @@ async function pickCard(note) {
 async function removeCard(id) {
   await api.deleteCard(id)
   await reload()
+  await refreshTree()
 }
 </script>
 
@@ -84,9 +117,15 @@ async function removeCard(id) {
             {{ col.name }}
             <span class="col-count">{{ cardsOf(col.id).length }}</span>
           </span>
-          <span class="col-actions">
-            <button title="添加卡片" aria-label="添加卡片" @click="addCard(col.id)">
+          <span v-if="!state.boardBatchMode" class="col-actions">
+            <button title="新建笔记" aria-label="新建笔记" @click="createCardNote(col.id)">
               <Icon name="plus" :size="14" />
+            </button>
+            <button title="添加已有笔记" aria-label="添加已有笔记" @click="addCard(col.id)">
+              <Icon name="link" :size="14" />
+            </button>
+            <button title="重命名列" aria-label="重命名列" @click="renameColumn(col)">
+              <Icon name="edit" :size="14" />
             </button>
             <button title="删除列" aria-label="删除列" @click="removeColumn(col.id)">
               <Icon name="trash" :size="14" />
@@ -98,19 +137,41 @@ async function removeCard(id) {
             class="card"
             v-for="card in cardsOf(col.id)"
             :key="card.id"
-            draggable="true"
+            :class="{
+              selected: state.boardBatchMode && state.selectedCardIds.includes(card.id),
+              batch: state.boardBatchMode
+            }"
+            :draggable="!state.boardBatchMode"
             @dragstart="dragStart($event, card.id)"
             @dragover.prevent
             @drop.stop.prevent="dropOnCard($event, card)"
-            @click="openNote(card.note_id)"
+            @click="onCardClick(card)"
           >
+            <span
+              v-if="state.boardBatchMode"
+              class="card-check"
+              :class="{ on: state.selectedCardIds.includes(card.id) }"
+              aria-hidden="true"
+            >
+              <Icon v-if="state.selectedCardIds.includes(card.id)" name="check" :size="12" />
+            </span>
             <span class="card-title">{{ card.title || '未命名笔记' }}</span>
-            <button class="card-del" aria-label="移除卡片" @click.stop="removeCard(card.id)">
+            <button
+              v-if="!state.boardBatchMode"
+              class="card-del"
+              aria-label="移除卡片"
+              @click.stop="removeCard(card.id)"
+            >
               <Icon name="trash" :size="13" />
             </button>
           </div>
         </div>
       </div>
+    </div>
+
+    <div v-else class="empty">
+      <div class="empty-icon"><Icon name="board" :size="26" /></div>
+      <p>还没有看板。先在左侧新建一个看板。</p>
     </div>
 
     <LinkPicker v-if="pickingColumn" @close="pickingColumn = null" @pick="pickCard" />

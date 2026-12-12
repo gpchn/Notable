@@ -1,17 +1,29 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Vditor from 'vditor'
 import 'vditor/dist/index.css'
 import { state, persistNote, openNote } from '../store'
 import * as api from '../lib/api'
+import { setFlusher, clearFlusher } from '../lib/saveBridge'
+import { alertDialog } from '../dialog'
 import LinkPicker from './LinkPicker.vue'
 import Icon from './Icon.vue'
 
 const pickerOpen = ref(false)
 const editorEl = ref(null)
+const childNotes = computed(() => {
+  if (!state.note) return []
+  return state.flat
+    .filter((n) => n.parent_id === state.note.id && !n.board_only)
+    .sort((a, b) =>
+      (a.title || '').localeCompare(b.title || '', 'zh-Hans-CN')
+    )
+})
 let vditor = null
 let ready = false
+let renderedId = null
 let pending = null
+let saving = null
 
 function markDirty() {
   if (!state.note) return
@@ -21,33 +33,103 @@ function markDirty() {
 
 async function saveNow() {
   if (!state.note) return
-  pending = { id: state.note.id, title: state.note.title, content: state.note.content }
+  syncFromEditor()
+  if (saving) {
+    const current = saving
+    const ok = await current
+    if (saving === current) saving = null
+    if (!ok) return
+  }
+  if (!pending) {
+    pending = { id: state.note.id, title: state.note.title, content: state.note.content }
+  }
   await flush()
 }
 
 async function flush() {
-  if (!pending) return
+  if (saving) return true
+  if (!pending) return true
   const p = pending
   pending = null
   state.saveState = '保存中…'
+  saving = (async () => {
+    try {
+      await persistNote(p)
+    } catch (e) {
+      if (!pending) pending = p
+      state.saveState = '保存失败'
+      await alertDialog({ title: '保存失败', message: String(e) })
+      return false
+    }
+    if (!pending) state.saveState = '已保存'
+    if (p.id === state.note?.id) {
+      try {
+        state.backlinks = await api.backlinks(p.id)
+      } catch {}
+    }
+    return true
+  })()
   try {
-    await persistNote(p)
-    if (p.id === state.note?.id) state.backlinks = await api.backlinks(p.id)
-    state.saveState = '已保存'
-  } catch {
-    state.saveState = '保存失败'
+    return await saving
+  } finally {
+    saving = null
   }
 }
 
-function onInput(value) {
-  if (!state.note || value === state.note.content) return
+async function flushForClose() {
+  syncFromEditor()
+  while (saving || pending) {
+    if (saving) {
+      const current = saving
+      const ok = await current
+      if (!ok) return false
+      if (saving === current) saving = null
+      continue
+    }
+    if (!(await flush())) return false
+  }
+  return true
+}
+
+function onInput() {
+  syncFromEditor()
+}
+
+function syncFromEditor() {
+  if (!ready || !vditor || !state.note || state.note.id !== renderedId) return
+  const value = vditor.getValue()
+  if (value === state.note.content) return
   state.note.content = value
   markDirty()
+}
+
+function onNativeInput() {
+  syncFromEditor()
+}
+
+function hasPendingChanges() {
+  if (ready && vditor && state.note) {
+    try {
+      if (vditor.getValue() !== state.note.content) return true
+    } catch {}
+  }
+  return !!pending || !!saving
+}
+
+function discardPending() {
+  if (ready && vditor && state.note) {
+    // 让编辑器内容和内存状态对齐，随后的卸载/切换就不会再把这份内容写回。
+    state.note.content = vditor.getValue()
+  }
+  pending = null
+  if (!saving) state.saveState = '已保存'
 }
 
 function loadValue() {
   if (!ready || !vditor) return
   vditor.setValue(state.note?.content || '', true)
+  renderedId = state.note?.id ?? null
+  if (!pending && !saving) state.saveState = '已保存'
 }
 
 function linkToken(n) {
@@ -82,6 +164,7 @@ function caretAt(x, y) {
 function exec(name) {
   const el = vditor?.vditor?.toolbar?.elements?.[name]
   el?.children?.[0]?.click()
+  setTimeout(syncFromEditor, 0)
 }
 
 function onKey(e) {
@@ -91,14 +174,29 @@ function onKey(e) {
   }
 }
 
+async function openExternalLink(href) {
+  try {
+    await api.openExternal(href)
+  } catch (e) {
+    await alertDialog({ title: '无法打开链接', message: String(e) })
+  }
+}
+
 function onEditorClick(e) {
   const a = e.target.closest?.('a')
   if (a) {
-    const m = (a.getAttribute('href') || '').match(/note:(\d+)/)
+    const href = a.getAttribute('href') || ''
+    const m = href.match(/note:(\d+)/)
     if (m) {
       e.preventDefault()
       e.stopPropagation()
       openNote(Number(m[1]))
+      return
+    }
+    if (/^https?:\/\//i.test(href)) {
+      e.preventDefault()
+      e.stopPropagation()
+      openExternalLink(href)
       return
     }
   }
@@ -130,11 +228,12 @@ function onEditorClick(e) {
 }
 
 onMounted(() => {
+  setFlusher(flushForClose, hasPendingChanges, discardPending)
   vditor = new Vditor(editorEl.value, {
     mode: 'ir',
     theme: 'dark',
     cdn: '/vditor',
-    height: '100%',
+    height: 'auto',
     toolbar: ['undo', 'redo', 'bold', 'italic', 'strike', 'list', 'ordered-list', 'quote', 'inline-code'],
     cache: { enable: false },
     link: {
@@ -144,8 +243,8 @@ onMounted(() => {
         const m = href.match(/note:(\d+)/)
         if (m) {
           openNote(Number(m[1]))
-        } else if (href) {
-          window.open(href, '_blank')
+        } else if (/^https?:\/\//i.test(href)) {
+          openExternalLink(href)
         }
       }
     },
@@ -168,9 +267,16 @@ watch(
   }
 )
 
+watch(
+  () => state.note?.title,
+  (title) => {
+    if (pending && pending.id === state.note?.id) pending.title = title
+  }
+)
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
-  flush()
+  flushForClose().then((ok) => { if (ok) clearFlusher(flushForClose) })
   vditor?.destroy()
   vditor = null
   ready = false
@@ -224,11 +330,29 @@ onBeforeUnmount(() => {
         <button class="icon-btn" title="保存 (Ctrl+S)" aria-label="保存" @click="saveNow">
           <Icon name="save" :size="16" />
         </button>
+        <span
+          class="save-status"
+          :class="{
+            dirty: state.saveState !== '已保存' && state.saveState !== '保存失败',
+            error: state.saveState === '保存失败'
+          }"
+        >{{ state.saveState }}</span>
       </div>
     </div>
 
     <div class="editor-body">
-      <div class="vditor-wrap" ref="editorEl" @click.capture="onEditorClick"></div>
+      <div class="vditor-wrap" ref="editorEl" @input="onNativeInput" @click.capture="onEditorClick"></div>
+      <div v-if="childNotes.length" class="child-notes">
+        <button
+          v-for="n in childNotes"
+          :key="n.id"
+          class="child-note"
+          @click="openNote(n.id)"
+        >
+          <span class="child-note-title">{{ n.title || '未命名笔记' }}</span>
+          <Icon name="chevron-right" :size="13" class="child-note-arrow" />
+        </button>
+      </div>
     </div>
 
     <div class="backlinks" v-if="state.backlinks.length">

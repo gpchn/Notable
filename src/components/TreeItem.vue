@@ -25,6 +25,7 @@ function toggle() {
   state.expanded[props.node.id] = !state.expanded[props.node.id]
 }
 function onDragStart(e) {
+  if (state.batchMode) return
   e.dataTransfer.setData('text/x-notable-note', String(props.node.id))
   e.dataTransfer.effectAllowed = 'move'
 }
@@ -34,11 +35,21 @@ function onDrop(e) {
   if (id && id !== props.node.id) emit('move', id, props.node.id)
 }
 function onRowKey(e) {
+  if (state.batchMode) return
   if (e.key === 'F2') {
     e.preventDefault()
     emit('rename', props.node.id)
+  } else if (e.key === 'Delete' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault()
+    emit('remove', props.node.id)
   }
 }
+function onRenameEnter(e) {
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  commitRename()
+}
+
 async function commitRename() {
   if (state.renamingId !== props.node.id) return
   const title = state.renameDraft.trim()
@@ -54,14 +65,19 @@ function cancelRename() {
   <div class="tree-item">
     <div
       class="row"
-      :class="{ active: state.currentId === node.id }"
+      :class="{
+        active: state.currentId === node.id,
+        selected: state.batchMode && state.selectedIds.includes(node.id)
+      }"
       :style="{ paddingLeft: level * 16 + 'px' }"
       role="treeitem"
       :aria-level="level + 1"
-      :aria-selected="state.currentId === node.id"
+      :aria-selected="
+        state.batchMode ? state.selectedIds.includes(node.id) : state.currentId === node.id
+      "
       :aria-expanded="node.children.length ? !!state.expanded[node.id] : undefined"
       tabindex="0"
-      draggable="true"
+      :draggable="!state.batchMode"
       @click="emit('select', node.id)"
       @keydown.enter.prevent="emit('select', node.id)"
       @keydown.space.prevent="emit('select', node.id)"
@@ -81,6 +97,15 @@ function cancelRename() {
       </button>
       <span v-else class="twisty-spacer"></span>
 
+      <span
+        v-if="state.batchMode"
+        class="tree-check"
+        :class="{ on: state.selectedIds.includes(node.id) }"
+        aria-hidden="true"
+      >
+        <Icon v-if="state.selectedIds.includes(node.id)" name="check" :size="13" />
+      </span>
+
       <input
         v-if="state.renamingId === node.id"
         ref="inputEl"
@@ -88,15 +113,22 @@ function cancelRename() {
         :value="state.renameDraft"
         @input="state.renameDraft = $event.target.value"
         @keydown.stop
-        @keydown.enter.prevent="commitRename"
+        @keydown.enter="onRenameEnter"
         @keydown.esc.prevent="cancelRename"
         @blur="commitRename"
         @click.stop
         @dragstart.stop.prevent
       />
       <span v-else class="title">{{ node.title || '未命名笔记' }}</span>
+      <span
+        v-if="state.boardNoteIds.includes(node.id)"
+        class="tree-board-mark"
+        title="在看板中"
+      >
+        <Icon name="board" :size="12" />
+      </span>
 
-      <span class="row-actions">
+      <span v-if="!state.batchMode" class="row-actions">
         <button title="新建子笔记" aria-label="新建子笔记" @click.stop="emit('add-child', node.id)">
           <Icon name="plus" :size="13" />
         </button>
