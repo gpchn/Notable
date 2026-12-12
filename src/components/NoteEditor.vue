@@ -157,18 +157,6 @@ function insertLink(n) {
   markDirty()
 }
 
-function caretAt(x, y) {
-  if (document.caretPositionFromPoint) {
-    const p = document.caretPositionFromPoint(x, y)
-    return p ? { node: p.offsetNode, offset: p.offset } : null
-  }
-  if (document.caretRangeFromPoint) {
-    const r = document.caretRangeFromPoint(x, y)
-    return r ? { node: r.startContainer, offset: r.startOffset } : null
-  }
-  return null
-}
-
 function exec(name) {
   const el = vditor?.vditor?.toolbar?.elements?.[name]
   el?.children?.[0]?.click()
@@ -230,20 +218,6 @@ function onEditorClick(e) {
       e.preventDefault()
       e.stopPropagation()
       openNote(Number(m[1]))
-      return
-    }
-  }
-  if (!(e.ctrlKey || e.metaKey)) return
-  const p = caretAt(e.clientX, e.clientY)
-  if (!p || p.node.nodeType !== Node.TEXT_NODE) return
-  const text = p.node.textContent || ''
-  const re = /\[\[(\d+):[^\]]*\]\]/g
-  let m
-  while ((m = re.exec(text))) {
-    if (p.offset >= m.index && p.offset <= m.index + m[0].length) {
-      e.preventDefault()
-      openNote(Number(m[1]))
-      return
     }
   }
 }

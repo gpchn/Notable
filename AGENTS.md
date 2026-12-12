@@ -21,7 +21,7 @@
 - 数据库：应用数据目录的 `notable.db`，WAL 模式。
 - 编辑器：Vditor 4 IR；工具栏隐藏，格式按钮通过 `vditor.vditor.toolbar.elements[...]` 触发。
 - Vditor 运行时资源在 `public/vditor/dist`，配置 `cdn: '/vditor'`；不要改成 CDN，也不要删除该目录（否则离线编辑器无法启动）。
-- 窗口：`decorations: false` 无原生标题栏；窗口按钮悬浮右上角；`dragDropEnabled: false` 用于启用 HTML5 拖拽；拖动区依赖 `data-tauri-drag-region`（标签栏、侧栏标题栏、看板顶栏的空白处）。
+- 窗口：`decorations: false` 无原生标题栏；窗口按钮悬浮右上角；`dragDropEnabled: false` 用于启用 HTML5 拖拽；拖动区依赖 `data-tauri-drag-region`（标签栏、侧栏标题栏、看板顶栏的空白处）；F11 通过 `setFullscreen` 切换全屏，capabilities 需保留 `allow-set-fullscreen` / `allow-is-fullscreen`。
 - 单实例：`tauri-plugin-single-instance` 在 `run()` 里注册，再次启动聚焦已有窗口。
 - 窗口记忆：`App.vue` 用 localStorage 保存窗口大小/位置和打开的标签（`store.js` 的 `notable.session`），启动时恢复。
 - 外链：`open_external` command 校验 http/https 后走 `tauri-plugin-opener`，不要再用 `window.open`。`open_data_dir` 复用同一个插件打开数据目录。
@@ -36,11 +36,11 @@
   - `board_only=1` 表示看板专属笔记：`list_tree` 仍返回（前端 `flat` 需要），但 `buildTree` 不放进普通树；`create_board_note` 在同一事务里创建笔记和卡片。
   - 删除最后一张卡片、列或看板后，`promote_orphan_board_notes` 会把没有卡片的看板专属笔记变回普通笔记，避免“看不见也删不掉”。
   - 删除 = 递归软删除整棵子树进回收站，`trash_root` 标记同一次删除的根。
-  - 硬删除只有逐条永久删除和清空回收站；`restore_note` 会把父级仍在回收站的根挂到根级，`prepare()` 会修复旧的“活跃笔记挂在已删除父级下”状态。`delete_forever` 会先把子树里其他 `trash_root` 的条目挂到根级，避免连带删除另一条回收站记录。
-- `links(from_id, to_id)`：保存时解析 `[[id:标题]]` 与 `[标题](note:ID)`。
+  - 硬删除只有逐条永久删除和清空回收站；`restore_note` 会把父级仍在回收站的根挂到根级。`delete_forever` 会先把子树里其他 `trash_root` 的条目挂到根级，避免连带删除另一条回收站记录。
+- `links(from_id, to_id)`：保存时解析 `[标题](note:ID)`。
 - `boards` / `columns` / `cards`：卡片指向笔记；`position` 控制列内排序。笔记进回收站时卡片保留，`board_data` 只返回活跃笔记的卡片。允许 0 个看板：`ensure_defaults` 只在全新空库（`seeded` 标记缺失且 notes/boards 都为空）时创建默认看板。
 - `settings`：AI `base_url` / `model`。API Key 只在 Windows 凭据管理器（keyring：service `notable`，user `ai_api_key`）。
-- 迁移：`prepare()` 中调用 `drop_legacy_tags()` 删除旧 `tags` 列；修改 schema 时注意旧库兼容。
+- 迁移：不保留旧库兼容；`prepare()` 只创建缺失表、修正看板专属笔记归属并写默认看板。
 
 ## 约定
 

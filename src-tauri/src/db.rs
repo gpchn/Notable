@@ -111,42 +111,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes(
 fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     conn.execute_batch(SCHEMA)?;
-    drop_legacy_tags(conn)?;
-    ensure_board_only_column(conn)?;
     promote_orphan_board_notes(conn)?;
-    detach_active_under_deleted(conn)?;
     ensure_defaults(conn)?;
-    Ok(())
-}
-
-fn drop_legacy_tags(conn: &Connection) -> rusqlite::Result<()> {
-    let has_tags: Option<String> = conn
-        .query_row(
-            "SELECT name FROM pragma_table_info('notes') WHERE name='tags'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if has_tags.is_some() {
-        conn.execute("ALTER TABLE notes DROP COLUMN tags", [])?;
-    }
-    Ok(())
-}
-
-fn ensure_board_only_column(conn: &Connection) -> rusqlite::Result<()> {
-    let has: Option<String> = conn
-        .query_row(
-            "SELECT name FROM pragma_table_info('notes') WHERE name='board_only'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if has.is_none() {
-        conn.execute(
-            "ALTER TABLE notes ADD COLUMN board_only INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
-    }
     Ok(())
 }
 
@@ -155,16 +121,6 @@ fn promote_orphan_board_notes(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE notes SET board_only=0
          WHERE board_only=1 AND id NOT IN (SELECT note_id FROM cards)",
-        [],
-    )?;
-    Ok(())
-}
-
-fn detach_active_under_deleted(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE notes SET parent_id=NULL
-         WHERE deleted_at IS NULL
-           AND parent_id IN (SELECT id FROM notes WHERE deleted_at IS NOT NULL)",
         [],
     )?;
     Ok(())
@@ -605,22 +561,6 @@ pub fn backlinks(conn: &Connection, id: i64) -> rusqlite::Result<Vec<NoteMeta>> 
 fn parse_links(content: &str) -> Vec<i64> {
     let mut ids = Vec::new();
     let mut rest = content;
-    while let Some(start) = rest.find("[[") {
-        let after = &rest[start + 2..];
-        if let Some(end) = after.find("]]") {
-            if let Some((id_part, _)) = after[..end].split_once(':') {
-                if let Ok(id) = id_part.trim().parse::<i64>() {
-                    ids.push(id);
-                }
-            }
-            rest = &after[end + 2..];
-        } else {
-            break;
-        }
-    }
-
-    // 标准 Markdown 内链：[标题](note:123)
-    let mut rest = content;
     while let Some(pos) = rest.find("](note:") {
         let after = &rest[pos + 7..];
         let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -809,39 +749,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drops_legacy_tags_column() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE notes(
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               parent_id INTEGER,
-               title TEXT NOT NULL DEFAULT '',
-               content TEXT NOT NULL DEFAULT '',
-               tags TEXT NOT NULL DEFAULT '',
-               created_at INTEGER NOT NULL,
-               updated_at INTEGER NOT NULL,
-               deleted_at INTEGER,
-               trash_root INTEGER
-             );",
-        )
-        .unwrap();
-        drop_legacy_tags(&conn).unwrap();
-        let has_tags: Option<String> = conn
-            .query_row(
-                "SELECT name FROM pragma_table_info('notes') WHERE name='tags'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .unwrap();
-        assert!(has_tags.is_none());
-    }
-
-    #[test]
     fn parse_internal_links() {
         assert_eq!(
-            parse_links("a [[12:标题]] b [[3:x]] [[bad]] [[4]] [y](note:5) [z](note:abc)"),
-            vec![3, 5, 12]
+            parse_links("[y](note:5) [z](note:abc) [w](note:3) [y](note:5)"),
+            vec![3, 5]
         );
     }
 
@@ -967,7 +878,7 @@ mod tests {
         let conn = open_memory().unwrap();
         let target = create_note(&conn, None, "目标", "").unwrap();
         let src = create_note(&conn, None, "来源", "").unwrap();
-        update_note(&conn, src, "来源", &format!("见 [[{}:目标]]", target)).unwrap();
+        update_note(&conn, src, "来源", &format!("见 [目标](note:{})", target)).unwrap();
         let bl = backlinks(&conn, target).unwrap();
         assert_eq!(bl.len(), 1);
         assert_eq!(bl[0].id, src);
@@ -1158,34 +1069,6 @@ mod tests {
     }
 
     #[test]
-    fn prepare_adds_board_only_column() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE notes(
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               parent_id INTEGER,
-               title TEXT NOT NULL DEFAULT '',
-               content TEXT NOT NULL DEFAULT '',
-               created_at INTEGER NOT NULL,
-               updated_at INTEGER NOT NULL,
-               deleted_at INTEGER,
-               trash_root INTEGER
-             );",
-        )
-        .unwrap();
-        prepare(&conn).unwrap();
-        let has: Option<String> = conn
-            .query_row(
-                "SELECT name FROM pragma_table_info('notes') WHERE name='board_only'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .unwrap();
-        assert!(has.is_some());
-    }
-
-    #[test]
     fn retrieve_scores_title_and_deep_content() {
         let conn = open_memory().unwrap();
         let title = create_note(&conn, None, "项目复盘", "普通内容").unwrap();
@@ -1201,19 +1084,5 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().any(|h| h.id == title));
         assert!(hits.iter().any(|h| h.id == deep));
-    }
-
-    #[test]
-    fn prepare_detaches_active_children_of_trashed_parents() {
-        let conn = open_memory().unwrap();
-        let a = create_note(&conn, None, "A", "").unwrap();
-        let b = create_note(&conn, Some(a), "B", "").unwrap();
-        conn.execute(
-            "UPDATE notes SET deleted_at=1, trash_root=?2 WHERE id=?1",
-            params![a, a],
-        )
-        .unwrap();
-        detach_active_under_deleted(&conn).unwrap();
-        assert_eq!(get_note(&conn, b).unwrap().unwrap().parent_id, None);
     }
 }

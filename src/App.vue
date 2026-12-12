@@ -601,6 +601,11 @@ function menuDelete() {
 
 function onKeydown(e) {
   if (e.defaultPrevented) return
+  if (e.key === 'F11') {
+    e.preventDefault()
+    toggleFullscreen()
+    return
+  }
   if (e.key === 'Escape' && (menu.value || colMenu.value)) {
     menu.value = null
     colMenu.value = null
@@ -626,6 +631,12 @@ function onKeydown(e) {
     e.preventDefault()
     sidebarOpen.value = !sidebarOpen.value
   }
+}
+
+async function toggleFullscreen() {
+  try {
+    await appWindow.setFullscreen(!(await appWindow.isFullscreen()))
+  } catch {}
 }
 
 onMounted(async () => {
