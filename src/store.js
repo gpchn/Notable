@@ -31,6 +31,10 @@ export const state = reactive({
   expandedBoardColumns: {},
   boardBatchMode: false,
   selectedCardIds: [],
+  sidebarBoardBatchMode: false,
+  selectedSidebarBoardIds: [],
+  selectedSidebarColumnIds: [],
+  selectedSidebarCardIds: [],
   trash: [],
   aiConfig: { base_url: '', model: '', has_key: false }
 })
@@ -98,6 +102,18 @@ export async function refreshBoards() {
   state.boardDetails = Object.fromEntries(
     details.filter((d) => d.status === 'fulfilled').map((d) => d.value)
   )
+  const boardIds = new Set(state.boards.map((b) => b.id))
+  const columnIds = new Set(
+    Object.values(state.boardDetails).flatMap((d) => d.columns.map((c) => c.id))
+  )
+  const cardIds = new Set(
+    Object.values(state.boardDetails).flatMap((d) => d.cards.map((c) => c.id))
+  )
+  state.selectedSidebarBoardIds = state.selectedSidebarBoardIds.filter((id) => boardIds.has(id))
+  state.selectedSidebarColumnIds = state.selectedSidebarColumnIds.filter((id) =>
+    columnIds.has(id)
+  )
+  state.selectedSidebarCardIds = state.selectedSidebarCardIds.filter((id) => cardIds.has(id))
   rebuildBoardNoteIds()
 }
 
@@ -333,15 +349,91 @@ export function toggleSelected(id) {
   else state.selectedIds.push(id)
 }
 
+function clearSidebarBoardSelection() {
+  state.selectedSidebarBoardIds = []
+  state.selectedSidebarColumnIds = []
+  state.selectedSidebarCardIds = []
+}
+
 export function setBoardBatchMode(on) {
   state.boardBatchMode = on
   if (!on) state.selectedCardIds = []
+  if (on) {
+    state.sidebarBoardBatchMode = false
+    clearSidebarBoardSelection()
+  }
 }
 
 export function toggleCardSelected(id) {
   const idx = state.selectedCardIds.indexOf(id)
   if (idx >= 0) state.selectedCardIds.splice(idx, 1)
   else state.selectedCardIds.push(id)
+}
+
+export function setSidebarBoardBatchMode(on) {
+  state.sidebarBoardBatchMode = on
+  if (!on) clearSidebarBoardSelection()
+  if (on) {
+    state.boardBatchMode = false
+    state.selectedCardIds = []
+  }
+}
+
+export function toggleSidebarSelected(kind, id) {
+  const key =
+    kind === 'board'
+      ? 'selectedSidebarBoardIds'
+      : kind === 'column'
+        ? 'selectedSidebarColumnIds'
+        : 'selectedSidebarCardIds'
+  const list = state[key]
+  const idx = list.indexOf(id)
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(id)
+}
+
+export async function removeBoardSelection(boardIds, columnIds, cardIds) {
+  const boardSet = new Set(boardIds)
+  const columnSet = new Set(columnIds)
+  const columnBoard = new Map()
+  const cardColumn = new Map()
+  for (const data of Object.values(state.boardDetails)) {
+    for (const col of data.columns) columnBoard.set(col.id, col.board_id)
+    for (const card of data.cards) cardColumn.set(card.id, card.column_id)
+  }
+  const notesCards = []
+  for (const id of boardIds) {
+    const data = state.boardDetails[id]
+    if (data) notesCards.push(...data.cards)
+  }
+  const topColumns = []
+  for (const id of columnIds) {
+    const boardId = columnBoard.get(id)
+    if (boardSet.has(boardId)) continue
+    topColumns.push(id)
+    const data = state.boardDetails[boardId]
+    if (data) notesCards.push(...data.cards.filter((c) => c.column_id === id))
+  }
+  const topCards = []
+  for (const id of cardIds) {
+    const columnId = cardColumn.get(id)
+    if (columnSet.has(columnId) || boardSet.has(columnBoard.get(columnId))) continue
+    topCards.push(id)
+  }
+  try {
+    if (!(await deleteNotesOfCards(notesCards))) return false
+    for (const id of topCards) await api.deleteCard(id)
+    for (const id of topColumns) await api.deleteColumn(id)
+    for (const id of boardIds) await api.deleteBoard(id)
+  } catch (e) {
+    await alertDialog({ title: '移除失败', message: String(e) })
+    await refreshTree()
+    return false
+  }
+  await refreshBoards()
+  await refreshTree()
+  if (state.boardId) await loadBoard(state.boardId)
+  return true
 }
 
 export async function moveNote(id, parentId) {

@@ -27,7 +27,7 @@
 - 外链：`open_external` command 校验 http/https 后走 `tauri-plugin-opener`，不要再用 `window.open`。`open_data_dir` 复用同一个插件打开数据目录。
 - AI 检索：`db::retrieve` 一次扫描，按“命中的不同词数 × IDF”排序，前端 `src/lib/terms.js` 生成 2/3 字滑窗；不要恢复“每个词一次 search”或按出现次数累加。
 - AI 回答：`AiPanel.vue` 发送最近 4 轮历史，片段编号【1】…，用 `Vditor.md2html`（`cdn: '/vditor'`、`sanitize: true`）渲染 Markdown。
-- 看板侧栏：`store.js` 的 `boardDetails` 保存所有看板的列/卡片，`boardNoteIds` 用于在普通笔记树里标记看板笔记；卡片标题在保存/改名时同步。看板批量管理用 `boardBatchMode` / `selectedCardIds`，只移除卡片；列内「+」调 `create_board_note` 创建看板专属笔记。删除列/看板前先用 `deleteNotesOfCards` 按顶层 note id 调 `delete_note`（软删除），再删列/板；不要只删卡片。
+- 看板侧栏：`store.js` 的 `boardDetails` 保存所有看板的列/卡片，`boardNoteIds` 用于在普通笔记树里标记看板笔记；卡片标题在保存/改名时同步。看板批量管理分两处：侧栏用 `sidebarBoardBatchMode` / `selectedSidebarBoardIds` / `selectedSidebarColumnIds` / `selectedSidebarCardIds`（可跨看板选看板、列、卡片；删看板/列会先软删除其中笔记，卡片只移除），看板顶栏用 `boardBatchMode` / `selectedCardIds`（仅当前看板卡片），两者互斥；列内「+」调 `create_board_note` 创建看板专属笔记。删除列/看板前先用 `deleteNotesOfCards` 按顶层 note id 调 `delete_note`（软删除），再删列/板；不要只删卡片。
 
 ## 数据模型
 

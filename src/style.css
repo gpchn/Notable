@@ -362,6 +362,12 @@ input, textarea, select,
   color: var(--accent-ink);
   font-weight: 600;
 }
+.board-row.selected,
+.board-row.selected:hover,
+.board-col-row.selected,
+.board-col-row.selected:hover,
+.board-note-row.selected,
+.board-note-row.selected:hover { background: var(--accent-soft); }
 .board-row.active::before,
 .board-note-row.active::before {
   content: "";
@@ -1106,7 +1112,7 @@ input, textarea, select,
 }
 .card-del:hover { background: var(--panel-3); color: var(--ink); }
 .card:hover .card-del, .card:focus-within .card-del { visibility: visible; }
-.board-toolbar { padding: 0; gap: 0; }
+.board-toolbar { padding: 0 120px 0 0; gap: 0; }
 .board-add-column {
   height: 40px;
   padding: 0 10px;
@@ -1117,26 +1123,29 @@ input, textarea, select,
 }
 .board-add-column:hover { background: var(--panel-2); color: var(--ink); }
 .board-batch-toggle {
-  margin-left: auto;
   width: 40px;
   height: 40px;
   min-width: 40px;
   min-height: 40px;
 }
 .board-batch-count {
-  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  height: 40px;
+  padding: 0 10px;
   color: var(--muted);
   font-size: 12.5px;
   white-space: nowrap;
 }
 .board-batch-actions { display: flex; align-items: stretch; }
-.board-batch-actions button {
+.board-batch-actions .icon-btn {
+  width: 40px;
   height: 40px;
-  padding: 0 12px;
-  color: var(--muted);
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  align-self: stretch;
 }
-.board-batch-actions button:hover { background: var(--panel-2); color: var(--ink); }
-.board-batch-actions button:disabled { opacity: 0.45; cursor: not-allowed; }
 .board-batch-actions .danger { color: var(--danger); }
 
 /* ---------- Trash ---------- */

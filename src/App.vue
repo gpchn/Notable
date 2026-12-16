@@ -13,6 +13,9 @@ import {
   setBatchMode,
   toggleSelected,
   setBoardBatchMode,
+  setSidebarBoardBatchMode,
+  toggleSidebarSelected,
+  removeBoardSelection,
   createBoardNote,
   removeBoardColumn,
   startColumnRename,
@@ -119,6 +122,13 @@ const filteredTrash = computed(() => {
   return state.trash.filter((t) => (t.title || '').toLowerCase().includes(q))
 })
 
+const sidebarBoardSelectionCount = computed(
+  () =>
+    state.selectedSidebarBoardIds.length +
+    state.selectedSidebarColumnIds.length +
+    state.selectedSidebarCardIds.length
+)
+
 watch(
   () => state.currentId,
   async () => {
@@ -148,11 +158,40 @@ function boardCards(boardId, columnId) {
 }
 
 function onSidebarCardDragStart(e, card) {
+  if (state.sidebarBoardBatchMode) {
+    e.preventDefault()
+    return
+  }
   e.dataTransfer.setData('text/x-notable-card', String(card.id))
   e.dataTransfer.effectAllowed = 'move'
 }
 
+function onSidebarBoardClick(id) {
+  if (state.sidebarBoardBatchMode) {
+    toggleSidebarSelected('board', id)
+    return
+  }
+  openBoard(id)
+}
+
+function onSidebarColumnClick(boardId, columnId) {
+  if (state.sidebarBoardBatchMode) {
+    toggleSidebarSelected('column', columnId)
+    return
+  }
+  focusBoardColumn(boardId, columnId)
+}
+
+function onSidebarCardClick(boardId, card) {
+  if (state.sidebarBoardBatchMode) {
+    toggleSidebarSelected('card', card.id)
+    return
+  }
+  openBoardNote(boardId, card.note_id)
+}
+
 async function dropCardOnColumn(e, boardId, columnId) {
+  if (state.sidebarBoardBatchMode) return
   const id = Number(e.dataTransfer.getData('text/x-notable-card'))
   if (!id) return
   const card = Object.values(state.boardDetails)
@@ -244,31 +283,66 @@ async function batchRemove() {
   if (await removeNotes([...state.selectedIds])) exitBatch()
 }
 
-function enterBoardBatch() {
-  setBoardBatchMode(true)
+function toggleBoardBatch() {
+  setBoardBatchMode(!state.boardBatchMode)
 }
 
 function exitBoardBatch() {
   setBoardBatchMode(false)
 }
 
-async function batchRemoveCards() {
-  if (!state.selectedCardIds.length) return
+function enterSidebarBoardBatch() {
+  menu.value = null
+  colMenu.value = null
+  state.renamingColumnId = null
+  setSidebarBoardBatchMode(true)
+}
+
+function exitSidebarBoardBatch() {
+  setSidebarBoardBatchMode(false)
+}
+
+async function removeCards(cardIds) {
   const ok = await confirmDialog({
     title: '批量移除卡片',
-    message: `选中的 ${state.selectedCardIds.length} 张卡片会从看板移除，笔记本身不会删除。`,
+    message: `选中的 ${cardIds.length} 张卡片会从看板移除，笔记本身不会删除。`,
     confirmText: '移除',
     danger: true
   })
   if (!ok) return
   try {
-    for (const id of [...state.selectedCardIds]) await api.deleteCard(id)
+    for (const id of cardIds) await api.deleteCard(id)
   } catch (e) {
     await alertDialog({ title: '移除失败', message: String(e) })
   }
   setBoardBatchMode(false)
+  setSidebarBoardBatchMode(false)
+  await refreshBoards()
   if (state.boardId) await loadBoard(state.boardId)
   await refreshTree()
+}
+
+async function batchRemoveCards() {
+  if (!state.selectedCardIds.length) return
+  await removeCards([...state.selectedCardIds])
+}
+
+async function batchRemoveSidebarCards() {
+  if (!sidebarBoardSelectionCount.value) return
+  const boardIds = [...state.selectedSidebarBoardIds]
+  const columnIds = [...state.selectedSidebarColumnIds]
+  const cardIds = [...state.selectedSidebarCardIds]
+  const hasContainer = boardIds.length > 0 || columnIds.length > 0
+  const ok = await confirmDialog({
+    title: hasContainer ? '批量移除' : '批量移除卡片',
+    message: hasContainer
+      ? `选中的 ${sidebarBoardSelectionCount.value} 项将被移除；看板或列中的笔记会一起移入回收站，单独的卡片只从看板移除。`
+      : `选中的 ${cardIds.length} 张卡片会从看板移除，笔记本身不会删除。`,
+    confirmText: '移除',
+    danger: true
+  })
+  if (!ok) return
+  if (await removeBoardSelection(boardIds, columnIds, cardIds)) exitSidebarBoardBatch()
 }
 
 async function clearTrash() {
@@ -422,6 +496,7 @@ async function setView(v) {
   }
   if (state.batchMode) setBatchMode(false)
   if (state.boardBatchMode) setBoardBatchMode(false)
+  if (state.sidebarBoardBatchMode) setSidebarBoardBatchMode(false)
   state.view = v
   sidebarOpen.value = true
   if (v === 'search' || v === 'ai') {
@@ -527,6 +602,7 @@ function openMenu(e, id) {
 }
 
 function openColumnMenu(col, e, surface = 'sidebar') {
+  if (state.sidebarBoardBatchMode) return
   menu.value = null
   const width = 160
   const height = 80
@@ -550,7 +626,7 @@ watch(
 )
 
 function onColumnKey(e, col) {
-  if (e.key !== 'F2') return
+  if (e.key !== 'F2' || state.sidebarBoardBatchMode) return
   e.preventDefault()
   startColumnRename(col, 'sidebar')
 }
@@ -871,17 +947,61 @@ onBeforeUnmount(() => {
 
         <template v-else-if="state.view === 'boards'">
           <div class="side-head" data-tauri-drag-region>
-            <span>看板</span>
+            <span>
+              {{
+                state.sidebarBoardBatchMode
+                  ? '已选 ' + sidebarBoardSelectionCount + ' 项'
+                  : '看板'
+              }}
+            </span>
             <span class="side-head-actions">
-              <button class="icon-btn" title="新建看板" aria-label="新建看板" @click="addBoard">
-                <Icon name="plus" :size="14" />
-              </button>
+              <template v-if="state.sidebarBoardBatchMode">
+                <button
+                  class="icon-btn"
+                  title="移除选中项"
+                  aria-label="移除选中项"
+                  :disabled="!sidebarBoardSelectionCount"
+                  @click="batchRemoveSidebarCards"
+                >
+                  <Icon name="trash" :size="14" />
+                </button>
+                <button
+                  class="icon-btn"
+                  title="退出批量管理"
+                  aria-label="退出批量管理"
+                  @click="exitSidebarBoardBatch"
+                >
+                  <Icon name="x" :size="14" />
+                </button>
+              </template>
+              <template v-else>
+                <button
+                  class="icon-btn"
+                  title="批量管理"
+                  aria-label="批量管理"
+                  @click="enterSidebarBoardBatch"
+                >
+                  <Icon name="check-square" :size="14" />
+                </button>
+                <button class="icon-btn" title="新建看板" aria-label="新建看板" @click="addBoard">
+                  <Icon name="plus" :size="14" />
+                </button>
+              </template>
             </span>
           </div>
           <div class="board-list">
             <div v-if="!state.boards.length" class="side-muted">还没有看板</div>
             <div v-for="b in state.boards" :key="b.id" class="board-entry">
-              <div class="board-row" :class="{ active: b.id === state.boardId }">
+              <div
+                class="board-row"
+                :class="{
+                  active: b.id === state.boardId,
+                  selected:
+                    state.sidebarBoardBatchMode &&
+                    state.selectedSidebarBoardIds.includes(b.id)
+                }"
+                @click="onSidebarBoardClick(b.id)"
+              >
                 <button
                   class="board-twisty"
                   :aria-label="state.expandedBoards[b.id] ? '收起看板' : '展开看板'"
@@ -892,8 +1012,20 @@ onBeforeUnmount(() => {
                     :size="14"
                   />
                 </button>
-                <button class="board-item" @click="openBoard(b.id)">{{ b.name }}</button>
-                <span class="row-actions">
+                <span
+                  v-if="state.sidebarBoardBatchMode"
+                  class="tree-check"
+                  :class="{ on: state.selectedSidebarBoardIds.includes(b.id) }"
+                  aria-hidden="true"
+                >
+                  <Icon
+                    v-if="state.selectedSidebarBoardIds.includes(b.id)"
+                    name="check"
+                    :size="13"
+                  />
+                </span>
+                <button class="board-item" type="button">{{ b.name }}</button>
+                <span v-if="!state.sidebarBoardBatchMode" class="row-actions">
                   <button
                     title="重命名看板"
                     aria-label="重命名看板"
@@ -923,8 +1055,13 @@ onBeforeUnmount(() => {
                 >
                   <div
                     class="board-col-row"
+                    :class="{
+                      selected:
+                        state.sidebarBoardBatchMode &&
+                        state.selectedSidebarColumnIds.includes(col.id)
+                    }"
                     tabindex="0"
-                    @click="focusBoardColumn(b.id, col.id)"
+                    @click="onSidebarColumnClick(b.id, col.id)"
                     @keydown="onColumnKey($event, col)"
                     @contextmenu.prevent.stop="openColumnMenu(col, $event)"
                     @dragover.prevent
@@ -946,6 +1083,18 @@ onBeforeUnmount(() => {
                         :size="14"
                       />
                     </button>
+                    <span
+                      v-if="state.sidebarBoardBatchMode"
+                      class="tree-check"
+                      :class="{ on: state.selectedSidebarColumnIds.includes(col.id) }"
+                      aria-hidden="true"
+                    >
+                      <Icon
+                        v-if="state.selectedSidebarColumnIds.includes(col.id)"
+                        name="check"
+                        :size="13"
+                      />
+                    </span>
                     <input
                       v-if="
                         state.renamingColumnId === col.id &&
@@ -962,7 +1111,7 @@ onBeforeUnmount(() => {
                     />
                     <span v-else class="board-col-name">{{ col.name }}</span>
                     <span class="board-col-tail">
-                      <span class="row-actions">
+                      <span v-if="!state.sidebarBoardBatchMode" class="row-actions">
                         <button
                           title="在本列新建笔记"
                           aria-label="在本列新建笔记"
@@ -991,14 +1140,32 @@ onBeforeUnmount(() => {
                         v-for="card in boardCards(b.id, col.id)"
                         :key="card.id"
                         class="board-note-row"
-                        :class="{ active: card.note_id === state.currentId }"
-                        draggable="true"
+                        :class="{
+                          active: card.note_id === state.currentId,
+                          selected:
+                            state.sidebarBoardBatchMode &&
+                            state.selectedSidebarCardIds.includes(card.id)
+                        }"
+                        :draggable="!state.sidebarBoardBatchMode"
                         @dragstart="onSidebarCardDragStart($event, card)"
+                        @click="onSidebarCardClick(b.id, card)"
                       >
-                        <button class="board-note" @click="openBoardNote(b.id, card.note_id)">
+                        <span
+                          v-if="state.sidebarBoardBatchMode"
+                          class="tree-check"
+                          :class="{ on: state.selectedSidebarCardIds.includes(card.id) }"
+                          aria-hidden="true"
+                        >
+                          <Icon
+                            v-if="state.selectedSidebarCardIds.includes(card.id)"
+                            name="check"
+                            :size="13"
+                          />
+                        </span>
+                        <button class="board-note" type="button">
                           <span>{{ card.title || '未命名笔记' }}</span>
                         </button>
-                        <span class="row-actions">
+                        <span v-if="!state.sidebarBoardBatchMode" class="row-actions">
                           <button
                             title="在本列新建笔记"
                             aria-label="在本列新建笔记"
@@ -1142,36 +1309,42 @@ onBeforeUnmount(() => {
           class="editor-bar board-toolbar"
           data-tauri-drag-region
         >
-          <button
-            v-if="!state.boardBatchMode && state.boardId"
-            class="board-add-column"
-            title="新建列"
-            @click="addColumn"
-          >
-            <Icon name="plus" :size="14" /> 新列
-          </button>
+          <template v-if="state.boardId">
+            <button class="board-add-column" title="新建列" @click="addColumn">
+              <Icon name="plus" :size="14" /> 新列
+            </button>
+            <button
+              class="icon-btn board-batch-toggle"
+              :class="{ on: state.boardBatchMode }"
+              :title="state.boardBatchMode ? '退出批量管理' : '批量管理'"
+              :aria-label="state.boardBatchMode ? '退出批量管理' : '批量管理'"
+              @click="toggleBoardBatch"
+            >
+              <Icon name="check-square" :size="15" />
+            </button>
+          </template>
           <template v-if="state.boardBatchMode">
             <span class="board-batch-count">已选 {{ state.selectedCardIds.length }} 张卡片</span>
             <span class="board-batch-actions">
               <button
-                class="danger"
+                class="icon-btn danger"
+                title="移除选中卡片"
+                aria-label="移除选中卡片"
                 :disabled="!state.selectedCardIds.length"
                 @click="batchRemoveCards"
               >
-                移除
+                <Icon name="trash" :size="15" />
               </button>
-              <button @click="exitBoardBatch">取消</button>
+              <button
+                class="icon-btn"
+                title="退出批量管理"
+                aria-label="退出批量管理"
+                @click="exitBoardBatch"
+              >
+                <Icon name="x" :size="15" />
+              </button>
             </span>
           </template>
-          <button
-            v-else-if="state.boardId"
-            class="icon-btn board-batch-toggle"
-            title="批量管理"
-            aria-label="批量管理"
-            @click="enterBoardBatch"
-          >
-            <Icon name="check-square" :size="15" />
-          </button>
         </div>
 
         <NoteEditor v-if="state.mode === 'notes' && state.note" />
