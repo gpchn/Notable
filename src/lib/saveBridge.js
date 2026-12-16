@@ -9,22 +9,12 @@ export function setFlusher(fn, hasPending, discard) {
 }
 
 export function clearFlusher(fn) {
-  if (flusher === fn) {
-    flusher = null
-    pendingChecker = null
-    discarder = null
-  }
+  if (flusher !== fn) return
+  flusher = null
+  pendingChecker = null
+  discarder = null
 }
 
-export function hasPendingChanges() {
-  return pendingChecker ? pendingChecker() : false
-}
-
-export async function flushPending() {
-  if (!flusher) return true
-  return (await flusher()) !== false
-}
-
-export function discardPending() {
-  discarder?.()
-}
+export const hasPendingChanges = () => (pendingChecker ? pendingChecker() : false)
+export const flushPending = async () => !flusher || (await flusher()) !== false
+export const discardPending = () => discarder?.()

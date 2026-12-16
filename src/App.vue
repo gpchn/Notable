@@ -29,8 +29,8 @@ import {
   emptyTrash,
   restoreTrash,
   deleteForever
-} from './store'
-import * as api from './lib/api'
+} from './store.js'
+import * as api from './lib/api.js'
 import Icon from './components/Icon.vue'
 import TreeItem from './components/TreeItem.vue'
 import NoteEditor from './components/NoteEditor.vue'
@@ -38,8 +38,8 @@ import BoardView from './components/BoardView.vue'
 import AiPanel from './components/AiPanel.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import AppDialog from './components/AppDialog.vue'
-import { confirmDialog, promptDialog, alertDialog, saveChoiceDialog } from './dialog'
-import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge'
+import { confirmDialog, promptDialog, alertDialog, saveChoiceDialog } from './dialog.js'
+import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge.js'
 
 const appWindow = getCurrentWindow()
 const isMaximized = ref(false)
@@ -50,6 +50,18 @@ const sidebarWidth = ref(Number.isFinite(savedWidth) && savedWidth >= 200 ? save
 const menu = ref(null)
 const colMenu = ref(null)
 const tabsEl = ref(null)
+const searchQ = ref('')
+const hits = ref([])
+const searchError = ref('')
+const trashQuery = ref('')
+const navItems = [
+  ['notes', 'note', '笔记'],
+  ['boards', 'board', '看板'],
+  ['search', 'search', '搜索'],
+  ['trash', 'trash', '回收站'],
+  ['ai', 'sparkles', 'AI 助手']
+]
+
 let unlistenClose = null
 let unlistenResize = null
 let unlistenMove = null
@@ -58,12 +70,11 @@ let closeConfirmed = false
 let closeDiscard = false
 let resizeStartX = 0
 let resizeStartWidth = 0
-const searchQ = ref('')
-const hits = ref([])
-const searchError = ref('')
-const trashQuery = ref('')
 let searchTimer = null
 let searchSeq = 0
+
+const confirmDanger = (title, message, confirmText) =>
+  confirmDialog({ title, message, confirmText, danger: true })
 
 function ancestorsOf(id) {
   const out = []
@@ -75,15 +86,10 @@ function ancestorsOf(id) {
   }
   return out // 最近的父级在前
 }
-
 const tabs = computed(() => {
   const list = state.openTabs.map((id) => {
     const meta = state.flat.find((n) => n.id === id)
-    return {
-      id,
-      title: state.note?.id === id ? state.note.title : meta?.title ?? '',
-      dir: []
-    }
+    return { id, title: state.note?.id === id ? state.note.title : (meta?.title ?? ''), dir: [] }
   })
   const groups = new Map()
   for (const t of list) {
@@ -113,15 +119,11 @@ const tabs = computed(() => {
   }
   return list
 })
-
 const activeNoteIds = computed(() => new Set(state.flat.map((n) => n.id)))
-
 const filteredTrash = computed(() => {
   const q = trashQuery.value.trim().toLowerCase()
-  if (!q) return state.trash
-  return state.trash.filter((t) => (t.title || '').toLowerCase().includes(q))
+  return q ? state.trash.filter((t) => (t.title || '').toLowerCase().includes(q)) : state.trash
 })
-
 const sidebarBoardSelectionCount = computed(
   () =>
     state.selectedSidebarBoardIds.length +
@@ -133,7 +135,9 @@ watch(
   () => state.currentId,
   async () => {
     await nextTick()
-    tabsEl.value?.querySelector('.tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    tabsEl.value
+      ?.querySelector('.tab.active')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }
 )
 
@@ -142,12 +146,10 @@ function onTabsWheel(e) {
   e.currentTarget.scrollLeft += e.deltaY
   e.preventDefault()
 }
-
-function toggleBoard(id) {
+const toggleBoard = (id) => {
   state.expandedBoards[id] = !state.expandedBoards[id]
 }
-
-function toggleColumn(id) {
+const toggleColumn = (id) => {
   state.expandedBoardColumns[id] = state.expandedBoardColumns[id] === false
 }
 
@@ -167,27 +169,18 @@ function onSidebarCardDragStart(e, card) {
 }
 
 function onSidebarBoardClick(id) {
-  if (state.sidebarBoardBatchMode) {
-    toggleSidebarSelected('board', id)
-    return
-  }
-  openBoard(id)
+  if (state.sidebarBoardBatchMode) toggleSidebarSelected('board', id)
+  else openBoard(id)
 }
 
 function onSidebarColumnClick(boardId, columnId) {
-  if (state.sidebarBoardBatchMode) {
-    toggleSidebarSelected('column', columnId)
-    return
-  }
-  focusBoardColumn(boardId, columnId)
+  if (state.sidebarBoardBatchMode) toggleSidebarSelected('column', columnId)
+  else focusBoardColumn(boardId, columnId)
 }
 
 function onSidebarCardClick(boardId, card) {
-  if (state.sidebarBoardBatchMode) {
-    toggleSidebarSelected('card', card.id)
-    return
-  }
-  openBoardNote(boardId, card.note_id)
+  if (state.sidebarBoardBatchMode) toggleSidebarSelected('card', card.id)
+  else openBoardNote(boardId, card.note_id)
 }
 
 async function dropCardOnColumn(e, boardId, columnId) {
@@ -233,26 +226,17 @@ function onSearch() {
   }, 200)
 }
 
-async function pickHit(id) {
-  await openNote(id, true)
-}
-
-async function addChild(id) {
-  await newNote(id)
-}
-
 async function onTreeDrop(e) {
   const id = Number(e.dataTransfer.getData('text/x-notable-note'))
   if (id) await moveNote(id, null)
 }
 
 async function remove(id) {
-  const ok = await confirmDialog({
-    title: '删除笔记',
-    message: '这篇笔记及其所有子笔记会一起移入回收站。',
-    confirmText: '移入回收站',
-    danger: true
-  })
+  const ok = await confirmDanger(
+    '删除笔记',
+    '这篇笔记及其所有子笔记会一起移入回收站。',
+    '移入回收站'
+  )
   if (ok) await removeNote(id)
 }
 
@@ -267,28 +251,14 @@ function enterBatch() {
   setBatchMode(true)
 }
 
-function exitBatch() {
-  setBatchMode(false)
-}
-
 async function batchRemove() {
   if (!state.selectedIds.length) return
-  const ok = await confirmDialog({
-    title: '批量删除',
-    message: `选中的 ${state.selectedIds.length} 项及其所有子笔记会一起移入回收站。`,
-    confirmText: '移入回收站',
-    danger: true
-  })
-  if (!ok) return
-  if (await removeNotes([...state.selectedIds])) exitBatch()
-}
-
-function toggleBoardBatch() {
-  setBoardBatchMode(!state.boardBatchMode)
-}
-
-function exitBoardBatch() {
-  setBoardBatchMode(false)
+  const ok = await confirmDanger(
+    '批量删除',
+    `选中的 ${state.selectedIds.length} 项及其所有子笔记会一起移入回收站。`,
+    '移入回收站'
+  )
+  if (ok && (await removeNotes([...state.selectedIds]))) setBatchMode(false)
 }
 
 function enterSidebarBoardBatch() {
@@ -298,17 +268,12 @@ function enterSidebarBoardBatch() {
   setSidebarBoardBatchMode(true)
 }
 
-function exitSidebarBoardBatch() {
-  setSidebarBoardBatchMode(false)
-}
-
 async function removeCards(cardIds) {
-  const ok = await confirmDialog({
-    title: '批量移除卡片',
-    message: `选中的 ${cardIds.length} 张卡片会从看板移除，笔记本身不会删除。`,
-    confirmText: '移除',
-    danger: true
-  })
+  const ok = await confirmDanger(
+    '批量移除卡片',
+    `选中的 ${cardIds.length} 张卡片会从看板移除，笔记本身不会删除。`,
+    '移除'
+  )
   if (!ok) return
   try {
     for (const id of cardIds) await api.deleteCard(id)
@@ -323,8 +288,7 @@ async function removeCards(cardIds) {
 }
 
 async function batchRemoveCards() {
-  if (!state.selectedCardIds.length) return
-  await removeCards([...state.selectedCardIds])
+  if (state.selectedCardIds.length) await removeCards([...state.selectedCardIds])
 }
 
 async function batchRemoveSidebarCards() {
@@ -333,41 +297,22 @@ async function batchRemoveSidebarCards() {
   const columnIds = [...state.selectedSidebarColumnIds]
   const cardIds = [...state.selectedSidebarCardIds]
   const hasContainer = boardIds.length > 0 || columnIds.length > 0
-  const ok = await confirmDialog({
-    title: hasContainer ? '批量移除' : '批量移除卡片',
-    message: hasContainer
-      ? `选中的 ${sidebarBoardSelectionCount.value} 项将被移除；看板或列中的笔记会一起移入回收站，单独的卡片只从看板移除。`
-      : `选中的 ${cardIds.length} 张卡片会从看板移除，笔记本身不会删除。`,
-    confirmText: '移除',
-    danger: true
-  })
-  if (!ok) return
-  if (await removeBoardSelection(boardIds, columnIds, cardIds)) exitSidebarBoardBatch()
+  const message = hasContainer
+    ? `选中的 ${sidebarBoardSelectionCount.value} 项将被移除；看板或列中的笔记会一起移入回收站，单独的卡片只从看板移除。`
+    : `选中的 ${cardIds.length} 张卡片会从看板移除，笔记本身不会删除。`
+  const ok = await confirmDanger(hasContainer ? '批量移除' : '批量移除卡片', message, '移除')
+  if (ok && (await removeBoardSelection(boardIds, columnIds, cardIds)))
+    setSidebarBoardBatchMode(false)
 }
 
 async function clearTrash() {
-  const ok = await confirmDialog({
-    title: '清空回收站',
-    message: '回收站里的所有笔记将被永久删除，无法恢复。',
-    confirmText: '清空',
-    danger: true
-  })
-  if (!ok) return
-  await emptyTrash()
-}
-
-async function restoreTrashItem(id) {
-  await restoreTrash(id)
+  if (await confirmDanger('清空回收站', '回收站里的所有笔记将被永久删除，无法恢复。', '清空'))
+    await emptyTrash()
 }
 
 async function deleteTrashItem(id) {
-  const ok = await confirmDialog({
-    title: '永久删除',
-    message: '这棵笔记树将被永久删除，无法恢复。',
-    confirmText: '永久删除',
-    danger: true
-  })
-  if (ok) await deleteForever(id)
+  if (await confirmDanger('永久删除', '这棵笔记树将被永久删除，无法恢复。', '永久删除'))
+    await deleteForever(id)
 }
 
 async function refreshMaximized() {
@@ -384,9 +329,8 @@ async function restoreWindow() {
   if (!saved) return
   try {
     if (saved.w && saved.h) await appWindow.setSize(new PhysicalSize(saved.w, saved.h))
-    if (saved.x != null && saved.y != null) {
+    if (saved.x != null && saved.y != null)
       await appWindow.setPosition(new PhysicalPosition(saved.x, saved.y))
-    }
   } catch {}
 }
 
@@ -404,18 +348,8 @@ function scheduleGeometrySave() {
     } catch {}
   }, 300)
 }
-
-async function minimizeWindow() {
-  try {
-    await appWindow.minimize()
-  } catch {}
-}
-
-async function toggleMaximize() {
-  try {
-    await appWindow.toggleMaximize()
-  } catch {}
-}
+const minimizeWindow = () => appWindow.minimize().catch(() => {})
+const toggleMaximize = () => appWindow.toggleMaximize().catch(() => {})
 
 async function closeWindow() {
   try {
@@ -427,9 +361,7 @@ async function closeWindow() {
         discardPending()
         closeDiscard = true
       }
-    } else if (!(await flushPending())) {
-      return
-    }
+    } else if (!(await flushPending())) return
     closeConfirmed = true
     await appWindow.close()
   } catch {
@@ -451,10 +383,13 @@ function startResize(e) {
   try {
     e.currentTarget.setPointerCapture(e.pointerId)
   } catch {}
-  window.addEventListener('pointermove', onResize)
-  window.addEventListener('pointerup', stopResize)
-  window.addEventListener('pointercancel', stopResize)
-  window.addEventListener('blur', stopResize)
+  for (const [type, fn] of [
+    ['pointermove', onResize],
+    ['pointerup', stopResize],
+    ['pointercancel', stopResize],
+    ['blur', stopResize]
+  ])
+    window.addEventListener(type, fn)
   document.body.style.cursor = 'col-resize'
   document.body.style.userSelect = 'none'
 }
@@ -464,10 +399,13 @@ function onResize(e) {
 }
 
 function stopResize() {
-  window.removeEventListener('pointermove', onResize)
-  window.removeEventListener('pointerup', stopResize)
-  window.removeEventListener('pointercancel', stopResize)
-  window.removeEventListener('blur', stopResize)
+  for (const [type, fn] of [
+    ['pointermove', onResize],
+    ['pointerup', stopResize],
+    ['pointercancel', stopResize],
+    ['blur', stopResize]
+  ])
+    window.removeEventListener(type, fn)
   document.body.style.cursor = ''
   document.body.style.userSelect = ''
   localStorage.setItem('notable.sidebarWidth', String(sidebarWidth.value))
@@ -535,11 +473,7 @@ async function openBoard(id) {
 }
 
 async function addBoard() {
-  const name = await promptDialog({
-    title: '新建看板',
-    value: '新看板',
-    placeholder: '看板名称'
-  })
+  const name = await promptDialog({ title: '新建看板', value: '新看板', placeholder: '看板名称' })
   if (!name) return
   const id = await api.createBoard(name)
   await refreshBoards()
@@ -555,24 +489,14 @@ async function addColumn() {
 }
 
 async function renameBoard(b) {
-  const name = await promptDialog({
-    title: '重命名看板',
-    value: b.name,
-    placeholder: '看板名称'
-  })
+  const name = await promptDialog({ title: '重命名看板', value: b.name, placeholder: '看板名称' })
   if (!name || name === b.name) return
   await api.renameBoard(b.id, name)
   await refreshBoards()
 }
 
 async function removeBoard(b) {
-  const ok = await confirmDialog({
-    title: '删除看板',
-    message: '看板里的列、卡片和笔记会一起移入回收站。',
-    confirmText: '删除',
-    danger: true
-  })
-  if (!ok) return
+  if (!(await confirmDanger('删除看板', '看板里的列、卡片和笔记会一起移入回收站。', '删除'))) return
   if (!(await deleteBoardContents(b.id))) return
   if (state.boardId === b.id) {
     setBoardBatchMode(false)
@@ -592,25 +516,21 @@ async function removeBoardNote(noteId) {
 function openMenu(e, id) {
   if (state.batchMode) return
   colMenu.value = null
-  const width = 160
-  const height = 104
   menu.value = {
     id,
-    x: Math.max(0, Math.min(e.clientX, window.innerWidth - width)),
-    y: Math.max(0, Math.min(e.clientY, window.innerHeight - height))
+    x: Math.max(0, Math.min(e.clientX, window.innerWidth - 160)),
+    y: Math.max(0, Math.min(e.clientY, window.innerHeight - 104))
   }
 }
 
 function openColumnMenu(col, e, surface = 'sidebar') {
   if (state.sidebarBoardBatchMode) return
   menu.value = null
-  const width = 160
-  const height = 80
   colMenu.value = {
     col,
     surface,
-    x: Math.max(0, Math.min(e.clientX, window.innerWidth - width)),
-    y: Math.max(0, Math.min(e.clientY, window.innerHeight - height))
+    x: Math.max(0, Math.min(e.clientX, window.innerWidth - 160)),
+    y: Math.max(0, Math.min(e.clientY, window.innerHeight - 80))
   }
 }
 
@@ -652,27 +572,21 @@ async function focusBoardColumn(boardId, columnId) {
     if (state.mode !== 'boards') state.mode = 'boards'
   }
   await nextTick()
-  const el = document.querySelector(`.column[data-column-id="${columnId}"]`)
-  el?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' })
+  document
+    .querySelector(`.column[data-column-id="${columnId}"]`)
+    ?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' })
 }
 
 function startRename(id) {
-  const meta = state.flat.find((n) => n.id === id)
-  state.renameDraft = meta?.title || ''
+  state.renameDraft = state.flat.find((n) => n.id === id)?.title || ''
   state.renamingId = id
   menu.value = null
 }
 
-function menuNewChild() {
+function menuAction(fn) {
   const id = menu.value?.id
   menu.value = null
-  if (id != null) newNote(id)
-}
-
-function menuDelete() {
-  const id = menu.value?.id
-  menu.value = null
-  if (id != null) remove(id)
+  if (id != null) fn(id)
 }
 
 function onKeydown(e) {
@@ -688,22 +602,18 @@ function onKeydown(e) {
     return
   }
   const mod = e.ctrlKey && !e.shiftKey && !e.altKey && !e.isComposing
-  if (mod && e.key.toLowerCase() === 'w') {
+  const key = e.key.toLowerCase()
+  if (mod && (key === 'w' || key === 't')) {
     e.preventDefault()
     menu.value = null
     if (document.querySelector('.modal-mask')) return
-    if (state.mode === 'notes' && state.currentId != null) closeTab(state.currentId)
-    return
-  }
-  if (mod && e.key.toLowerCase() === 't') {
-    e.preventDefault()
-    menu.value = null
-    if (document.querySelector('.modal-mask')) return
-    if (state.mode === 'boards') addBoard()
+    if (key === 'w') {
+      if (state.mode === 'notes' && state.currentId != null) closeTab(state.currentId)
+    } else if (state.mode === 'boards') addBoard()
     else newNote(null)
     return
   }
-  if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && key === 'b') {
     e.preventDefault()
     sidebarOpen.value = !sidebarOpen.value
   }
@@ -715,40 +625,40 @@ async function toggleFullscreen() {
   } catch {}
 }
 
+async function onCloseRequested(event) {
+  try {
+    const discard = closeDiscard
+    closeDiscard = false
+    if (discard) {
+      closeConfirmed = false
+      return
+    }
+    const confirmed = closeConfirmed
+    closeConfirmed = false
+    if (!confirmed && hasPendingChanges()) {
+      const choice = await saveChoiceDialog()
+      if (!choice || choice === 'cancel') {
+        event.preventDefault()
+        return
+      }
+      if (choice === 'discard') {
+        discardPending()
+        return
+      }
+      if (choice === 'save' && !(await flushPending())) event.preventDefault()
+      return
+    }
+    if (!(await flushPending())) event.preventDefault()
+  } catch {
+    event.preventDefault()
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('resize', refreshMaximized)
   window.addEventListener('keydown', onKeydown)
   try {
-    unlistenClose = await appWindow.onCloseRequested(async (event) => {
-      try {
-        const discard = closeDiscard
-        closeDiscard = false
-        if (discard) {
-          closeConfirmed = false
-          return
-        }
-        const confirmed = closeConfirmed
-        closeConfirmed = false
-        if (!confirmed && hasPendingChanges()) {
-          const choice = await saveChoiceDialog()
-          if (!choice || choice === 'cancel') {
-            event.preventDefault()
-            return
-          }
-          if (choice === 'discard') {
-            discardPending()
-            return
-          }
-          if (choice === 'save' && !(await flushPending())) {
-            event.preventDefault()
-          }
-          return
-        }
-        if (!(await flushPending())) event.preventDefault()
-      } catch {
-        event.preventDefault()
-      }
-    })
+    unlistenClose = await appWindow.onCloseRequested(onCloseRequested)
   } catch {}
   try {
     unlistenResize = await appWindow.onResized(scheduleGeometrySave)
@@ -772,7 +682,6 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
 })
 </script>
-
 <template>
   <div class="app">
     <div class="window-controls-overlay">
@@ -793,65 +702,30 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-
     <div class="workspace">
       <nav class="activity-bar" aria-label="主导航">
         <button
+          v-for="[v, icon, label] in navItems"
+          :key="v"
           class="activity-btn"
-          :class="{ active: state.view === 'notes' }"
-          :aria-pressed="state.view === 'notes'"
-          title="笔记"
-          aria-label="笔记"
-          @click="setView('notes')"
+          :class="{ active: state.view === v }"
+          :aria-pressed="state.view === v"
+          :title="label"
+          :aria-label="label"
+          @click="setView(v)"
         >
-          <Icon name="note" :size="19" />
-        </button>
-        <button
-          class="activity-btn"
-          :class="{ active: state.view === 'boards' }"
-          :aria-pressed="state.view === 'boards'"
-          title="看板"
-          aria-label="看板"
-          @click="setView('boards')"
-        >
-          <Icon name="board" :size="19" />
-        </button>
-        <button
-          class="activity-btn"
-          :class="{ active: state.view === 'search' }"
-          :aria-pressed="state.view === 'search'"
-          title="搜索"
-          aria-label="搜索"
-          @click="setView('search')"
-        >
-          <Icon name="search" :size="19" />
-        </button>
-        <button
-          class="activity-btn"
-          :class="{ active: state.view === 'trash' }"
-          :aria-pressed="state.view === 'trash'"
-          title="回收站"
-          aria-label="回收站"
-          @click="setView('trash')"
-        >
-          <Icon name="trash" :size="19" />
-        </button>
-        <button
-          class="activity-btn"
-          :class="{ active: state.view === 'ai' }"
-          :aria-pressed="state.view === 'ai'"
-          title="AI 助手"
-          aria-label="AI 助手"
-          @click="setView('ai')"
-        >
-          <Icon name="sparkles" :size="19" />
+          <Icon :name="icon" :size="19" />
         </button>
         <div class="activity-spacer"></div>
-        <button class="activity-btn" title="AI 设置" aria-label="AI 设置" @click="settingsOpen = true">
+        <button
+          class="activity-btn"
+          title="AI 设置"
+          aria-label="AI 设置"
+          @click="settingsOpen = true"
+        >
           <Icon name="settings" :size="19" />
         </button>
       </nav>
-
       <aside
         class="sidebar"
         :class="{ collapsed: !sidebarOpen }"
@@ -860,7 +734,9 @@ onBeforeUnmount(() => {
       >
         <template v-if="state.view === 'notes'">
           <div class="side-head notes-head" data-tauri-drag-region>
-            <span>{{ state.batchMode ? '已选 ' + state.selectedIds.length + ' 项' : '笔记树' }}</span>
+            <span>{{
+              state.batchMode ? '已选 ' + state.selectedIds.length + ' 项' : '笔记树'
+            }}</span>
             <span class="side-head-actions">
               <template v-if="state.batchMode">
                 <button
@@ -876,21 +752,21 @@ onBeforeUnmount(() => {
                   class="icon-btn"
                   title="退出批量管理"
                   aria-label="退出批量管理"
-                  @click="exitBatch"
+                  @click="setBatchMode(false)"
                 >
                   <Icon name="x" :size="14" />
                 </button>
               </template>
               <template v-else>
-                <button
-                  class="icon-btn"
-                  title="批量管理"
-                  aria-label="批量管理"
-                  @click="enterBatch"
-                >
+                <button class="icon-btn" title="批量管理" aria-label="批量管理" @click="enterBatch">
                   <Icon name="check-square" :size="14" />
                 </button>
-                <button class="icon-btn" title="新建笔记" aria-label="新建笔记" @click="newNote(null)">
+                <button
+                  class="icon-btn"
+                  title="新建笔记"
+                  aria-label="新建笔记"
+                  @click="newNote(null)"
+                >
                   <Icon name="plus" :size="14" />
                 </button>
               </template>
@@ -910,7 +786,7 @@ onBeforeUnmount(() => {
               :node="n"
               :level="0"
               @select="onTreeSelect"
-              @add-child="addChild"
+              @add-child="newNote"
               @remove="remove"
               @move="moveNote"
               @context="openMenu"
@@ -918,42 +794,38 @@ onBeforeUnmount(() => {
             />
           </div>
         </template>
-
         <template v-else-if="state.view === 'search'">
-          <div class="side-head" data-tauri-drag-region>
-            <span>搜索</span>
-          </div>
+          <div class="side-head" data-tauri-drag-region><span>搜索</span></div>
           <div class="search-wrap">
             <div class="input-icon">
               <Icon name="search" :size="15" class="icon" />
-              <input v-model="searchQ" @input="onSearch" placeholder="搜索笔记…" aria-label="搜索笔记" />
+              <input
+                v-model="searchQ"
+                @input="onSearch"
+                placeholder="搜索笔记…"
+                aria-label="搜索笔记"
+              />
             </div>
           </div>
           <div class="search-results">
             <div v-if="searchError" class="side-muted" :title="searchError">搜索失败</div>
             <div v-else-if="searchQ.trim() && !hits.length" class="search-empty">
-              <Icon name="search" :size="22" />
-              <span>没有匹配的笔记</span>
-              <span class="search-empty-hint">试试其他关键词</span>
+              <Icon name="search" :size="22" /><span>没有匹配的笔记</span
+              ><span class="search-empty-hint">试试其他关键词</span>
             </div>
-            <button v-for="h in hits" :key="h.id" class="search-hit" @click="pickHit(h.id)">
-              <span class="hit-main">
-                <span class="hit-title">{{ h.title || '未命名笔记' }}</span>
-                <span class="hit-snippet">{{ h.snippet }}</span>
-              </span>
+            <button v-for="h in hits" :key="h.id" class="search-hit" @click="openNote(h.id, true)">
+              <span class="hit-main"
+                ><span class="hit-title">{{ h.title || '未命名笔记' }}</span
+                ><span class="hit-snippet">{{ h.snippet }}</span></span
+              >
             </button>
           </div>
         </template>
-
         <template v-else-if="state.view === 'boards'">
           <div class="side-head" data-tauri-drag-region>
-            <span>
-              {{
-                state.sidebarBoardBatchMode
-                  ? '已选 ' + sidebarBoardSelectionCount + ' 项'
-                  : '看板'
-              }}
-            </span>
+            <span>{{
+              state.sidebarBoardBatchMode ? '已选 ' + sidebarBoardSelectionCount + ' 项' : '看板'
+            }}</span>
             <span class="side-head-actions">
               <template v-if="state.sidebarBoardBatchMode">
                 <button
@@ -969,7 +841,7 @@ onBeforeUnmount(() => {
                   class="icon-btn"
                   title="退出批量管理"
                   aria-label="退出批量管理"
-                  @click="exitSidebarBoardBatch"
+                  @click="setSidebarBoardBatchMode(false)"
                 >
                   <Icon name="x" :size="14" />
                 </button>
@@ -997,8 +869,7 @@ onBeforeUnmount(() => {
                 :class="{
                   active: b.id === state.boardId,
                   selected:
-                    state.sidebarBoardBatchMode &&
-                    state.selectedSidebarBoardIds.includes(b.id)
+                    state.sidebarBoardBatchMode && state.selectedSidebarBoardIds.includes(b.id)
                 }"
                 @click="onSidebarBoardClick(b.id)"
               >
@@ -1026,18 +897,10 @@ onBeforeUnmount(() => {
                 </span>
                 <button class="board-item" type="button">{{ b.name }}</button>
                 <span v-if="!state.sidebarBoardBatchMode" class="row-actions">
-                  <button
-                    title="重命名看板"
-                    aria-label="重命名看板"
-                    @click.stop="renameBoard(b)"
-                  >
+                  <button title="重命名看板" aria-label="重命名看板" @click.stop="renameBoard(b)">
                     <Icon name="edit" :size="13" />
                   </button>
-                  <button
-                    title="删除看板"
-                    aria-label="删除看板"
-                    @click.stop="removeBoard(b)"
-                  >
+                  <button title="删除看板" aria-label="删除看板" @click.stop="removeBoard(b)">
                     <Icon name="trash" :size="13" />
                   </button>
                 </span>
@@ -1049,10 +912,7 @@ onBeforeUnmount(() => {
                 >
                   还没有列
                 </div>
-                <template
-                  v-for="col in state.boardDetails[b.id]?.columns || []"
-                  :key="col.id"
-                >
+                <template v-for="col in state.boardDetails[b.id]?.columns || []" :key="col.id">
                   <div
                     class="board-col-row"
                     :class="{
@@ -1189,7 +1049,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </template>
-
         <template v-else-if="state.view === 'trash'">
           <div class="side-head" data-tauri-drag-region>
             <span>回收站</span>
@@ -1207,23 +1066,14 @@ onBeforeUnmount(() => {
           <div v-if="state.trash.length" class="search-wrap">
             <div class="input-icon">
               <Icon name="search" :size="15" class="icon" />
-              <input
-                v-model="trashQuery"
-                placeholder="搜索回收站…"
-                aria-label="搜索回收站"
-              />
+              <input v-model="trashQuery" placeholder="搜索回收站…" aria-label="搜索回收站" />
             </div>
           </div>
           <div v-if="state.trash.length" class="trash-side-list">
             <div v-if="!filteredTrash.length" class="side-muted">没有匹配</div>
             <div v-for="t in filteredTrash" :key="t.id" class="trash-side-row">
               <span>{{ t.title || '未命名笔记' }}</span>
-              <button
-                class="icon-btn"
-                title="还原"
-                aria-label="还原"
-                @click="restoreTrashItem(t.id)"
-              >
+              <button class="icon-btn" title="还原" aria-label="还原" @click="restoreTrash(t.id)">
                 <Icon name="restore" :size="14" />
               </button>
               <button
@@ -1242,12 +1092,8 @@ onBeforeUnmount(() => {
             <span class="hint">删除的笔记会在这里保留，直到永久删除。</span>
           </div>
         </template>
-
-        <div v-show="state.view === 'ai'" class="ai-view-wrap">
-          <AiPanel />
-        </div>
+        <div v-show="state.view === 'ai'" class="ai-view-wrap"><AiPanel /></div>
       </aside>
-
       <div
         v-if="sidebarOpen"
         class="sidebar-resizer"
@@ -1262,14 +1108,9 @@ onBeforeUnmount(() => {
         @keydown.left.prevent="nudge(-16)"
         @keydown.right.prevent="nudge(16)"
       ></div>
-
       <main class="main" :class="{ 'with-resizer': sidebarOpen }">
         <div v-if="state.mode !== 'boards'" class="editor-bar">
-          <div
-            ref="tabsEl"
-            class="tabs"
-            @wheel="onTabsWheel"
-          >
+          <div ref="tabsEl" class="tabs" @wheel="onTabsWheel">
             <div
               v-for="t in tabs"
               :key="t.id"
@@ -1277,7 +1118,9 @@ onBeforeUnmount(() => {
               :class="{ active: t.id === state.currentId }"
               @click="openNote(t.id, true)"
             >
-              <span v-if="t.dir.length" class="tab-dir" :title="t.dir.join(' / ')">{{ t.dir.join(' / ') }} /</span>
+              <span v-if="t.dir.length" class="tab-dir" :title="t.dir.join(' / ')"
+                >{{ t.dir.join(' / ') }} /</span
+              >
               <span class="tab-title">{{ t.title || '未命名笔记' }}</span>
               <span
                 v-if="t.id === state.currentId && state.saveState !== '已保存'"
@@ -1303,12 +1146,7 @@ onBeforeUnmount(() => {
           </button>
           <div class="tab-drag" data-tauri-drag-region></div>
         </div>
-
-        <div
-          v-else
-          class="editor-bar board-toolbar"
-          data-tauri-drag-region
-        >
+        <div v-else class="editor-bar board-toolbar" data-tauri-drag-region>
           <template v-if="state.boardId">
             <button class="board-add-column" title="新建列" @click="addColumn">
               <Icon name="plus" :size="14" /> 新列
@@ -1318,7 +1156,7 @@ onBeforeUnmount(() => {
               :class="{ on: state.boardBatchMode }"
               :title="state.boardBatchMode ? '退出批量管理' : '批量管理'"
               :aria-label="state.boardBatchMode ? '退出批量管理' : '批量管理'"
-              @click="toggleBoardBatch"
+              @click="setBoardBatchMode(!state.boardBatchMode)"
             >
               <Icon name="check-square" :size="15" />
             </button>
@@ -1339,14 +1177,13 @@ onBeforeUnmount(() => {
                 class="icon-btn"
                 title="退出批量管理"
                 aria-label="退出批量管理"
-                @click="exitBoardBatch"
+                @click="setBoardBatchMode(false)"
               >
                 <Icon name="x" :size="15" />
               </button>
             </span>
           </template>
         </div>
-
         <NoteEditor v-if="state.mode === 'notes' && state.note" />
         <div v-else-if="state.mode === 'notes'" class="empty">
           <div class="empty-icon"><Icon name="note" :size="26" /></div>
@@ -1361,23 +1198,17 @@ onBeforeUnmount(() => {
         />
       </main>
     </div>
-
     <div
       v-if="menu"
       class="context-backdrop"
       @click="menu = null"
       @contextmenu.prevent="menu = null"
     ></div>
-    <div
-      v-if="menu"
-      class="context-menu"
-      :style="{ left: menu.x + 'px', top: menu.y + 'px' }"
-    >
+    <div v-if="menu" class="context-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }">
       <button @click="startRename(menu.id)">重命名</button>
-      <button @click="menuNewChild">新建子笔记</button>
-      <button class="danger" @click="menuDelete">删除</button>
+      <button @click="menuAction(newNote)">新建子笔记</button>
+      <button class="danger" @click="menuAction(remove)">删除</button>
     </div>
-
     <div
       v-if="colMenu"
       class="context-backdrop"
@@ -1392,7 +1223,6 @@ onBeforeUnmount(() => {
       <button @click="renameColumnFromMenu">重命名列</button>
       <button class="danger" @click="deleteColumnFromMenu">删除列</button>
     </div>
-
     <SettingsModal v-if="settingsOpen" @close="settingsOpen = false" />
     <AppDialog />
   </div>

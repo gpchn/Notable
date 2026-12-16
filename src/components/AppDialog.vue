@@ -1,6 +1,6 @@
 <script setup>
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { dialog } from '../dialog'
+import { dialog } from '../dialog.js'
 
 const inputEl = ref(null)
 const okEl = ref(null)
@@ -17,16 +17,11 @@ function close(result) {
 function onConfirm() {
   if (dialog.mode === 'prompt') {
     const value = dialog.value.trim()
-    if (!value) return
-    close(value)
-  } else {
-    close(true)
-  }
+    if (value) close(value)
+  } else close(true)
 }
 
-function maskClose() {
-  close(dialog.choices ? null : false)
-}
+const maskClose = () => close(dialog.choices ? null : false)
 
 function onPromptEnter(e) {
   if (e.isComposing || e.keyCode === 229) return
@@ -34,12 +29,12 @@ function onPromptEnter(e) {
   onConfirm()
 }
 
-function focusables() {
-  if (!boxEl.value) return []
-  return [...boxEl.value.querySelectorAll('button, input, [href], select, textarea, [tabindex]')].filter(
-    (el) => !el.disabled && el.tabIndex !== -1
-  )
-}
+const focusables = () =>
+  boxEl.value
+    ? [
+        ...boxEl.value.querySelectorAll('button, input, [href], select, textarea, [tabindex]')
+      ].filter((el) => !el.disabled && el.tabIndex !== -1)
+    : []
 
 function onKey(e) {
   if (!dialog.open) return
@@ -80,16 +75,14 @@ watch(
       } else if (dialog.choices) {
         const buttons = boxEl.value?.querySelectorAll('.modal-actions button')
         buttons?.[buttons.length - 1]?.focus()
-      } else if (dialog.danger) {
-        cancelEl.value?.focus()
-      } else {
-        okEl.value?.focus()
-      }
+      } else if (dialog.danger) cancelEl.value?.focus()
+      else okEl.value?.focus()
     })
   }
 )
 
 onMounted(() => window.addEventListener('keydown', onKey))
+
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 </script>
 

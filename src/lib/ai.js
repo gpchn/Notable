@@ -1,6 +1,6 @@
-import * as api from './api'
-import { extractTerms } from './terms'
-import { matchSnippet } from './snippet'
+import * as api from './api.js'
+import { extractTerms } from './terms.js'
+import { matchSnippet } from './snippet.js'
 
 export async function retrieve(q, previous = '') {
   let terms = extractTerms(q)

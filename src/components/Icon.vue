@@ -5,7 +5,6 @@ const props = defineProps({
   name: { type: String, required: true },
   size: { type: [Number, String], default: 16 }
 })
-
 const px = computed(() => Math.round(Number(props.size) * 1.25))
 
 const ICONS = {
@@ -25,8 +24,17 @@ const ICONS = {
     'M10 11v6',
     'M14 11v6'
   ],
-  note: ['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z', 'M14 2v6h6', 'M8 13h8', 'M8 17h5'],
-  board: ['M3 4a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z', 'M9 3v18', 'M15 3v18'],
+  note: [
+    'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z',
+    'M14 2v6h6',
+    'M8 13h8',
+    'M8 17h5'
+  ],
+  board: [
+    'M3 4a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z',
+    'M9 3v18',
+    'M15 3v18'
+  ],
   send: ['m22 2-7 20-4-9-9-4Z', 'M22 2 11 13'],
   link: [
     'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71',
@@ -44,10 +52,7 @@ const ICONS = {
   maximize: ['M5 5h14v14H5Z'],
   'restore-window': ['M8 8h12v12H8Z', 'M4 4h12v12H4Z'],
   check: ['M20 6 9 17l-5-5'],
-  'check-square': [
-    'm9 11 3 3L22 4',
-    'M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11'
-  ],
+  'check-square': ['m9 11 3 3L22 4', 'M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11'],
   folder: [
     'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'
   ],

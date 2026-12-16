@@ -1,21 +1,20 @@
 <script setup>
 import { nextTick, ref, watch } from 'vue'
 import Vditor from 'vditor'
-import { openNote } from '../store'
-import * as api from '../lib/api'
-import { retrieve, SYSTEM_PROMPT } from '../lib/ai'
+import { openNote } from '../store.js'
+import * as api from '../lib/api.js'
+import { retrieve, SYSTEM_PROMPT } from '../lib/ai.js'
 import Icon from './Icon.vue'
 
 const messages = ref([])
 const q = ref('')
 const loading = ref(false)
 const msgsEl = ref(null)
-
-function scrollBottom() {
+const scrollBottom = () =>
   nextTick(() => {
     if (msgsEl.value) msgsEl.value.scrollTop = msgsEl.value.scrollHeight
   })
-}
+
 watch(() => messages.value.length, scrollBottom)
 
 function onAskEnter(e) {
@@ -26,11 +25,7 @@ function onAskEnter(e) {
 
 async function renderMarkdown(md) {
   try {
-    return await Vditor.md2html(md, {
-      cdn: '/vditor',
-      mode: 'dark',
-      markdown: { sanitize: true }
-    })
+    return await Vditor.md2html(md, { cdn: '/vditor', mode: 'dark', markdown: { sanitize: true } })
   } catch {
     return ''
   }
@@ -60,10 +55,7 @@ async function send() {
     const answer = await api.aiChat([
       { role: 'system', content: SYSTEM_PROMPT },
       ...history,
-      {
-        role: 'user',
-        content: `以下是检索到的笔记片段：\n\n${ctx}\n\n问题：${question}`
-      }
+      { role: 'user', content: `以下是检索到的笔记片段：\n\n${ctx}\n\n问题：${question}` }
     ])
     const html = await renderMarkdown(answer)
     messages.value.push({
@@ -80,7 +72,7 @@ async function send() {
   }
 }
 
-function clear() {
+const clear = () => {
   messages.value = []
 }
 
@@ -119,14 +111,9 @@ function onAnswerClick(e) {
         <div v-else class="bubble">{{ m.content }}</div>
         <div class="sources" v-if="m.role === 'assistant' && m.sources?.length">
           <span>参考</span>
-          <a
-            v-for="(s, si) in m.sources"
-            :key="s.id"
-            href="#"
-            @click.prevent="openNote(s.id, true)"
+          <a v-for="(s, si) in m.sources" :key="s.id" href="#" @click.prevent="openNote(s.id, true)"
+            >[{{ si + 1 }}] {{ s.title || '未命名笔记' }}</a
           >
-            [{{ si + 1 }}] {{ s.title || '未命名笔记' }}
-          </a>
         </div>
       </div>
       <div v-if="loading" class="msg assistant"><div class="bubble">思考中…</div></div>

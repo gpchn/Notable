@@ -5,19 +5,17 @@ import {
   loadBoard,
   openNote,
   refreshTree,
-  setBoardBatchMode,
   toggleCardSelected,
   createBoardNote,
   removeBoardColumn,
   startColumnRename,
   commitColumnRename,
   cancelColumnRename
-} from '../store'
-import * as api from '../lib/api'
+} from '../store.js'
+import * as api from '../lib/api.js'
 import Icon from './Icon.vue'
 
 const emit = defineEmits(['column-context'])
-
 const preview = reactive({ open: false, x: 0, y: 0, title: '', content: '', empty: false })
 let previewTimer = null
 let hoveredCardId = null
@@ -70,6 +68,7 @@ onBeforeUnmount(() => {
 })
 
 watch(() => state.boardId, hidePreview)
+
 watch(
   () => state.boardBatchMode,
   (on) => {
@@ -77,22 +76,15 @@ watch(
   }
 )
 
-async function reload() {
+const reload = async () => {
   if (state.boardId) await loadBoard(state.boardId)
 }
+const cardsOf = (colId) => (state.boardData?.cards || []).filter((c) => c.column_id === colId)
 
 function onColumnKey(e, col) {
   if (e.key !== 'F2') return
   e.preventDefault()
   startColumnRename(col, 'main')
-}
-
-async function removeColumn(id) {
-  await removeBoardColumn(id)
-}
-
-function cardsOf(colId) {
-  return (state.boardData?.cards || []).filter((c) => c.column_id === colId)
 }
 
 function dragStart(e, cardId) {
@@ -149,9 +141,7 @@ async function removeCard(id) {
         >
           <span class="col-title">
             <input
-              v-if="
-                state.renamingColumnId === col.id && state.renamingColumnSurface === 'main'
-              "
+              v-if="state.renamingColumnId === col.id && state.renamingColumnSurface === 'main'"
               class="col-rename"
               :value="state.renameColumnDraft"
               @input="state.renameColumnDraft = $event.target.value"
@@ -171,7 +161,7 @@ async function removeCard(id) {
             <button title="重命名列" aria-label="重命名列" @click="startColumnRename(col, 'main')">
               <Icon name="edit" :size="14" />
             </button>
-            <button title="删除列" aria-label="删除列" @click="removeColumn(col.id)">
+            <button title="删除列" aria-label="删除列" @click="removeBoardColumn(col.id)">
               <Icon name="trash" :size="14" />
             </button>
           </span>
@@ -214,12 +204,10 @@ async function removeCard(id) {
         </div>
       </div>
     </div>
-
     <div v-else class="empty">
       <div class="empty-icon"><Icon name="board" :size="26" /></div>
       <p>还没有看板。先在左侧新建一个看板。</p>
     </div>
-
     <Teleport to="body">
       <div
         v-if="preview.open"

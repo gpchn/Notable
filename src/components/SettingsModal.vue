@@ -1,7 +1,7 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { state } from '../store'
-import * as api from '../lib/api'
+import { state } from '../store.js'
+import * as api from '../lib/api.js'
 import Icon from './Icon.vue'
 
 const emit = defineEmits(['close'])
@@ -10,8 +10,7 @@ const model = ref('')
 const apiKey = ref('')
 const saving = ref(false)
 const error = ref('')
-
-function onKey(e) {
+const onKey = (e) => {
   if (e.key === 'Escape') emit('close')
 }
 
@@ -28,18 +27,11 @@ onMounted(async () => {
 
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
-async function save() {
-  error.value = ''
-  if (!baseUrl.value.trim() || !model.value.trim()) {
-    error.value = '接口地址和模型不能为空'
-    return
-  }
+async function run(fn) {
   saving.value = true
+  error.value = ''
   try {
-    await api.saveAiConfig(baseUrl.value.trim(), model.value.trim())
-    if (apiKey.value.trim()) await api.saveApiKey(apiKey.value.trim())
-    state.aiConfig = await api.getAiConfig()
-    emit('close')
+    await fn()
   } catch (e) {
     error.value = String(e)
   } finally {
@@ -47,19 +39,26 @@ async function save() {
   }
 }
 
-async function clearKey() {
-  saving.value = true
+async function save() {
   error.value = ''
-  try {
+  if (!baseUrl.value.trim() || !model.value.trim()) {
+    error.value = '接口地址和模型不能为空'
+    return
+  }
+  await run(async () => {
+    await api.saveAiConfig(baseUrl.value.trim(), model.value.trim())
+    if (apiKey.value.trim()) await api.saveApiKey(apiKey.value.trim())
+    state.aiConfig = await api.getAiConfig()
+    emit('close')
+  })
+}
+
+const clearKey = () =>
+  run(async () => {
     await api.saveApiKey('')
     apiKey.value = ''
     state.aiConfig = await api.getAiConfig()
-  } catch (e) {
-    error.value = String(e)
-  } finally {
-    saving.value = false
-  }
-}
+  })
 
 async function openDataDir() {
   error.value = ''
@@ -83,15 +82,12 @@ async function openDataDir() {
         <h3 id="ai-settings-title">AI 设置</h3>
         <p class="settings-sub">配置 OpenAI 兼容接口</p>
       </div>
-
       <div class="settings-group">
         <span class="settings-group-title">连接</span>
         <div class="settings-field">
           <label for="ai-base">接口地址</label>
           <input id="ai-base" v-model="baseUrl" placeholder="https://api.deepseek.com/v1" />
-          <span class="field-hint">
-            填到 /v1 即可，完整的 /chat/completions 会自动去掉
-          </span>
+          <span class="field-hint">填到 /v1 即可，完整的 /chat/completions 会自动去掉</span>
         </div>
         <div class="settings-field">
           <label for="ai-model">模型</label>
@@ -99,13 +95,12 @@ async function openDataDir() {
           <span class="field-hint">服务商提供的模型 ID</span>
         </div>
       </div>
-
       <div class="settings-group">
         <div class="settings-group-head">
           <span class="settings-group-title">认证</span>
-          <span class="status-badge" :class="{ on: state.aiConfig.has_key }">
-            {{ state.aiConfig.has_key ? '已配置' : '未配置' }}
-          </span>
+          <span class="status-badge" :class="{ on: state.aiConfig.has_key }">{{
+            state.aiConfig.has_key ? '已配置' : '未配置'
+          }}</span>
         </div>
         <div class="settings-field">
           <label for="ai-key">API Key</label>
@@ -124,7 +119,6 @@ async function openDataDir() {
           </button>
         </div>
       </div>
-
       <div class="settings-group">
         <span class="settings-group-title">本地数据</span>
         <div class="settings-row">
@@ -134,9 +128,7 @@ async function openDataDir() {
           </button>
         </div>
       </div>
-
       <p v-if="error" class="settings-error">{{ error }}</p>
-
       <div class="modal-actions settings-actions">
         <button class="ghost" @click="emit('close')">取消</button>
         <button class="primary" :disabled="saving" @click="save">

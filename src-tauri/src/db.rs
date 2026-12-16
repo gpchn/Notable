@@ -1,5 +1,9 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
+
+#[cfg(test)]
+#[path = "db_tests.rs"]
+mod db_tests;
 
 #[derive(Serialize, Clone)]
 pub struct NoteMeta {
@@ -108,6 +112,16 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes(
            value TEXT NOT NULL
          );";
 
+fn meta(r: &Row) -> rusqlite::Result<NoteMeta> {
+    Ok(NoteMeta {
+        id: r.get(0)?,
+        parent_id: r.get(1)?,
+        title: r.get(2)?,
+        updated_at: r.get(3)?,
+        board_only: r.get::<_, i64>(4)? != 0,
+    })
+}
+
 fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     conn.execute_batch(SCHEMA)?;
@@ -118,11 +132,7 @@ fn prepare(conn: &Connection) -> rusqlite::Result<()> {
 
 fn promote_orphan_board_notes(conn: &Connection) -> rusqlite::Result<()> {
     // 看板专属笔记必须至少挂在一张卡片上；卡片被删光就让它回到普通笔记树。
-    conn.execute(
-        "UPDATE notes SET board_only=0
-         WHERE board_only=1 AND id NOT IN (SELECT note_id FROM cards)",
-        [],
-    )?;
+    conn.execute("UPDATE notes SET board_only=0 WHERE board_only=1 AND id NOT IN (SELECT note_id FROM cards)", [])?;
     Ok(())
 }
 
@@ -183,42 +193,29 @@ pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {
 }
 
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        params![key, value],
-    )?;
+    conn.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value])?;
     Ok(())
 }
 
 pub fn list_tree(conn: &Connection) -> rusqlite::Result<Vec<NoteMeta>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, parent_id, title, updated_at, board_only FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(NoteMeta {
-            id: r.get(0)?,
-            parent_id: r.get(1)?,
-            title: r.get(2)?,
-            updated_at: r.get(3)?,
-            board_only: r.get::<_, i64>(4)? != 0,
-        })
-    })?;
+    let mut stmt = conn.prepare("SELECT id, parent_id, title, updated_at, board_only FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC")?;
+    let rows = stmt.query_map([], meta)?;
     rows.collect()
 }
 
 pub fn get_note(conn: &Connection, id: i64) -> rusqlite::Result<Option<Note>> {
+    conn.query_row("SELECT id, parent_id, title, content, updated_at FROM notes WHERE id=?1 AND deleted_at IS NULL",
+        params![id], |r| {
+            Ok(Note { id: r.get(0)?, parent_id: r.get(1)?, title: r.get(2)?, content: r.get(3)?, updated_at: r.get(4)? })
+        }).optional()
+}
+
+fn parent_deleted(conn: &Connection, pid: i64) -> rusqlite::Result<Option<Option<i64>>> {
     conn.query_row(
-        "SELECT id, parent_id, title, content, updated_at FROM notes WHERE id=?1 AND deleted_at IS NULL",
-        params![id],
-        |r| {
-            Ok(Note {
-                id: r.get(0)?,
-                parent_id: r.get(1)?,
-                title: r.get(2)?,
-                content: r.get(3)?,
-                updated_at: r.get(4)?,
-            })
-        },
+        "SELECT deleted_at FROM notes WHERE id=?1",
+        params![pid],
+        |r| r.get(0),
     )
     .optional()
 }
@@ -230,14 +227,7 @@ pub fn create_note(
     content: &str,
 ) -> rusqlite::Result<i64> {
     if let Some(pid) = parent_id {
-        let deleted: Option<Option<i64>> = conn
-            .query_row(
-                "SELECT deleted_at FROM notes WHERE id=?1",
-                params![pid],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match deleted {
+        match parent_deleted(conn, pid)? {
             Some(None) => {}
             Some(Some(_)) => {
                 return Err(rusqlite::Error::InvalidParameterName(
@@ -266,17 +256,11 @@ pub fn create_note(
 pub fn create_board_note(conn: &Connection, column_id: i64) -> rusqlite::Result<i64> {
     let now = now_ms();
     let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only)
-         VALUES(NULL,'新任务','',?1,?1,1)",
-        params![now],
-    )?;
+    tx.execute("INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only) VALUES(NULL,'新任务','',?1,?1,1)",
+        params![now])?;
     let id = tx.last_insert_rowid();
-    tx.execute(
-        "INSERT INTO cards(column_id,note_id,position)
-         VALUES(?1,?2,(SELECT COALESCE(MAX(position),-1)+1 FROM cards WHERE column_id=?1))",
-        params![column_id, id],
-    )?;
+    tx.execute("INSERT INTO cards(column_id,note_id,position) VALUES(?1,?2,(SELECT COALESCE(MAX(position),-1)+1 FROM cards WHERE column_id=?1))",
+        params![column_id, id])?;
     tx.commit()?;
     Ok(id)
 }
@@ -305,15 +289,7 @@ pub fn move_note(conn: &Connection, id: i64, new_parent: Option<i64>) -> Result<
         return Err("不能移动到自身下".into());
     }
     if let Some(pid) = new_parent {
-        let deleted: Option<Option<i64>> = conn
-            .query_row(
-                "SELECT deleted_at FROM notes WHERE id=?1",
-                params![pid],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        match deleted {
+        match parent_deleted(conn, pid).map_err(|e| e.to_string())? {
             Some(None) => {}
             Some(Some(_)) => return Err("不能移动到回收站里的笔记下".into()),
             None => return Err("目标笔记不存在".into()),
@@ -343,52 +319,31 @@ pub fn move_note(conn: &Connection, id: i64, new_parent: Option<i64>) -> Result<
 pub fn delete_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute(
         "WITH RECURSIVE sub(id) AS (
-           SELECT id FROM notes WHERE id=?1
-           UNION ALL
-           SELECT n.id FROM notes n JOIN sub s ON n.parent_id = s.id WHERE n.deleted_at IS NULL
-         )
-         UPDATE notes SET deleted_at=?2, trash_root=?1 WHERE id IN (SELECT id FROM sub)",
+        SELECT id FROM notes WHERE id=?1
+        UNION ALL
+        SELECT n.id FROM notes n JOIN sub s ON n.parent_id = s.id WHERE n.deleted_at IS NULL)
+      UPDATE notes SET deleted_at=?2, trash_root=?1 WHERE id IN (SELECT id FROM sub)",
         params![id, now_ms()],
     )?;
     Ok(())
 }
 
 pub fn list_trash(conn: &Connection) -> rusqlite::Result<Vec<NoteMeta>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, parent_id, title, updated_at, board_only FROM notes WHERE deleted_at IS NOT NULL AND id=trash_root ORDER BY deleted_at DESC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(NoteMeta {
-            id: r.get(0)?,
-            parent_id: r.get(1)?,
-            title: r.get(2)?,
-            updated_at: r.get(3)?,
-            board_only: r.get::<_, i64>(4)? != 0,
-        })
-    })?;
+    let mut stmt = conn.prepare("SELECT id, parent_id, title, updated_at, board_only FROM notes WHERE deleted_at IS NOT NULL AND id=trash_root ORDER BY deleted_at DESC")?;
+    let rows = stmt.query_map([], meta)?;
     rows.collect()
 }
 
 pub fn restore_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     // 如果父级还在回收站，先把这个根挂到根级，避免之后清空回收站时级联删掉它。
-    conn.execute(
-        "WITH RECURSIVE sub(id) AS (
-           SELECT id FROM notes WHERE trash_root=?1
-           UNION ALL
-           SELECT n.id FROM notes n JOIN sub s ON n.parent_id = s.id
-           WHERE n.trash_root=?1
-         )
-         UPDATE notes SET deleted_at=NULL, trash_root=NULL,
-           parent_id=CASE
-             WHEN parent_id IS NOT NULL
-               AND parent_id NOT IN (SELECT id FROM sub)
-               AND parent_id IN (SELECT id FROM notes WHERE deleted_at IS NOT NULL)
-             THEN NULL
-             ELSE parent_id
-           END
-         WHERE id IN (SELECT id FROM sub)",
-        params![id],
-    )?;
+    conn.execute("WITH RECURSIVE sub(id) AS (
+        SELECT id FROM notes WHERE trash_root=?1
+        UNION ALL
+        SELECT n.id FROM notes n JOIN sub s ON n.parent_id = s.id WHERE n.trash_root=?1)
+      UPDATE notes SET deleted_at=NULL, trash_root=NULL,
+        parent_id=CASE WHEN parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM sub)
+          AND parent_id IN (SELECT id FROM notes WHERE deleted_at IS NOT NULL) THEN NULL ELSE parent_id END
+      WHERE id IN (SELECT id FROM sub)", params![id])?;
     Ok(())
 }
 
@@ -401,19 +356,15 @@ fn purge_orphan_cards(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 pub fn delete_forever(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    // 物理删除，外键级联清掉整棵子树和出链。
-    // 但子树里可能有“另一次删除”的回收站条目，它们不能跟着消失：
-    // 先把这些节点挂到根级，只级联本次删除的 trash_root。
+    // 物理删除，外键级联清掉整棵子树和出链；子树里其他回收站根先挂到根级。
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "WITH RECURSIVE sub(id) AS (
-           SELECT id FROM notes WHERE id=?1
-           UNION ALL
-           SELECT n.id FROM notes n JOIN sub s ON n.parent_id=s.id
-         )
-         UPDATE notes SET parent_id=NULL
-         WHERE id IN (SELECT id FROM sub)
-           AND (deleted_at IS NULL OR trash_root IS NULL OR trash_root<>?1)",
+        SELECT id FROM notes WHERE id=?1
+        UNION ALL
+        SELECT n.id FROM notes n JOIN sub s ON n.parent_id=s.id)
+      UPDATE notes SET parent_id=NULL WHERE id IN (SELECT id FROM sub)
+        AND (deleted_at IS NULL OR trash_root IS NULL OR trash_root<>?1)",
         params![id],
     )?;
     tx.execute("DELETE FROM notes WHERE id=?1", params![id])?;
@@ -440,14 +391,12 @@ pub fn search(conn: &Connection, q: &str) -> rusqlite::Result<Vec<SearchHit>> {
     // 只回传命中位置附近的一小段，避免把 60 篇完整正文都序列化到前端。
     let mut stmt = conn.prepare(
         "SELECT id, title,
-           CASE WHEN instr(lower(content), lower(?1)) > 0
-                THEN substr(content, max(1, instr(lower(content), lower(?1)) - 30), 140)
-                ELSE substr(content, 1, 140) END,
-           updated_at
-         FROM notes
-         WHERE deleted_at IS NULL
-           AND (title LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\')
-         ORDER BY updated_at DESC LIMIT 60",
+        CASE WHEN instr(lower(content), lower(?1)) > 0
+          THEN substr(content, max(1, instr(lower(content), lower(?1)) - 30), 140)
+          ELSE substr(content, 1, 140) END, updated_at
+      FROM notes WHERE deleted_at IS NULL
+        AND (title LIKE ?2 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\')
+      ORDER BY updated_at DESC LIMIT 60",
     )?;
     let rows = stmt.query_map(params![q, like], |r| {
         Ok(SearchHit {
@@ -474,25 +423,20 @@ pub fn retrieve(conn: &Connection, terms: &[String], limit: usize) -> rusqlite::
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
-
-    // 只按“是否命中”计分，再乘以 IDF；不再按出现次数累加，
-    // 否则反复出现的“我想/讨论”会压过只出现一次的稀有词。
+    // 只按“是否命中”计分，再乘以 IDF；不再按出现次数累加。
     let mut df = vec![0usize; terms.len()];
     let mut candidates: Vec<(i64, i64, Vec<bool>, Vec<bool>)> = Vec::new();
     for (id, title, content, updated_at) in &notes {
         let lower_title = title.to_lowercase();
         let lower_content = content.to_lowercase();
-        let mut present = Vec::with_capacity(terms.len());
-        let mut in_title = Vec::with_capacity(terms.len());
-        let mut any = false;
+        let (mut present, mut in_title, mut any) = (
+            Vec::with_capacity(terms.len()),
+            Vec::with_capacity(terms.len()),
+            false,
+        );
         for (i, term) in terms.iter().enumerate() {
-            if term.is_empty() {
-                present.push(false);
-                in_title.push(false);
-                continue;
-            }
-            let in_body = lower_content.contains(term.as_str());
-            let in_head = lower_title.contains(term.as_str());
+            let in_body = !term.is_empty() && lower_content.contains(term.as_str());
+            let in_head = !term.is_empty() && lower_title.contains(term.as_str());
             if in_body || in_head {
                 df[i] += 1;
                 any = true;
@@ -504,27 +448,28 @@ pub fn retrieve(conn: &Connection, terms: &[String], limit: usize) -> rusqlite::
             candidates.push((*id, *updated_at, present, in_title));
         }
     }
-
     let total = notes.len() as f64;
-    let mut scored: Vec<(f64, i64, i64)> = Vec::new();
-    for (id, updated_at, present, in_title) in candidates {
-        let mut score = 0.0;
-        for (i, hit) in present.iter().enumerate() {
-            if !*hit {
-                continue;
-            }
-            let idf = ((total + 1.0) / (df[i] as f64 + 1.0)).ln() + 1.0;
-            score += idf * if in_title[i] { 1.5 } else { 1.0 };
-        }
-        scored.push((score, updated_at, id));
-    }
+    let mut scored: Vec<(f64, i64, i64)> = candidates
+        .into_iter()
+        .map(|(id, updated_at, present, in_title)| {
+            let score = present
+                .iter()
+                .enumerate()
+                .filter(|(_, hit)| **hit)
+                .map(|(i, _)| {
+                    (((total + 1.0) / (df[i] as f64 + 1.0)).ln() + 1.0)
+                        * if in_title[i] { 1.5 } else { 1.0 }
+                })
+                .sum();
+            (score, updated_at, id)
+        })
+        .collect();
     scored.sort_by(|a, b| {
         b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.1.cmp(&a.1))
     });
     scored.truncate(limit);
-
     let mut result = Vec::new();
     for (_, _, id) in scored {
         if let Some(note) = get_note(conn, id)? {
@@ -540,21 +485,9 @@ pub fn retrieve(conn: &Connection, terms: &[String], limit: usize) -> rusqlite::
 }
 
 pub fn backlinks(conn: &Connection, id: i64) -> rusqlite::Result<Vec<NoteMeta>> {
-    let mut stmt = conn.prepare(
-        "SELECT n.id, n.parent_id, n.title, n.updated_at, n.board_only
-         FROM links l JOIN notes n ON n.id=l.from_id
-         WHERE l.to_id=?1 AND n.deleted_at IS NULL
-         ORDER BY n.updated_at DESC",
-    )?;
-    let rows = stmt.query_map(params![id], |r| {
-        Ok(NoteMeta {
-            id: r.get(0)?,
-            parent_id: r.get(1)?,
-            title: r.get(2)?,
-            updated_at: r.get(3)?,
-            board_only: r.get::<_, i64>(4)? != 0,
-        })
-    })?;
+    let mut stmt = conn.prepare("SELECT n.id, n.parent_id, n.title, n.updated_at, n.board_only
+        FROM links l JOIN notes n ON n.id=l.from_id WHERE l.to_id=?1 AND n.deleted_at IS NULL ORDER BY n.updated_at DESC")?;
+    let rows = stmt.query_map(params![id], meta)?;
     rows.collect()
 }
 
@@ -569,7 +502,6 @@ fn parse_links(content: &str) -> Vec<i64> {
         }
         rest = after;
     }
-
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -598,10 +530,7 @@ pub fn list_boards(conn: &Connection) -> rusqlite::Result<Vec<Board>> {
 }
 
 pub fn create_board(conn: &Connection, name: &str) -> rusqlite::Result<i64> {
-    conn.execute(
-        "INSERT INTO boards(name, position) VALUES(?1, (SELECT COALESCE(MAX(position),-1)+1 FROM boards))",
-        params![name],
-    )?;
+    conn.execute("INSERT INTO boards(name, position) VALUES(?1, (SELECT COALESCE(MAX(position),-1)+1 FROM boards))", params![name])?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -631,12 +560,10 @@ pub fn board_data(conn: &Connection, board_id: i64) -> rusqlite::Result<BoardDat
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-
     let mut kstmt = conn.prepare(
         "SELECT c.id, c.column_id, c.note_id, c.position, n.title
-         FROM cards c JOIN notes n ON n.id=c.note_id AND n.deleted_at IS NULL
-         WHERE c.column_id IN (SELECT id FROM columns WHERE board_id=?1)
-         ORDER BY c.position, c.id",
+        FROM cards c JOIN notes n ON n.id=c.note_id AND n.deleted_at IS NULL
+        WHERE c.column_id IN (SELECT id FROM columns WHERE board_id=?1) ORDER BY c.position, c.id",
     )?;
     let cards = kstmt
         .query_map(params![board_id], |r| {
@@ -649,15 +576,12 @@ pub fn board_data(conn: &Connection, board_id: i64) -> rusqlite::Result<BoardDat
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-
     Ok(BoardData { columns, cards })
 }
 
 pub fn create_column(conn: &Connection, board_id: i64, name: &str) -> rusqlite::Result<i64> {
-    conn.execute(
-        "INSERT INTO columns(board_id, name, position) VALUES(?1, ?2, (SELECT COALESCE(MAX(position),-1)+1 FROM columns WHERE board_id=?1))",
-        params![board_id, name],
-    )?;
+    conn.execute("INSERT INTO columns(board_id, name, position) VALUES(?1, ?2, (SELECT COALESCE(MAX(position),-1)+1 FROM columns WHERE board_id=?1))",
+        params![board_id, name])?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -674,10 +598,8 @@ pub fn delete_column(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 }
 
 pub fn create_card(conn: &Connection, column_id: i64, note_id: i64) -> rusqlite::Result<i64> {
-    conn.execute(
-        "INSERT INTO cards(column_id, note_id, position) VALUES(?1, ?2, (SELECT COALESCE(MAX(position),-1)+1 FROM cards WHERE column_id=?1))",
-        params![column_id, note_id],
-    )?;
+    conn.execute("INSERT INTO cards(column_id, note_id, position) VALUES(?1, ?2, (SELECT COALESCE(MAX(position),-1)+1 FROM cards WHERE column_id=?1))",
+        params![column_id, note_id])?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -693,7 +615,6 @@ pub fn move_card(
         params![card_id],
         |r| r.get(0),
     )?;
-
     // 目标列中排除被移动卡片后的顺序
     let mut stmt =
         tx.prepare("SELECT id FROM cards WHERE column_id=?1 AND id<>?2 ORDER BY position, id")?;
@@ -706,7 +627,6 @@ pub fn move_card(
         None => ids.len(),
     };
     ids.insert(index, card_id);
-
     tx.execute(
         "UPDATE cards SET column_id=?2 WHERE id=?1",
         params![card_id, column_id],
@@ -717,7 +637,6 @@ pub fn move_card(
             params![id, pos as i64],
         )?;
     }
-
     // 跨列移动时把原列重新编号
     if old_column != column_id {
         let mut stmt =
@@ -733,7 +652,6 @@ pub fn move_card(
             )?;
         }
     }
-
     tx.commit()
 }
 
@@ -748,6 +666,15 @@ pub fn delete_card(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 mod tests {
     use super::*;
 
+    fn mk(conn: &Connection, title: &str, parent: Option<i64>) -> i64 {
+        create_note(conn, parent, title, "").unwrap()
+    }
+
+    fn default_col(conn: &Connection) -> (i64, i64) {
+        let bid = list_boards(conn).unwrap()[0].id;
+        (bid, board_data(conn, bid).unwrap().columns[0].id)
+    }
+
     #[test]
     fn parse_internal_links() {
         assert_eq!(
@@ -759,34 +686,29 @@ mod tests {
     #[test]
     fn recursive_trash_and_restore() {
         let conn = open_memory().unwrap();
-        let a = create_note(&conn, None, "A", "").unwrap();
-        let b = create_note(&conn, Some(a), "B", "").unwrap();
-        let c = create_note(&conn, Some(b), "C", "").unwrap();
-
-        // 不能把父笔记移进自己的子孙
-        assert!(move_note(&conn, a, Some(c)).is_err());
-
+        let a = mk(&conn, "A", None);
+        let b = mk(&conn, "B", Some(a));
+        let c = mk(&conn, "C", Some(b));
+        assert!(move_note(&conn, a, Some(c)).is_err()); // 不能把父笔记移进自己的子孙
         delete_note(&conn, a).unwrap();
-        assert!(get_note(&conn, a).unwrap().is_none());
-        assert!(get_note(&conn, b).unwrap().is_none());
-        assert!(get_note(&conn, c).unwrap().is_none());
+        for id in [a, b, c] {
+            assert!(get_note(&conn, id).unwrap().is_none());
+        }
         assert_eq!(list_trash(&conn).unwrap().len(), 1);
-
         restore_note(&conn, a).unwrap();
-        assert!(get_note(&conn, a).unwrap().is_some());
-        assert!(get_note(&conn, b).unwrap().is_some());
-        assert!(get_note(&conn, c).unwrap().is_some());
+        for id in [a, b, c] {
+            assert!(get_note(&conn, id).unwrap().is_some());
+        }
     }
 
     #[test]
     fn move_keeps_children() {
         let conn = open_memory().unwrap();
-        let a = create_note(&conn, None, "A", "").unwrap();
-        let b = create_note(&conn, Some(a), "B", "").unwrap();
-        let d = create_note(&conn, None, "D", "").unwrap();
+        let a = mk(&conn, "A", None);
+        let b = mk(&conn, "B", Some(a));
+        let d = mk(&conn, "D", None);
         move_note(&conn, b, Some(d)).unwrap();
-        let nb = get_note(&conn, b).unwrap().unwrap();
-        assert_eq!(nb.parent_id, Some(d));
+        assert_eq!(get_note(&conn, b).unwrap().unwrap().parent_id, Some(d));
     }
 
     #[test]
@@ -841,43 +763,39 @@ mod tests {
     #[test]
     fn reorders_cards() {
         let conn = open_memory().unwrap();
-        let boards = list_boards(&conn).unwrap();
-        let board_id = boards[0].id;
-        let data = board_data(&conn, board_id).unwrap();
-        let col1 = data.columns[0].id;
-        let col2 = data.columns[1].id;
-
+        let (board_id, col1) = default_col(&conn);
+        let col2 = board_data(&conn, board_id).unwrap().columns[1].id;
         let note = create_note(&conn, None, "n", "").unwrap();
-        let c1 = create_card(&conn, col1, note).unwrap();
-        let c2 = create_card(&conn, col1, note).unwrap();
-        let c3 = create_card(&conn, col1, note).unwrap();
-
+        let (c1, c2, c3) = (
+            create_card(&conn, col1, note).unwrap(),
+            create_card(&conn, col1, note).unwrap(),
+            create_card(&conn, col1, note).unwrap(),
+        );
         move_card(&conn, c3, col1, Some(c1)).unwrap();
-        let data = board_data(&conn, board_id).unwrap();
-        let col1_ids: Vec<i64> = data
+        let ids: Vec<i64> = board_data(&conn, board_id)
+            .unwrap()
             .cards
-            .iter()
+            .into_iter()
             .filter(|c| c.column_id == col1)
             .map(|c| c.id)
             .collect();
-        assert_eq!(col1_ids, vec![c3, c1, c2]);
-
+        assert_eq!(ids, vec![c3, c1, c2]);
         move_card(&conn, c1, col2, None).unwrap();
-        let data = board_data(&conn, board_id).unwrap();
-        let col2_ids: Vec<i64> = data
+        let ids: Vec<i64> = board_data(&conn, board_id)
+            .unwrap()
             .cards
-            .iter()
+            .into_iter()
             .filter(|c| c.column_id == col2)
             .map(|c| c.id)
             .collect();
-        assert_eq!(col2_ids, vec![c1]);
+        assert_eq!(ids, vec![c1]);
     }
 
     #[test]
     fn backlinks_track_saved_links() {
         let conn = open_memory().unwrap();
-        let target = create_note(&conn, None, "目标", "").unwrap();
-        let src = create_note(&conn, None, "来源", "").unwrap();
+        let target = mk(&conn, "目标", None);
+        let src = mk(&conn, "来源", None);
         update_note(&conn, src, "来源", &format!("见 [目标](note:{})", target)).unwrap();
         let bl = backlinks(&conn, target).unwrap();
         assert_eq!(bl.len(), 1);
@@ -887,16 +805,14 @@ mod tests {
     #[test]
     fn partial_restore_detaches_and_survives_empty_trash() {
         let conn = open_memory().unwrap();
-        let a = create_note(&conn, None, "A", "").unwrap();
-        let b = create_note(&conn, Some(a), "B", "").unwrap();
-        let c = create_note(&conn, Some(b), "C", "").unwrap();
-
+        let a = mk(&conn, "A", None);
+        let b = mk(&conn, "B", Some(a));
+        let c = mk(&conn, "C", Some(b));
         delete_note(&conn, b).unwrap();
         delete_note(&conn, a).unwrap();
         restore_note(&conn, b).unwrap();
         assert_eq!(get_note(&conn, b).unwrap().unwrap().parent_id, None);
         assert_eq!(get_note(&conn, c).unwrap().unwrap().parent_id, Some(b));
-
         empty_trash(&conn).unwrap();
         assert!(get_note(&conn, b).unwrap().is_some());
         assert!(get_note(&conn, c).unwrap().is_some());
@@ -905,22 +821,18 @@ mod tests {
     #[test]
     fn permanent_delete_keeps_separately_trashed_descendants() {
         let conn = open_memory().unwrap();
-        let a = create_note(&conn, None, "A", "").unwrap();
-        let b = create_note(&conn, Some(a), "B", "").unwrap();
-        let c = create_note(&conn, Some(b), "C", "").unwrap();
-
+        let a = mk(&conn, "A", None);
+        let b = mk(&conn, "B", Some(a));
+        let c = mk(&conn, "C", Some(b));
         delete_note(&conn, c).unwrap();
         delete_note(&conn, b).unwrap();
         delete_note(&conn, a).unwrap();
         assert_eq!(list_trash(&conn).unwrap().len(), 3);
-
         delete_forever(&conn, a).unwrap();
         assert!(get_note(&conn, b).unwrap().is_none());
         let trash = list_trash(&conn).unwrap();
         assert_eq!(trash.len(), 2);
-        assert!(trash.iter().any(|t| t.id == b));
-        assert!(trash.iter().any(|t| t.id == c));
-
+        assert!(trash.iter().any(|t| t.id == b) && trash.iter().any(|t| t.id == c));
         restore_note(&conn, c).unwrap();
         assert!(get_note(&conn, c).unwrap().is_some());
     }
@@ -928,10 +840,9 @@ mod tests {
     #[test]
     fn cannot_create_or_move_under_trashed_parent() {
         let conn = open_memory().unwrap();
-        let a = create_note(&conn, None, "A", "").unwrap();
-        let b = create_note(&conn, None, "B", "").unwrap();
+        let a = mk(&conn, "A", None);
+        let b = mk(&conn, "B", None);
         delete_note(&conn, a).unwrap();
-
         assert!(create_note(&conn, Some(a), "child", "").is_err());
         assert!(move_note(&conn, b, Some(a)).is_err());
     }
@@ -939,8 +850,8 @@ mod tests {
     #[test]
     fn restore_keeps_parent_when_parent_is_active() {
         let conn = open_memory().unwrap();
-        let a = create_note(&conn, None, "A", "").unwrap();
-        let b = create_note(&conn, Some(a), "B", "").unwrap();
+        let a = mk(&conn, "A", None);
+        let b = mk(&conn, "B", Some(a));
         delete_note(&conn, b).unwrap();
         restore_note(&conn, b).unwrap();
         assert_eq!(get_note(&conn, b).unwrap().unwrap().parent_id, Some(a));
@@ -949,14 +860,12 @@ mod tests {
     #[test]
     fn restore_does_not_revive_separately_trashed_child() {
         let conn = open_memory().unwrap();
-        let a = create_note(&conn, None, "A", "").unwrap();
-        let b = create_note(&conn, Some(a), "B", "").unwrap();
-        let c = create_note(&conn, Some(b), "C", "").unwrap();
-
+        let a = mk(&conn, "A", None);
+        let b = mk(&conn, "B", Some(a));
+        let c = mk(&conn, "C", Some(b));
         delete_note(&conn, c).unwrap();
         delete_note(&conn, b).unwrap();
         restore_note(&conn, b).unwrap();
-
         assert!(get_note(&conn, b).unwrap().is_some());
         assert!(get_note(&conn, c).unwrap().is_none());
         assert_eq!(list_trash(&conn).unwrap().len(), 1);
@@ -965,12 +874,9 @@ mod tests {
     #[test]
     fn trashing_note_keeps_board_card() {
         let conn = open_memory().unwrap();
-        let boards = list_boards(&conn).unwrap();
-        let board_id = boards[0].id;
-        let col = board_data(&conn, board_id).unwrap().columns[0].id;
+        let (board_id, col) = default_col(&conn);
         let note = create_note(&conn, None, "卡片笔记", "").unwrap();
         let card = create_card(&conn, col, note).unwrap();
-
         delete_note(&conn, note).unwrap();
         assert!(get_note(&conn, note).unwrap().is_none());
         assert!(board_data(&conn, board_id)
@@ -978,7 +884,6 @@ mod tests {
             .cards
             .iter()
             .all(|c| c.id != card));
-
         restore_note(&conn, note).unwrap();
         assert!(board_data(&conn, board_id)
             .unwrap()
@@ -990,12 +895,9 @@ mod tests {
     #[test]
     fn permanent_delete_purges_cards() {
         let conn = open_memory().unwrap();
-        let boards = list_boards(&conn).unwrap();
-        let board_id = boards[0].id;
-        let col = board_data(&conn, board_id).unwrap().columns[0].id;
+        let (_, col) = default_col(&conn);
         let note = create_note(&conn, None, "n", "").unwrap();
         create_card(&conn, col, note).unwrap();
-
         delete_note(&conn, note).unwrap();
         delete_forever(&conn, note).unwrap();
         let cards: i64 = conn
@@ -1007,12 +909,9 @@ mod tests {
     #[test]
     fn deleting_board_removes_columns_and_cards() {
         let conn = open_memory().unwrap();
-        let boards = list_boards(&conn).unwrap();
-        let board_id = boards[0].id;
-        let col = board_data(&conn, board_id).unwrap().columns[0].id;
+        let (board_id, col) = default_col(&conn);
         let note = create_note(&conn, None, "n", "").unwrap();
         create_card(&conn, col, note).unwrap();
-
         delete_board(&conn, board_id).unwrap();
         assert!(list_boards(&conn).unwrap().is_empty());
         let cards: i64 = conn
@@ -1024,9 +923,7 @@ mod tests {
     #[test]
     fn board_note_is_separate_from_tree_and_promoted_when_card_removed() {
         let conn = open_memory().unwrap();
-        let board_id = list_boards(&conn).unwrap()[0].id;
-        let col = board_data(&conn, board_id).unwrap().columns[0].id;
-
+        let (board_id, col) = default_col(&conn);
         let note = create_board_note(&conn, col).unwrap();
         let meta = list_tree(&conn)
             .unwrap()
@@ -1042,7 +939,6 @@ mod tests {
             .find(|c| c.note_id == note)
             .unwrap()
             .id;
-
         delete_card(&conn, card).unwrap();
         let meta = list_tree(&conn)
             .unwrap()
@@ -1055,10 +951,8 @@ mod tests {
     #[test]
     fn deleting_column_promotes_orphan_board_notes() {
         let conn = open_memory().unwrap();
-        let board_id = list_boards(&conn).unwrap()[0].id;
-        let col = board_data(&conn, board_id).unwrap().columns[0].id;
+        let (_, col) = default_col(&conn);
         let note = create_board_note(&conn, col).unwrap();
-
         delete_column(&conn, col).unwrap();
         let meta = list_tree(&conn)
             .unwrap()
@@ -1079,7 +973,6 @@ mod tests {
             &format!("{}结论：项目延期", "内容".repeat(500)),
         )
         .unwrap();
-
         let hits = retrieve(&conn, &["项目".into()], 6).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().any(|h| h.id == title));

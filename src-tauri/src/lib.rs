@@ -1,12 +1,10 @@
 // MSVC 链接器会输出“正在创建库 .dll.lib / .exp”，这是 cdylib 的正常产物，不是错误。
 #![allow(linker_messages)]
-
 mod db;
 
+use rusqlite::Connection;
 use std::sync::Mutex;
 use std::time::Duration;
-
-use rusqlite::Connection;
 use tauri::{Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -45,190 +43,61 @@ fn ai_setting(conn: &Connection, key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+fn ai_defaults(conn: &Connection) -> (String, String) {
+    (
+        normalize_base_url(&ai_setting(conn, "ai_base_url", DEFAULT_AI_BASE)),
+        ai_setting(conn, "ai_model", DEFAULT_AI_MODEL),
+    )
+}
+
 fn key_entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEY_SERVICE, KEY_USER).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn list_tree(state: State<AppState>) -> Result<Vec<db::NoteMeta>, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::list_tree(&conn).map_err(|e| e.to_string())
+// 统一处理数据库加锁和 rusqlite 错误转换，各 command 只声明参数与调用。
+macro_rules! cmd {
+    ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$conn:ident| $body:expr) => {
+        #[tauri::command]
+        fn $name(state: State<AppState>, $($arg: $ty),*) -> Result<$ret, String> {
+            let $conn = state.db.lock().map_err(|e| e.to_string())?;
+            $body.map_err(|e| e.to_string())
+        }
+    };
 }
 
-#[tauri::command]
-fn get_note(state: State<AppState>, id: i64) -> Result<Option<db::Note>, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::get_note(&conn, id).map_err(|e| e.to_string())
-}
+cmd!(list_tree() -> Vec<db::NoteMeta> => |conn| db::list_tree(&conn));
+cmd!(get_note(id: i64) -> Option<db::Note> => |conn| db::get_note(&conn, id));
+cmd!(create_note(parent_id: Option<i64>, title: String, content: String) -> i64 => |conn|
+    db::create_note(&conn, parent_id, &title, &content));
+cmd!(create_board_note(column_id: i64) -> i64 => |conn| db::create_board_note(&conn, column_id));
+cmd!(update_note(id: i64, title: String, content: String) -> () => |conn| db::update_note(&conn, id, &title, &content));
+cmd!(rename_note(id: i64, title: String) -> () => |conn| db::rename_note(&conn, id, &title));
+cmd!(move_note(id: i64, parent_id: Option<i64>) -> () => |conn| db::move_note(&conn, id, parent_id));
+cmd!(delete_note(id: i64) -> () => |conn| db::delete_note(&conn, id));
+cmd!(list_trash() -> Vec<db::NoteMeta> => |conn| db::list_trash(&conn));
+cmd!(restore_note(id: i64) -> () => |conn| db::restore_note(&conn, id));
+cmd!(delete_forever(id: i64) -> () => |conn| db::delete_forever(&conn, id));
+cmd!(empty_trash() -> () => |conn| db::empty_trash(&conn));
+cmd!(search_notes(q: String) -> Vec<db::SearchHit> => |conn| db::search(&conn, &q));
+cmd!(retrieve_notes(terms: Vec<String>) -> Vec<db::Hit> => |conn| db::retrieve(&conn, &terms, 6));
+cmd!(backlinks(id: i64) -> Vec<db::NoteMeta> => |conn| db::backlinks(&conn, id));
 
-#[tauri::command]
-fn create_note(
-    state: State<AppState>,
-    parent_id: Option<i64>,
-    title: String,
-    content: String,
-) -> Result<i64, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::create_note(&conn, parent_id, &title, &content).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn create_board_note(state: State<AppState>, column_id: i64) -> Result<i64, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::create_board_note(&conn, column_id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn update_note(
-    state: State<AppState>,
-    id: i64,
-    title: String,
-    content: String,
-) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::update_note(&conn, id, &title, &content).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn rename_note(state: State<AppState>, id: i64, title: String) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::rename_note(&conn, id, &title).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn move_note(state: State<AppState>, id: i64, parent_id: Option<i64>) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::move_note(&conn, id, parent_id)
-}
-
-#[tauri::command]
-fn delete_note(state: State<AppState>, id: i64) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::delete_note(&conn, id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn list_trash(state: State<AppState>) -> Result<Vec<db::NoteMeta>, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::list_trash(&conn).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn restore_note(state: State<AppState>, id: i64) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::restore_note(&conn, id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn delete_forever(state: State<AppState>, id: i64) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::delete_forever(&conn, id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn empty_trash(state: State<AppState>) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::empty_trash(&conn).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn search_notes(state: State<AppState>, q: String) -> Result<Vec<db::SearchHit>, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::search(&conn, &q).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn retrieve_notes(state: State<AppState>, terms: Vec<String>) -> Result<Vec<db::Hit>, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::retrieve(&conn, &terms, 6).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn backlinks(state: State<AppState>, id: i64) -> Result<Vec<db::NoteMeta>, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::backlinks(&conn, id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn list_boards(state: State<AppState>) -> Result<Vec<db::Board>, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::list_boards(&conn).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn create_board(state: State<AppState>, name: String) -> Result<i64, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::create_board(&conn, &name).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn rename_board(state: State<AppState>, id: i64, name: String) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::rename_board(&conn, id, &name).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn delete_board(state: State<AppState>, id: i64) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::delete_board(&conn, id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn board_data(state: State<AppState>, board_id: i64) -> Result<db::BoardData, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::board_data(&conn, board_id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn create_column(state: State<AppState>, board_id: i64, name: String) -> Result<i64, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::create_column(&conn, board_id, &name).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn rename_column(state: State<AppState>, id: i64, name: String) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::rename_column(&conn, id, &name).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn delete_column(state: State<AppState>, id: i64) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::delete_column(&conn, id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn create_card(state: State<AppState>, column_id: i64, note_id: i64) -> Result<i64, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::create_card(&conn, column_id, note_id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn move_card(
-    state: State<AppState>,
-    card_id: i64,
-    column_id: i64,
-    before_card_id: Option<i64>,
-) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::move_card(&conn, card_id, column_id, before_card_id).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn delete_card(state: State<AppState>, id: i64) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::delete_card(&conn, id).map_err(|e| e.to_string())
-}
+cmd!(list_boards() -> Vec<db::Board> => |conn| db::list_boards(&conn));
+cmd!(create_board(name: String) -> i64 => |conn| db::create_board(&conn, &name));
+cmd!(rename_board(id: i64, name: String) -> () => |conn| db::rename_board(&conn, id, &name));
+cmd!(delete_board(id: i64) -> () => |conn| db::delete_board(&conn, id));
+cmd!(board_data(board_id: i64) -> db::BoardData => |conn| db::board_data(&conn, board_id));
+cmd!(create_column(board_id: i64, name: String) -> i64 => |conn| db::create_column(&conn, board_id, &name));
+cmd!(rename_column(id: i64, name: String) -> () => |conn| db::rename_column(&conn, id, &name));
+cmd!(delete_column(id: i64) -> () => |conn| db::delete_column(&conn, id));
+cmd!(create_card(column_id: i64, note_id: i64) -> i64 => |conn| db::create_card(&conn, column_id, note_id));
+cmd!(move_card(card_id: i64, column_id: i64, before_card_id: Option<i64>) -> () => |conn|
+    db::move_card(&conn, card_id, column_id, before_card_id));
+cmd!(delete_card(id: i64) -> () => |conn| db::delete_card(&conn, id));
 
 #[tauri::command]
 fn get_ai_config(state: State<AppState>) -> Result<AiConfig, String> {
-    let (base_url, model) = {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
-        (
-            normalize_base_url(&ai_setting(&conn, "ai_base_url", DEFAULT_AI_BASE)),
-            ai_setting(&conn, "ai_model", DEFAULT_AI_MODEL),
-        )
-    };
+    let (base_url, model) = ai_defaults(&*state.db.lock().map_err(|e| e.to_string())?);
     let has_key = key_entry()
         .ok()
         .and_then(|e| e.get_password().ok())
@@ -252,8 +121,7 @@ fn save_ai_config(state: State<AppState>, base_url: String, model: String) -> Re
     }
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     db::set_setting(&conn, "ai_base_url", &base_url).map_err(|e| e.to_string())?;
-    db::set_setting(&conn, "ai_model", &model).map_err(|e| e.to_string())?;
-    Ok(())
+    db::set_setting(&conn, "ai_model", &model).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -292,29 +160,18 @@ fn open_data_dir(app: tauri::AppHandle) -> Result<(), String> {
 async fn ai_chat(state: State<'_, AppState>, messages: Vec<ChatMessage>) -> Result<String, String> {
     let (base_url, model) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        (
-            normalize_base_url(&ai_setting(&conn, "ai_base_url", DEFAULT_AI_BASE)),
-            ai_setting(&conn, "ai_model", DEFAULT_AI_MODEL),
-        )
+        ai_defaults(&conn)
     };
-
     let key = key_entry()?
         .get_password()
         .map_err(|_| "未配置 AI API Key，请点左下角「AI 设置」填写。".to_string())?;
-
-    let url = format!("{base_url}/chat/completions");
-    let body = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "temperature": 0.3
-    });
-
+    let body = serde_json::json!({ "model": model, "messages": messages, "temperature": 0.3 });
     let resp = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?
-        .post(url.as_str())
+        .post(format!("{base_url}/chat/completions"))
         .bearer_auth(key)
         .json(&body)
         .send()
@@ -322,11 +179,9 @@ async fn ai_chat(state: State<'_, AppState>, messages: Vec<ChatMessage>) -> Resu
         .map_err(|e| format!("请求失败：{e}"))?;
     let status = resp.status();
     let text = resp.text().await.map_err(|e| e.to_string())?;
-
     if !status.is_success() {
         return Err(format!("AI 接口错误 {status}：{text}"));
     }
-
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     v["choices"][0]["message"]["content"]
         .as_str()
@@ -389,4 +244,68 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn normalize_base_url_trims_slashes_and_endpoint_suffix() {
+        assert_eq!(
+            normalize_base_url("  https://api.deepseek.com/v1/  "),
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.deepseek.com/v1/chat/completions"),
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.deepseek.com/v1/chat/completions/"),
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.deepseek.com/v1///"),
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(normalize_base_url(""), "");
+    }
+
+    #[test]
+    fn ai_settings_use_defaults_for_missing_or_blank_values() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        assert_eq!(
+            ai_setting(&conn, "ai_base_url", DEFAULT_AI_BASE),
+            DEFAULT_AI_BASE
+        );
+        db::set_setting(&conn, "ai_base_url", "   ").unwrap();
+        assert_eq!(
+            ai_setting(&conn, "ai_base_url", DEFAULT_AI_BASE),
+            DEFAULT_AI_BASE
+        );
+        db::set_setting(&conn, "ai_base_url", " https://example.com/v1/ ").unwrap();
+        assert_eq!(
+            ai_setting(&conn, "ai_base_url", DEFAULT_AI_BASE),
+            " https://example.com/v1/ "
+        );
+        db::set_setting(&conn, "ai_model", "my-model").unwrap();
+        let (base, model) = ai_defaults(&conn);
+        assert_eq!(base, "https://example.com/v1");
+        assert_eq!(model, "my-model");
+    }
+
+    #[test]
+    fn ai_defaults_falls_back_when_settings_missing() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        let (base, model) = ai_defaults(&conn);
+        assert_eq!(base, DEFAULT_AI_BASE);
+        assert_eq!(model, DEFAULT_AI_MODEL);
+        db::set_setting(&conn, "ai_model", "  ").unwrap();
+        assert_eq!(ai_defaults(&conn).1, DEFAULT_AI_MODEL);
+    }
 }

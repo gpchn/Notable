@@ -1,6 +1,6 @@
 <script setup>
 import { nextTick, ref, watch } from 'vue'
-import { state, renameNote } from '../store'
+import { state, renameNote } from '../store.js'
 import Icon from './Icon.vue'
 
 const props = defineProps({
@@ -8,7 +8,6 @@ const props = defineProps({
   level: { type: Number, default: 0 }
 })
 const emit = defineEmits(['select', 'add-child', 'remove', 'move', 'context', 'rename'])
-
 const inputEl = ref(null)
 
 watch(
@@ -21,19 +20,22 @@ watch(
   }
 )
 
-function toggle() {
+const toggle = () => {
   state.expanded[props.node.id] = !state.expanded[props.node.id]
 }
+
 function onDragStart(e) {
   if (state.batchMode) return
   e.dataTransfer.setData('text/x-notable-note', String(props.node.id))
   e.dataTransfer.effectAllowed = 'move'
 }
+
 function onDrop(e) {
   e.stopPropagation()
   const id = Number(e.dataTransfer.getData('text/x-notable-note'))
   if (id && id !== props.node.id) emit('move', id, props.node.id)
 }
+
 function onRowKey(e) {
   if (state.batchMode) return
   if (e.key === 'F2') {
@@ -44,6 +46,7 @@ function onRowKey(e) {
     emit('remove', props.node.id)
   }
 }
+
 function onRenameEnter(e) {
   if (e.isComposing || e.keyCode === 229) return
   e.preventDefault()
@@ -56,7 +59,8 @@ async function commitRename() {
   state.renamingId = null
   if (title && title !== (props.node.title || '')) await renameNote(props.node.id, title)
 }
-function cancelRename() {
+
+const cancelRename = () => {
   state.renamingId = null
 }
 </script>
@@ -96,7 +100,6 @@ function cancelRename() {
         <Icon :name="state.expanded[node.id] ? 'chevron-down' : 'chevron-right'" :size="14" />
       </button>
       <span v-else class="twisty-spacer"></span>
-
       <span
         v-if="state.batchMode"
         class="tree-check"
@@ -105,7 +108,6 @@ function cancelRename() {
       >
         <Icon v-if="state.selectedIds.includes(node.id)" name="check" :size="13" />
       </span>
-
       <input
         v-if="state.renamingId === node.id"
         ref="inputEl"
@@ -120,14 +122,9 @@ function cancelRename() {
         @dragstart.stop.prevent
       />
       <span v-else class="title">{{ node.title || '未命名笔记' }}</span>
-      <span
-        v-if="state.boardNoteIds.includes(node.id)"
-        class="tree-board-mark"
-        title="在看板中"
-      >
-        <Icon name="board" :size="12" />
-      </span>
-
+      <span v-if="state.boardNoteIds.includes(node.id)" class="tree-board-mark" title="在看板中"
+        ><Icon name="board" :size="12"
+      /></span>
       <span v-if="!state.batchMode" class="row-actions">
         <button title="新建子笔记" aria-label="新建子笔记" @click.stop="emit('add-child', node.id)">
           <Icon name="plus" :size="13" />

@@ -1,8 +1,8 @@
 import { reactive, watch } from 'vue'
-import * as api from './lib/api'
-import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge'
-import { topLevelIds } from './lib/selection'
-import { alertDialog, confirmDialog, saveChoiceDialog } from './dialog'
+import * as api from './lib/api.js'
+import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge.js'
+import { topLevelIds } from './lib/selection.js'
+import { alertDialog, confirmDialog, saveChoiceDialog } from './dialog.js'
 
 export const state = reactive({
   flat: [],
@@ -38,14 +38,29 @@ export const state = reactive({
   trash: [],
   aiConfig: { base_url: '', model: '', has_key: false }
 })
-
 let openSeq = 0
+let boardSeq = 0
+
+const findNote = (id) => state.flat.find((n) => n.id === id)
+const noteExists = (id) => state.flat.some((n) => n.id === id)
+const setTree = () => {
+  state.tree = buildTree(state.flat)
+}
+const toggleIn = (list, id) => {
+  const i = list.indexOf(id)
+  if (i >= 0) list.splice(i, 1)
+  else list.push(id)
+}
+const clearSidebarBoardSelection = () =>
+  Object.assign(state, {
+    selectedSidebarBoardIds: [],
+    selectedSidebarColumnIds: [],
+    selectedSidebarCardIds: []
+  })
 
 function buildTree(flat) {
   const map = new Map()
-  for (const n of flat) {
-    if (!n.board_only) map.set(n.id, { ...n, children: [] })
-  }
+  for (const n of flat) if (!n.board_only) map.set(n.id, { ...n, children: [] })
   const roots = []
   for (const n of map.values()) {
     const p = n.parent_id != null ? map.get(n.parent_id) : null
@@ -61,28 +76,23 @@ function buildTree(flat) {
 }
 
 function rebuildBoardNoteIds() {
-  const ids = new Set()
-  for (const data of Object.values(state.boardDetails)) {
-    for (const card of data.cards) ids.add(card.note_id)
-  }
-  state.boardNoteIds = [...ids]
+  state.boardNoteIds = [
+    ...new Set(Object.values(state.boardDetails).flatMap((d) => d.cards.map((c) => c.note_id)))
+  ]
 }
 
 function syncCardTitle(id, title) {
-  for (const data of Object.values(state.boardDetails)) {
-    for (const card of data.cards) {
-      if (card.note_id === id) card.title = title
-    }
-  }
+  for (const data of Object.values(state.boardDetails))
+    for (const card of data.cards) if (card.note_id === id) card.title = title
 }
 
 export async function refreshTree() {
   state.flat = await api.listTree()
-  state.tree = buildTree(state.flat)
+  setTree()
   state.trash = await api.listTrash()
-  state.openTabs = state.openTabs.filter((id) => state.flat.some((n) => n.id === id))
-  state.selectedIds = state.selectedIds.filter((id) => state.flat.some((n) => n.id === id))
-  if (state.currentId && !state.flat.some((n) => n.id === state.currentId)) {
+  state.openTabs = state.openTabs.filter(noteExists)
+  state.selectedIds = state.selectedIds.filter(noteExists)
+  if (state.currentId && !noteExists(state.currentId)) {
     openSeq++
     state.note = null
     state.currentId = null
@@ -91,9 +101,7 @@ export async function refreshTree() {
 
 export async function refreshBoards() {
   state.boards = await api.listBoards()
-  if (state.boardId && !state.boards.some((b) => b.id === state.boardId)) {
-    state.boardId = null
-  }
+  if (state.boardId && !state.boards.some((b) => b.id === state.boardId)) state.boardId = null
   if (!state.boardId && state.boards.length) state.boardId = state.boards[0].id
   if (!state.boards.length) state.boardData = null
   const details = await Promise.allSettled(
@@ -102,22 +110,15 @@ export async function refreshBoards() {
   state.boardDetails = Object.fromEntries(
     details.filter((d) => d.status === 'fulfilled').map((d) => d.value)
   )
+  const vals = Object.values(state.boardDetails)
   const boardIds = new Set(state.boards.map((b) => b.id))
-  const columnIds = new Set(
-    Object.values(state.boardDetails).flatMap((d) => d.columns.map((c) => c.id))
-  )
-  const cardIds = new Set(
-    Object.values(state.boardDetails).flatMap((d) => d.cards.map((c) => c.id))
-  )
+  const columnIds = new Set(vals.flatMap((d) => d.columns.map((c) => c.id)))
+  const cardIds = new Set(vals.flatMap((d) => d.cards.map((c) => c.id)))
   state.selectedSidebarBoardIds = state.selectedSidebarBoardIds.filter((id) => boardIds.has(id))
-  state.selectedSidebarColumnIds = state.selectedSidebarColumnIds.filter((id) =>
-    columnIds.has(id)
-  )
+  state.selectedSidebarColumnIds = state.selectedSidebarColumnIds.filter((id) => columnIds.has(id))
   state.selectedSidebarCardIds = state.selectedSidebarCardIds.filter((id) => cardIds.has(id))
   rebuildBoardNoteIds()
 }
-
-let boardSeq = 0
 
 export async function loadBoard(id) {
   if (state.boardId !== id) setBoardBatchMode(false)
@@ -161,8 +162,7 @@ export async function openNote(id, keepView = false) {
   let p = note.parent_id
   while (p != null) {
     state.expanded[p] = true
-    const meta = state.flat.find((n) => n.id === p)
-    p = meta ? meta.parent_id : null
+    p = findNote(p)?.parent_id ?? null
   }
   const backlinks = await api.backlinks(id)
   if (seq === openSeq) state.backlinks = backlinks
@@ -201,10 +201,10 @@ export async function newNote(parentId = null) {
 export async function persistNote(p) {
   const content = p.content && !p.content.endsWith('\n') ? `${p.content}\n` : p.content
   await api.updateNote(p.id, p.title, content)
-  const meta = state.flat.find((x) => x.id === p.id)
+  const meta = findNote(p.id)
   if (meta && meta.title !== p.title) {
     meta.title = p.title
-    state.tree = buildTree(state.flat)
+    setTree()
   }
   syncCardTitle(p.id, p.title)
   return content
@@ -212,11 +212,11 @@ export async function persistNote(p) {
 
 export async function renameNote(id, title) {
   await api.renameNote(id, title)
-  const meta = state.flat.find((n) => n.id === id)
+  const meta = findNote(id)
   if (meta) meta.title = title
   if (state.note?.id === id) state.note.title = title
   syncCardTitle(id, title)
-  state.tree = buildTree(state.flat)
+  setTree()
 }
 
 export async function removeNote(id) {
@@ -229,7 +229,7 @@ export async function removeNote(id) {
     state.currentId = null
   }
   await refreshTree()
-  if (state.currentId && !state.flat.some((n) => n.id === state.currentId)) {
+  if (state.currentId && !noteExists(state.currentId)) {
     state.note = null
     state.currentId = null
   }
@@ -255,9 +255,7 @@ async function deleteNotesOfCards(cards) {
   const ids = [...new Set(cards.map((c) => c.note_id))]
   if (!ids.length) return true
   if (!(await flushPending())) return false
-  for (const noteId of topLevelIds(state.flat, ids)) {
-    await api.deleteNote(noteId)
-  }
+  for (const noteId of topLevelIds(state.flat, ids)) await api.deleteNote(noteId)
   return true
 }
 
@@ -307,21 +305,21 @@ export async function saveColumnName(col, name) {
 }
 
 export function startColumnRename(col, surface) {
-  state.renamingColumnId = col.id
-  state.renamingColumnSurface = surface
-  state.renameColumnDraft = col.name
+  Object.assign(state, {
+    renamingColumnId: col.id,
+    renamingColumnSurface: surface,
+    renameColumnDraft: col.name
+  })
 }
 
 export function cancelColumnRename() {
-  state.renamingColumnId = null
-  state.renamingColumnSurface = ''
+  Object.assign(state, { renamingColumnId: null, renamingColumnSurface: '' })
 }
 
 export async function commitColumnRename(col) {
   if (state.renamingColumnId !== col.id) return
   const name = state.renameColumnDraft
-  state.renamingColumnId = null
-  state.renamingColumnSurface = ''
+  cancelColumnRename()
   await saveColumnName(col, name)
 }
 
@@ -344,15 +342,7 @@ export function setBatchMode(on) {
 }
 
 export function toggleSelected(id) {
-  const idx = state.selectedIds.indexOf(id)
-  if (idx >= 0) state.selectedIds.splice(idx, 1)
-  else state.selectedIds.push(id)
-}
-
-function clearSidebarBoardSelection() {
-  state.selectedSidebarBoardIds = []
-  state.selectedSidebarColumnIds = []
-  state.selectedSidebarCardIds = []
+  toggleIn(state.selectedIds, id)
 }
 
 export function setBoardBatchMode(on) {
@@ -365,9 +355,7 @@ export function setBoardBatchMode(on) {
 }
 
 export function toggleCardSelected(id) {
-  const idx = state.selectedCardIds.indexOf(id)
-  if (idx >= 0) state.selectedCardIds.splice(idx, 1)
-  else state.selectedCardIds.push(id)
+  toggleIn(state.selectedCardIds, id)
 }
 
 export function setSidebarBoardBatchMode(on) {
@@ -386,10 +374,7 @@ export function toggleSidebarSelected(kind, id) {
       : kind === 'column'
         ? 'selectedSidebarColumnIds'
         : 'selectedSidebarCardIds'
-  const list = state[key]
-  const idx = list.indexOf(id)
-  if (idx >= 0) list.splice(idx, 1)
-  else list.push(id)
+  toggleIn(state[key], id)
 }
 
 export async function removeBoardSelection(boardIds, columnIds, cardIds) {
@@ -402,24 +387,18 @@ export async function removeBoardSelection(boardIds, columnIds, cardIds) {
     for (const card of data.cards) cardColumn.set(card.id, card.column_id)
   }
   const notesCards = []
-  for (const id of boardIds) {
-    const data = state.boardDetails[id]
-    if (data) notesCards.push(...data.cards)
-  }
+  for (const id of boardIds) notesCards.push(...(state.boardDetails[id]?.cards || []))
   const topColumns = []
   for (const id of columnIds) {
     const boardId = columnBoard.get(id)
     if (boardSet.has(boardId)) continue
     topColumns.push(id)
-    const data = state.boardDetails[boardId]
-    if (data) notesCards.push(...data.cards.filter((c) => c.column_id === id))
+    notesCards.push(...(state.boardDetails[boardId]?.cards.filter((c) => c.column_id === id) || []))
   }
-  const topCards = []
-  for (const id of cardIds) {
+  const topCards = cardIds.filter((id) => {
     const columnId = cardColumn.get(id)
-    if (columnSet.has(columnId) || boardSet.has(columnBoard.get(columnId))) continue
-    topCards.push(id)
-  }
+    return !columnSet.has(columnId) && !boardSet.has(columnBoard.get(columnId))
+  })
   try {
     if (!(await deleteNotesOfCards(notesCards))) return false
     for (const id of topCards) await api.deleteCard(id)
@@ -469,12 +448,10 @@ export async function init() {
     saved = JSON.parse(localStorage.getItem('notable.session') || 'null')
   } catch {}
   if (saved) {
-    const tabs = (saved.tabs || []).filter((id) => state.flat.some((n) => n.id === id))
+    const tabs = (saved.tabs || []).filter(noteExists)
     state.openTabs = tabs
     const target =
-      saved.currentId && tabs.includes(saved.currentId)
-        ? saved.currentId
-        : tabs[tabs.length - 1]
+      saved.currentId && tabs.includes(saved.currentId) ? saved.currentId : tabs[tabs.length - 1]
     if (target != null) {
       await openNote(target)
       return
