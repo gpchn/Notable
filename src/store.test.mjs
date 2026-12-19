@@ -690,6 +690,7 @@ function resetStore() {
     view: 'notes',
     openTabs: [],
     saveState: '已保存',
+    autoSave: false,
     batchMode: false,
     selectedIds: [],
     renamingId: null,
@@ -3434,4 +3435,14 @@ test('refreshTree backlinks failure clears stale backlinks', async () => {
   } finally {
     backend.handle = originalHandle
   }
+})
+
+test('autoSave defaults to false and persists preference', async () => {
+  assert.equal(state.autoSave, false)
+  state.autoSave = true
+  await nextTick()
+  assert.equal(lsData.get('notable.autoSave'), '1')
+  state.autoSave = false
+  await nextTick()
+  assert.equal(lsData.get('notable.autoSave'), '0')
 })

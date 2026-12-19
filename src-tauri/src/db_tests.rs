@@ -940,6 +940,28 @@ fn truncate_chat_messages_updates_timestamp_and_title_rules() {
 }
 
 #[test]
+fn import_notes_creates_notes_and_links_and_export_lists_active_only() {
+    let conn = mem();
+    let deleted = mk(&conn, "已删", None);
+    delete_note(&conn, deleted).unwrap();
+    let target = mk(&conn, "目标", None);
+    let ids = import_notes(
+        &conn,
+        &[
+            ("第一篇".to_string(), format!("链接 [目标](note:{target})")),
+            ("第二篇".to_string(), "正文".to_string()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(get_note(&conn, ids[0]).unwrap().unwrap().title, "第一篇");
+    assert_eq!(backlinks(&conn, target).unwrap().len(), 1);
+    let exported = list_notes_for_export(&conn).unwrap();
+    assert!(!exported.iter().any(|n| n.id == deleted));
+    assert!(exported.iter().any(|n| n.id == ids[1]));
+}
+
+#[test]
 fn study_notes_context_includes_deep_descendants() {
     let conn = mem();
     let root = mk(&conn, "根", None);

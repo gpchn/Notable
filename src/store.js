@@ -23,6 +23,14 @@ function loadGraphPrefs() {
   }
 }
 
+function loadAutoSavePref() {
+  try {
+    return localStorage.getItem('notable.autoSave') === '1'
+  } catch {
+    return false
+  }
+}
+
 const savedGraphPrefs = loadGraphPrefs()
 
 export const state = reactive({
@@ -36,6 +44,7 @@ export const state = reactive({
   view: 'notes', // notes | search | boards | trash（活动栏）
   openTabs: [],
   saveState: '已保存',
+  autoSave: loadAutoSavePref(),
   batchMode: false,
   selectedIds: [],
   renamingId: null,
@@ -1938,6 +1947,15 @@ watch(
           animate: state.graphAnimate
         })
       )
+    } catch {}
+  }
+)
+
+watch(
+  () => state.autoSave,
+  (on) => {
+    try {
+      localStorage.setItem('notable.autoSave', on ? '1' : '0')
     } catch {}
   }
 )

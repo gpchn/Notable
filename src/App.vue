@@ -50,14 +50,13 @@ import AiPanel from './components/AiPanel.vue'
 import StudyView from './components/StudyView.vue'
 import GraphView from './components/GraphView.vue'
 import NewStudyModal from './components/NewStudyModal.vue'
-import SettingsModal from './components/SettingsModal.vue'
+import SettingsView from './components/SettingsView.vue'
 import AppDialog from './components/AppDialog.vue'
 import { confirmDialog, promptDialog, alertDialog, saveChoiceDialog } from './dialog.js'
 import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge.js'
 
 const appWindow = getCurrentWindow()
 const isMaximized = ref(false)
-const settingsOpen = ref(false)
 const studyModalOpen = ref(false)
 const sidebarOpen = ref(true)
 const savedWidth = Number(localStorage.getItem('notable.sidebarWidth'))
@@ -93,6 +92,7 @@ let resizeStartWidth = 0
 let searchTimer = null
 let searchSeq = 0
 let viewSeq = 0
+let settingsReturn = null
 
 const confirmDanger = (title, message, confirmText) =>
   confirmDialog({ title, message, confirmText, danger: true })
@@ -549,6 +549,12 @@ async function restoreWindow() {
     let h = num(saved.h)
     let x = pos(saved.x)
     let y = pos(saved.y)
+    if (!w || !h || w < 480 || h < 320) {
+      try {
+        localStorage.removeItem('notable.window')
+      } catch {}
+      return
+    }
     const monitors = await availableMonitors().catch(() => [])
     if (w && h && monitors.length) {
       const hit =
@@ -584,9 +590,22 @@ function scheduleGeometrySave() {
   clearTimeout(geometryTimer)
   geometryTimer = setTimeout(async () => {
     try {
-      if ((await appWindow.isMaximized()) || (await appWindow.isFullscreen())) return
+      if (
+        (await appWindow.isMaximized()) ||
+        (await appWindow.isMinimized()) ||
+        (await appWindow.isFullscreen())
+      )
+        return
       const size = await appWindow.innerSize()
       const pos = await appWindow.outerPosition()
+      if (size.width < 480 || size.height < 320) return
+      if (
+        typeof size.width !== 'number' ||
+        typeof size.height !== 'number' ||
+        typeof pos.x !== 'number' ||
+        typeof pos.y !== 'number'
+      )
+        return
       localStorage.setItem(
         'notable.window',
         JSON.stringify({ w: size.width, h: size.height, x: pos.x, y: pos.y })
@@ -671,7 +690,7 @@ async function setView(v) {
   const leavesStudy = state.mode === 'study' && v !== 'study'
   const unmountsEditor =
     state.mode === 'notes' &&
-    (v === 'boards' || v === 'ai' || v === 'study' || v === 'graph')
+    (v === 'boards' || v === 'ai' || v === 'study' || v === 'graph' || v === 'settings')
   // 切换会导致编辑器卸载/替换时先落盘；失败就留在原处。
   if ((leavesStudy || unmountsEditor) && !(await flushPending())) return
   if (seq !== viewSeq) return
@@ -698,12 +717,31 @@ async function setView(v) {
       await refreshGraph()
       return
     }
+    if (v === 'settings') {
+      const prev = settingsReturn || { view: 'notes', mode: 'notes' }
+      settingsReturn = null
+      state.view = prev.view
+      state.mode = prev.mode
+      sidebarOpen.value = true
+      if (prev.mode === 'notes' && !state.note && state.openTabs.length) {
+        await openNote(state.openTabs[state.openTabs.length - 1], true)
+      }
+      return
+    }
     sidebarOpen.value = !sidebarOpen.value
     return
   }
   if (state.batchMode) setBatchMode(false)
   if (state.boardBatchMode) setBoardBatchMode(false)
   if (state.sidebarBoardBatchMode) setSidebarBoardBatchMode(false)
+  if (v === 'settings') {
+    settingsReturn = { view: state.view, mode: state.mode }
+    state.view = 'settings'
+    state.mode = 'settings'
+    sidebarOpen.value = true
+    return
+  }
+  settingsReturn = null
   state.view = v
   sidebarOpen.value = true
   if (v === 'search') {
@@ -939,6 +977,7 @@ function onKeydown(e) {
     } else if (state.mode === 'boards') addBoard()
     else if (state.mode === 'ai') newChat()
     else if (state.mode === 'study') studyModalOpen.value = true
+    else if (state.mode === 'settings') return
     else newNote(null)
     return
   }
@@ -1049,14 +1088,17 @@ onBeforeUnmount(() => {
         <div class="activity-spacer"></div>
         <button
           class="activity-btn"
-          title="AI 设置"
-          aria-label="AI 设置"
-          @click="settingsOpen = true"
+          :class="{ active: state.view === 'settings' }"
+          :aria-pressed="state.view === 'settings'"
+          title="设置"
+          aria-label="设置"
+          @click="setView('settings')"
         >
           <Icon name="settings" :size="19" />
         </button>
       </nav>
       <aside
+        v-if="state.view !== 'settings'"
         class="sidebar"
         :class="{ collapsed: !sidebarOpen }"
         :inert="!sidebarOpen"
@@ -1601,7 +1643,7 @@ onBeforeUnmount(() => {
         </template>
       </aside>
       <div
-        v-if="sidebarOpen"
+        v-if="sidebarOpen && state.view !== 'settings'"
         class="sidebar-resizer"
         role="separator"
         aria-orientation="vertical"
@@ -1614,7 +1656,7 @@ onBeforeUnmount(() => {
         @keydown.left.prevent="nudge(-16)"
         @keydown.right.prevent="nudge(16)"
       ></div>
-      <main class="main" :class="{ 'with-resizer': sidebarOpen }">
+      <main class="main" :class="{ 'with-resizer': sidebarOpen && state.view !== 'settings' }">
         <div v-if="state.mode === 'notes'" class="editor-bar">
           <div ref="tabsEl" class="tabs" @wheel="onTabsWheel">
             <div
@@ -1717,6 +1759,7 @@ onBeforeUnmount(() => {
         <AiPanel v-else-if="state.mode === 'ai'" />
         <StudyView v-else-if="state.mode === 'study'" @new-study="studyModalOpen = true" />
         <GraphView v-else-if="state.mode === 'graph'" />
+        <SettingsView v-else-if="state.mode === 'settings'" />
       </main>
     </div>
     <div
@@ -1744,7 +1787,6 @@ onBeforeUnmount(() => {
       <button @click="renameColumnFromMenu">重命名列</button>
       <button class="danger" @click="deleteColumnFromMenu">删除列</button>
     </div>
-    <SettingsModal v-if="settingsOpen" @close="settingsOpen = false" />
     <NewStudyModal v-if="studyModalOpen" @close="studyModalOpen = false" />
     <AppDialog />
   </div>

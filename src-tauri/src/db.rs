@@ -31,6 +31,14 @@ pub struct Hit {
     pub updated_at: i64,
 }
 
+pub struct ExportNote {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub title: String,
+    pub content: String,
+    pub board_only: bool,
+}
+
 #[derive(Serialize)]
 pub struct SearchHit {
     pub id: i64,
@@ -333,6 +341,42 @@ pub fn create_note(
     sync_links(&tx, id, content)?;
     tx.commit()?;
     Ok(id)
+}
+
+pub fn list_notes_for_export(conn: &Connection) -> rusqlite::Result<Vec<ExportNote>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, parent_id, title, content, board_only FROM notes WHERE deleted_at IS NULL ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ExportNote {
+            id: r.get(0)?,
+            parent_id: r.get(1)?,
+            title: r.get(2)?,
+            content: r.get(3)?,
+            board_only: r.get::<_, i64>(4)? != 0,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn import_notes(
+    conn: &Connection,
+    notes: &[(String, String)],
+) -> rusqlite::Result<Vec<i64>> {
+    let tx = conn.unchecked_transaction()?;
+    let now = now_ms();
+    let mut ids = Vec::with_capacity(notes.len());
+    for (title, content) in notes {
+        tx.execute(
+            "INSERT INTO notes(parent_id,title,content,created_at,updated_at) VALUES(NULL,?1,?2,?3,?3)",
+            params![title, content, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        sync_links(&tx, id, content)?;
+        ids.push(id);
+    }
+    tx.commit()?;
+    Ok(ids)
 }
 
 pub fn create_board_note(conn: &Connection, column_id: i64) -> rusqlite::Result<i64> {

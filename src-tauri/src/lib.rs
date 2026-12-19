@@ -3,9 +3,12 @@
 mod db;
 
 use rusqlite::Connection;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 pub struct AppState {
@@ -17,6 +20,14 @@ struct AiConfig {
     base_url: String,
     model: String,
     has_key: bool,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct DataLocationInfo {
+    location: String,
+    path: String,
+    app_dir: String,
+    install_dir: String,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Clone)]
@@ -47,6 +58,7 @@ struct AiToolResponse {
 
 const KEY_SERVICE: &str = "notable";
 const KEY_USER: &str = "ai_api_key";
+const EXA_KEY_USER: &str = "exa_api_key";
 const DEFAULT_AI_BASE: &str = "https://api.deepseek.com/v1";
 const DEFAULT_AI_MODEL: &str = "deepseek-chat";
 
@@ -70,8 +82,16 @@ fn ai_defaults(conn: &Connection) -> (String, String) {
     )
 }
 
+fn key_entry_for(user: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEY_SERVICE, user).map_err(|e| e.to_string())
+}
+
 fn key_entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEY_SERVICE, KEY_USER).map_err(|e| e.to_string())
+    key_entry_for(KEY_USER)
+}
+
+fn exa_key_entry() -> Result<keyring::Entry, String> {
+    key_entry_for(EXA_KEY_USER)
 }
 
 // 统一处理数据库加锁和 rusqlite 错误转换，各 command 只声明参数与调用。
@@ -406,13 +426,103 @@ async fn image_search(query: String) -> Result<Vec<ImageResult>, String> {
     Err(last_err)
 }
 
+fn parse_exa_results(v: &serde_json::Value) -> Vec<WebSource> {
+    let mut out = Vec::new();
+    let Some(items) = v["results"].as_array() else {
+        return out;
+    };
+    for item in items {
+        let url = item["url"].as_str().unwrap_or("").trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let title = item["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(url);
+        let text = item["text"]
+            .as_str()
+            .or_else(|| item["summary"].as_str())
+            .or_else(|| item["snippet"].as_str())
+            .map(|s| s.trim().to_string())
+            .or_else(|| {
+                item["highlights"].as_array().map(|list| {
+                    list.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            })
+            .unwrap_or_default();
+        out.push(WebSource {
+            title: truncate_chars(title, 200),
+            url: url.to_string(),
+            snippet: truncate_chars(&text, 300),
+            content: truncate_chars(&text, 1800),
+        });
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+async fn exa_search(
+    client: &reqwest::Client,
+    query: &str,
+    api_key: &str,
+) -> Result<Vec<WebSource>, String> {
+    let resp = client
+        .post("https://api.exa.ai/search")
+        .header("x-api-key", api_key)
+        .json(&serde_json::json!({
+            "query": query,
+            "numResults": 4,
+            "type": "auto",
+            "contents": { "text": { "maxCharacters": 1200 } }
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Exa 请求失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("Exa 接口错误 {status}：{text}"));
+    }
+    let payload: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(parse_exa_results(&payload))
+}
+
 #[tauri::command]
-async fn web_search(query: String) -> Result<Vec<WebSource>, String> {
+async fn web_search(state: State<'_, AppState>, query: String) -> Result<Vec<WebSource>, String> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
     }
     let query = truncate_chars(query, 200);
+    let exa_key = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        if db::get_setting(&conn, "exa_search_enabled").as_deref() == Some("1") {
+            exa_key_entry().ok().and_then(|e| e.get_password().ok())
+        } else {
+            None
+        }
+    };
+    if let Some(key) = exa_key {
+        if let Ok(client) = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(20))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+            .build()
+        {
+            if let Ok(results) = exa_search(&client, &query, &key).await {
+                if !results.is_empty() {
+                    return Ok(results);
+                }
+            }
+        }
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
@@ -506,6 +616,50 @@ fn save_api_key(key: String) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct SearchConfig {
+    exa_enabled: bool,
+    exa_has_key: bool,
+}
+
+#[tauri::command]
+fn get_search_config(state: State<AppState>) -> Result<SearchConfig, String> {
+    let exa_enabled = {
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        db::get_setting(&conn, "exa_search_enabled").as_deref() == Some("1")
+    };
+    let exa_has_key = exa_key_entry()
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .is_some();
+    Ok(SearchConfig {
+        exa_enabled,
+        exa_has_key,
+    })
+}
+
+#[tauri::command]
+fn save_search_config(state: State<AppState>, exa_enabled: bool) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    db::set_setting(
+        &conn,
+        "exa_search_enabled",
+        if exa_enabled { "1" } else { "0" },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_exa_api_key(key: String) -> Result<(), String> {
+    let entry = exa_key_entry()?;
+    if key.trim().is_empty() {
+        let _ = entry.delete_credential();
+    } else {
+        entry.set_password(key.trim()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn is_allowed_external_url(url: &str) -> bool {
     let lower = url.trim().to_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
@@ -521,9 +675,521 @@ fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+const DATA_LOCATION_FILE: &str = "storage_location";
+
+fn normalize_data_location(location: &str) -> Result<String, String> {
+    match location.trim() {
+        "app" => Ok("app".to_string()),
+        "install" => Ok("install".to_string()),
+        _ => Err("未知的数据存储位置".to_string()),
+    }
+}
+
+fn install_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "无法获取安装目录".to_string())
+}
+
+fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn data_location_pref_path(app_dir: &Path) -> PathBuf {
+    app_dir.join(DATA_LOCATION_FILE)
+}
+
+fn read_data_location(app_dir: &Path) -> String {
+    match std::fs::read_to_string(data_location_pref_path(app_dir)) {
+        Ok(text) if text.trim() == "install" => "install".to_string(),
+        _ => "app".to_string(),
+    }
+}
+
+fn write_data_location(app_dir: &Path, location: &str) -> Result<(), String> {
+    std::fs::write(data_location_pref_path(app_dir), location).map_err(|e| e.to_string())
+}
+
+fn db_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name: OsString = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn clear_db_sidecars(db_path: &Path) {
+    let _ = std::fs::remove_file(db_sidecar_path(db_path, "-wal"));
+    let _ = std::fs::remove_file(db_sidecar_path(db_path, "-shm"));
+}
+
+fn move_database_file(source: &Path, target: &Path) -> Result<(), String> {
+    if source == target || !source.exists() {
+        return Ok(());
+    }
+    if target.exists() {
+        return Err(format!("目标目录已存在数据库文件：{}", target.display()));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    clear_db_sidecars(target);
+    if std::fs::rename(source, target).is_err() {
+        std::fs::copy(source, target).map_err(|e| format!("移动数据库失败：{e}"))?;
+        if let Err(e) = std::fs::remove_file(source) {
+            let _ = std::fs::remove_file(target);
+            clear_db_sidecars(target);
+            return Err(format!("移动数据库失败：{e}"));
+        }
+    }
+    clear_db_sidecars(source);
+    clear_db_sidecars(target);
+    Ok(())
+}
+
+fn data_location_info(app_dir: &Path, install_dir: &Path, location: &str) -> DataLocationInfo {
+    let dir = if location == "install" {
+        install_dir
+    } else {
+        app_dir
+    };
+    DataLocationInfo {
+        location: location.to_string(),
+        path: dir.to_string_lossy().to_string(),
+        app_dir: app_dir.to_string_lossy().to_string(),
+        install_dir: install_dir.to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+fn get_data_location(app: tauri::AppHandle) -> Result<DataLocationInfo, String> {
+    let app_dir = app_data_dir(&app)?;
+    let install = install_dir()?;
+    let location = read_data_location(&app_dir);
+    Ok(data_location_info(&app_dir, &install, &location))
+}
+
+#[tauri::command]
+fn set_data_location(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    location: String,
+) -> Result<DataLocationInfo, String> {
+    let target_location = normalize_data_location(&location)?;
+    let app_dir = app_data_dir(&app)?;
+    let install = install_dir()?;
+    let current_location = read_data_location(&app_dir);
+    let target_dir = if target_location == "install" {
+        install.clone()
+    } else {
+        app_dir.clone()
+    };
+    let source_dir = if current_location == "install" {
+        install.clone()
+    } else {
+        app_dir.clone()
+    };
+    if target_location != current_location && source_dir != target_dir {
+        std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        let source_db = source_dir.join("notable.db");
+        let target_db = target_dir.join("notable.db");
+        if target_db.exists() {
+            return Err(format!(
+                "目标目录已存在数据库文件：{}",
+                target_db.display()
+            ));
+        }
+        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
+        guard
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| e.to_string())?;
+        let placeholder = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        let old = std::mem::replace(&mut *guard, placeholder);
+        drop(old);
+        let had_source = source_db.exists();
+        let move_result = if had_source {
+            move_database_file(&source_db, &target_db)
+        } else {
+            clear_db_sidecars(&target_db);
+            Ok(())
+        };
+        if let Err(err) = move_result {
+            match db::open(&source_db) {
+                Ok(conn) => {
+                    *guard = conn;
+                    return Err(err);
+                }
+                Err(e) => {
+                    *guard = Connection::open_in_memory().map_err(|e| e.to_string())?;
+                    return Err(format!("{err}；恢复原数据库失败：{e}"));
+                }
+            }
+        }
+        let new_conn = match db::open(&target_db) {
+            Ok(conn) => conn,
+            Err(err) => {
+                if had_source && target_db.exists() && !source_db.exists() {
+                    let _ = move_database_file(&target_db, &source_db);
+                }
+                match db::open(&source_db) {
+                    Ok(conn) => {
+                        *guard = conn;
+                        return Err(format!("打开新数据库失败：{err}"));
+                    }
+                    Err(e) => {
+                        *guard = Connection::open_in_memory().map_err(|e| e.to_string())?;
+                        return Err(format!(
+                            "打开新数据库失败：{err}；恢复原数据库失败：{e}"
+                        ));
+                    }
+                }
+            }
+        };
+        *guard = new_conn;
+        if let Err(err) = write_data_location(&app_dir, &target_location) {
+            let placeholder2 = Connection::open_in_memory().map_err(|e| e.to_string())?;
+            let new_old = std::mem::replace(&mut *guard, placeholder2);
+            drop(new_old);
+            if had_source && target_db.exists() && !source_db.exists() {
+                let _ = move_database_file(&target_db, &source_db);
+            }
+            let restored = db::open(&source_db).map_err(|e| e.to_string())?;
+            *guard = restored;
+            return Err(format!("保存存储位置设置失败：{err}"));
+        }
+        drop(guard);
+    } else if target_location != current_location {
+        write_data_location(&app_dir, &target_location)?;
+    }
+    Ok(data_location_info(&app_dir, &install, &target_location))
+}
+
+#[derive(serde::Serialize)]
+struct ExportResult {
+    count: usize,
+    tree_count: usize,
+    board_count: usize,
+    directory: String,
+}
+
+fn sanitize_filename_with_fallback(title: &str, fallback: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.').trim();
+    let mut base: String = if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    };
+    while base.ends_with('.') || base.ends_with(' ') {
+        base.pop();
+    }
+    if base.is_empty() {
+        base = fallback.to_string();
+    }
+    let upper = base.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        base.push('_');
+    }
+    base
+}
+
+fn sanitize_markdown_filename(title: &str) -> String {
+    sanitize_filename_with_fallback(title, "未命名笔记")
+}
+
+fn unique_export_base_with_fallback(
+    dir: &Path,
+    title: &str,
+    fallback: &str,
+    used: &mut HashSet<String>,
+) -> String {
+    let base = sanitize_filename_with_fallback(title, fallback);
+    let mut n = 1;
+    loop {
+        let candidate = if n == 1 {
+            base.clone()
+        } else {
+            format!("{base} ({n})")
+        };
+        let key = candidate.to_lowercase();
+        if !used.contains(&key)
+            && !dir.join(format!("{candidate}.md")).exists()
+            && !dir.join(&candidate).exists()
+        {
+            used.insert(key);
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn unique_export_base(dir: &Path, title: &str, used: &mut HashSet<String>) -> String {
+    unique_export_base_with_fallback(dir, title, "未命名笔记", used)
+}
+
+fn write_export_level(
+    dir: &Path,
+    parent: Option<i64>,
+    notes_by_id: &HashMap<i64, db::ExportNote>,
+    children: &HashMap<Option<i64>, Vec<i64>>,
+    visited: &mut HashSet<i64>,
+    done: &mut usize,
+    total: usize,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<usize, String> {
+    let Some(ids) = children.get(&parent) else {
+        return Ok(0);
+    };
+    let mut used = HashSet::new();
+    let mut count = 0;
+    for &id in ids {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(note) = notes_by_id.get(&id) else {
+            continue;
+        };
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let base = unique_export_base(dir, &note.title, &mut used);
+        std::fs::write(dir.join(format!("{base}.md")), &note.content)
+            .map_err(|e| format!("写入 {} 失败：{e}", note.title))?;
+        count += 1;
+        *done += 1;
+        progress(*done, total);
+        if children
+            .get(&Some(id))
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        {
+            let child_dir = dir.join(&base);
+            std::fs::create_dir_all(&child_dir).map_err(|e| e.to_string())?;
+            count += write_export_level(
+                &child_dir,
+                Some(id),
+                notes_by_id,
+                children,
+                visited,
+                done,
+                total,
+                progress,
+            )?;
+        }
+    }
+    Ok(count)
+}
+
+fn export_notes_markdown(
+    conn: &Connection,
+    destination: &Path,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<ExportResult, String> {
+    if !destination.is_dir() {
+        return Err("导出目录不存在".into());
+    }
+    let notes = db::list_notes_for_export(conn).map_err(|e| e.to_string())?;
+    let mut notes_by_id = HashMap::new();
+    for note in notes {
+        notes_by_id.insert(note.id, note);
+    }
+    let notes_dir = destination.join("笔记树");
+    let boards_dir = destination.join("看板");
+    std::fs::create_dir_all(&notes_dir).map_err(|e| e.to_string())?;
+
+    let mut children: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
+    for (id, note) in &notes_by_id {
+        if note.board_only {
+            continue;
+        }
+        let parent = match note.parent_id {
+            Some(pid)
+                if pid != *id
+                    && notes_by_id
+                        .get(&pid)
+                        .map(|p| !p.board_only)
+                        .unwrap_or(false) =>
+            {
+                Some(pid)
+            }
+            _ => None,
+        };
+        children.entry(parent).or_default().push(*id);
+    }
+    for list in children.values_mut() {
+        list.sort_by(|a, b| {
+            let ta = notes_by_id.get(a).map(|n| n.title.as_str()).unwrap_or("");
+            let tb = notes_by_id.get(b).map(|n| n.title.as_str()).unwrap_or("");
+            ta.cmp(tb).then_with(|| a.cmp(b))
+        });
+    }
+    let tree_count = notes_by_id.values().filter(|n| !n.board_only).count();
+    let boards = db::list_boards(conn).map_err(|e| e.to_string())?;
+    let mut board_plans = Vec::new();
+    let mut board_count = 0;
+    for board in &boards {
+        let data = db::board_data(conn, board.id).map_err(|e| e.to_string())?;
+        for column in &data.columns {
+            let card_count = data
+                .cards
+                .iter()
+                .filter(|c| c.column_id == column.id && notes_by_id.contains_key(&c.note_id))
+                .count();
+            board_count += card_count;
+        }
+        board_plans.push((board.id, data));
+    }
+    let total = tree_count + board_count;
+    let mut done = 0;
+    progress(0, total);
+
+    let mut visited = HashSet::new();
+    let tree_count = write_export_level(
+        &notes_dir,
+        None,
+        &notes_by_id,
+        &children,
+        &mut visited,
+        &mut done,
+        total,
+        progress,
+    )?;
+
+    let mut board_count = 0;
+    if !boards.is_empty() {
+        std::fs::create_dir_all(&boards_dir).map_err(|e| e.to_string())?;
+        let mut board_used = HashSet::new();
+        for (board_id, data) in board_plans {
+            let board = boards
+                .iter()
+                .find(|b| b.id == board_id)
+                .ok_or_else(|| "看板不存在".to_string())?;
+            let board_base = unique_export_base_with_fallback(
+                &boards_dir,
+                &board.name,
+                "未命名看板",
+                &mut board_used,
+            );
+            let board_dir = boards_dir.join(&board_base);
+            std::fs::create_dir_all(&board_dir).map_err(|e| e.to_string())?;
+            let mut column_used = HashSet::new();
+            for column in &data.columns {
+                let column_base = unique_export_base_with_fallback(
+                    &board_dir,
+                    &column.name,
+                    "未命名列",
+                    &mut column_used,
+                );
+                let column_dir = board_dir.join(&column_base);
+                std::fs::create_dir_all(&column_dir).map_err(|e| e.to_string())?;
+                let mut card_used = HashSet::new();
+                for card in data.cards.iter().filter(|c| c.column_id == column.id) {
+                    let Some(note) = notes_by_id.get(&card.note_id) else {
+                        continue;
+                    };
+                    let base = unique_export_base(&column_dir, &note.title, &mut card_used);
+                    std::fs::write(column_dir.join(format!("{base}.md")), &note.content)
+                        .map_err(|e| format!("写入 {} 失败：{e}", note.title))?;
+                    board_count += 1;
+                    done += 1;
+                    progress(done, total);
+                }
+            }
+        }
+    }
+
+    Ok(ExportResult {
+        count: tree_count + board_count,
+        tree_count,
+        board_count,
+        directory: destination.to_string_lossy().to_string(),
+    })
+}
+
+fn collect_markdown_notes(paths: &[String]) -> Result<Vec<(String, String)>, String> {
+    if paths.is_empty() {
+        return Err("没有选择 Markdown 文件".into());
+    }
+    let mut out = Vec::new();
+    for raw in paths {
+        let path = PathBuf::from(raw);
+        if !path.is_file() {
+            return Err(format!("文件不存在：{}", path.display()));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext != "md" && ext != "markdown" {
+            return Err(format!(
+                "只支持导入 .md / .markdown 文件：{}",
+                path.display()
+            ));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("读取文件失败：{e}"))?;
+        let content = String::from_utf8_lossy(&bytes)
+            .trim_start_matches('\u{feff}')
+            .to_string();
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let title = if title.is_empty() {
+            "未命名笔记".to_string()
+        } else {
+            title
+        };
+        out.push((title, content));
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn export_markdown(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    destination: String,
+) -> Result<ExportResult, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    export_notes_markdown(
+        &conn,
+        &PathBuf::from(destination),
+        &mut |done, total| {
+            let _ = app.emit(
+                "export-progress",
+                serde_json::json!({ "done": done, "total": total }),
+            );
+        },
+    )
+}
+
+#[tauri::command]
+fn import_markdown(state: State<AppState>, paths: Vec<String>) -> Result<usize, String> {
+    let notes = collect_markdown_notes(&paths)?;
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let ids = db::import_notes(&conn, &notes).map_err(|e| e.to_string())?;
+    Ok(ids.len())
+}
+
 #[tauri::command]
 fn open_data_dir(app: tauri::AppHandle) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let app_dir = app_data_dir(&app)?;
+    let install = install_dir()?;
+    let location = read_data_location(&app_dir);
+    let dir = if location == "install" {
+        install
+    } else {
+        app_dir
+    };
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     app.opener()
         .open_path(dir.to_string_lossy().to_string(), None::<&str>)
@@ -541,7 +1207,7 @@ async fn chat_completion(
     };
     let key = key_entry()?
         .get_password()
-        .map_err(|_| "未配置 AI API Key，请点左下角「AI 设置」填写。".to_string())?;
+        .map_err(|_| "未配置 AI API Key，请点左下角「设置」填写。".to_string())?;
     let mut body = serde_json::json!({ "model": model, "messages": messages, "temperature": 0.3 });
     if let Some(tools) = tools {
         if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
@@ -635,10 +1301,41 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let conn = db::open(&dir.join("notable.db")).map_err(|e| e.to_string())?;
+            let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
+            let install = install_dir()?;
+            let location = read_data_location(&app_dir);
+            let target_dir = if location == "install" {
+                &install
+            } else {
+                &app_dir
+            };
+            let other_dir = if location == "install" {
+                &app_dir
+            } else {
+                &install
+            };
+            let target_db = target_dir.join("notable.db");
+            if !target_db.exists() {
+                let other_db = other_dir.join("notable.db");
+                if other_db.exists() {
+                    let _ = std::fs::create_dir_all(target_dir);
+                    let _ = move_database_file(&other_db, &target_db);
+                }
+            }
+            let conn = match db::open(&target_db) {
+                Ok(conn) => conn,
+                Err(err) if location == "install" => {
+                    let fallback = app_dir.join("notable.db");
+                    let conn = db::open(&fallback)
+                        .map_err(|e| format!("打开安装目录数据库失败：{err}；回退失败：{e}"))?;
+                    let _ = write_data_location(&app_dir, "app");
+                    conn
+                }
+                Err(err) => return Err(err.to_string().into()),
+            };
             app.manage(AppState {
                 db: Mutex::new(conn),
             });
@@ -674,6 +1371,13 @@ pub fn run() {
             get_ai_config,
             save_ai_config,
             save_api_key,
+            get_search_config,
+            save_search_config,
+            save_exa_api_key,
+            get_data_location,
+            set_data_location,
+            export_markdown,
+            import_markdown,
             open_external,
             open_data_dir,
             ai_chat,
@@ -949,4 +1653,162 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].arguments, "{\"title\":\"x\"}");
         assert_eq!(parsed.tool_calls[1].arguments, "{}");
     }
+
+    #[test]
+    fn data_location_normalize_and_pref_roundtrip() {
+        assert_eq!(normalize_data_location("app").unwrap(), "app");
+        assert_eq!(normalize_data_location(" install ").unwrap(), "install");
+        assert!(normalize_data_location("other").is_err());
+        let dir = std::env::temp_dir().join(format!(
+            "notable_loc_test_{}_{}",
+            std::process::id(),
+            db::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_data_location(&dir), "app");
+        write_data_location(&dir, "install").unwrap();
+        assert_eq!(read_data_location(&dir), "install");
+        write_data_location(&dir, "app").unwrap();
+        assert_eq!(read_data_location(&dir), "app");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_database_file_moves_sidecars_and_refuses_overwrite() {
+        let root = std::env::temp_dir().join(format!(
+            "notable_move_test_{}_{}",
+            std::process::id(),
+            db::now_ms()
+        ));
+        let source_dir = root.join("source");
+        let target_dir = root.join("target");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let source = source_dir.join("notable.db");
+        let target = target_dir.join("notable.db");
+        std::fs::write(&source, b"db-content").unwrap();
+        std::fs::write(db_sidecar_path(&source, "-wal"), b"wal").unwrap();
+        std::fs::write(db_sidecar_path(&source, "-shm"), b"shm").unwrap();
+        move_database_file(&source, &target).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"db-content");
+        assert!(!db_sidecar_path(&source, "-wal").exists());
+        assert!(!db_sidecar_path(&source, "-shm").exists());
+
+        std::fs::write(&source, b"new-content").unwrap();
+        assert!(move_database_file(&source, &target).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"new-content");
+        assert_eq!(std::fs::read(&target).unwrap(), b"db-content");
+
+        // 源和目标相同或源不存在时安全返回
+        move_database_file(&target, &target).unwrap();
+        move_database_file(&source_dir.join("missing.db"), &target_dir.join("x.db")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn data_location_info_reports_current_path() {
+        let app = Path::new("C:\\app-data");
+        let install = Path::new("C:\\install");
+        let info = data_location_info(app, install, "install");
+        assert_eq!(info.location, "install");
+        assert_eq!(info.path, "C:\\install");
+        assert_eq!(info.app_dir, "C:\\app-data");
+        assert_eq!(info.install_dir, "C:\\install");
+        let info = data_location_info(app, install, "app");
+        assert_eq!(info.path, "C:\\app-data");
+    }
+
+    #[test]
+    fn parse_exa_results_maps_text_summary_highlights_and_skips_invalid_urls() {
+        let payload = serde_json::json!({
+            "results": [
+                {"title": "A", "url": "https://a.test", "text": "hello"},
+                {"title": "  ", "url": "https://b.test", "summary": "sum"},
+                {"url": "ftp://bad.test", "text": "skip"},
+                {"url": "https://c.test", "highlights": ["h1", "h2"]},
+                {"url": "https://d.test", "text": "d"}
+            ]
+        });
+        let results = parse_exa_results(&payload);
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].title, "A");
+        assert_eq!(results[0].url, "https://a.test");
+        assert_eq!(results[0].content, "hello");
+        assert_eq!(results[1].title, "https://b.test");
+        assert_eq!(results[1].snippet, "sum");
+        assert_eq!(results[2].snippet, "h1\nh2");
+        assert_eq!(results[3].url, "https://d.test");
+        assert!(parse_exa_results(&serde_json::json!({})).is_empty());
+    }
+
+
+    #[test]
+    fn markdown_export_and_import_helpers_preserve_hierarchy_and_content() {
+        let root = std::env::temp_dir().join(format!(
+            "notable_md_test_{}_{}",
+            std::process::id(),
+            db::now_ms()
+        ));
+        let export_dir = root.join("export");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let conn = db::open(&root.join("source.db")).unwrap();
+        let parent = db::create_note(&conn, None, "父笔记", "父内容").unwrap();
+        db::create_note(&conn, Some(parent), "子笔记", "子内容").unwrap();
+        db::create_note(&conn, None, "同名", "第一篇").unwrap();
+        db::create_note(&conn, None, "同名", "第二篇").unwrap();
+        let mut progress_events = Vec::new();
+        let board = db::create_board(&conn, "看板A").unwrap();
+        let column = db::create_column(&conn, board, "待办").unwrap();
+        let board_note = db::create_board_note(&conn, column).unwrap();
+        db::update_note(&conn, board_note, "看板任务", "任务内容").unwrap();
+        let result = export_notes_markdown(&conn, &export_dir, &mut |done, total| {
+            progress_events.push((done, total));
+        })
+        .unwrap();
+        assert_eq!(result.count, 5);
+        assert_eq!(result.tree_count, 4);
+        assert_eq!(result.board_count, 1);
+        assert_eq!(progress_events.first(), Some(&(0, 5)));
+        assert_eq!(progress_events.last(), Some(&(5, 5)));
+        let notes_dir = export_dir.join("笔记树");
+        let boards_dir = export_dir.join("看板");
+        assert_eq!(std::fs::read_to_string(notes_dir.join("父笔记.md")).unwrap(), "父内容");
+        assert_eq!(
+            std::fs::read_to_string(notes_dir.join("父笔记").join("子笔记.md")).unwrap(),
+            "子内容"
+        );
+        assert_eq!(std::fs::read_to_string(notes_dir.join("同名.md")).unwrap(), "第一篇");
+        assert_eq!(std::fs::read_to_string(notes_dir.join("同名 (2).md")).unwrap(), "第二篇");
+        assert_eq!(
+            std::fs::read_to_string(boards_dir.join("看板A").join("待办").join("看板任务.md")).unwrap(),
+            "任务内容"
+        );
+        assert!(!notes_dir.join("看板任务.md").exists());
+
+        let paths = vec![
+            notes_dir.join("父笔记.md").to_string_lossy().to_string(),
+            notes_dir.join("同名.md").to_string_lossy().to_string(),
+        ];
+        let parsed = collect_markdown_notes(&paths).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "父笔记");
+        assert_eq!(parsed[0].1, "父内容");
+        assert_eq!(parsed[1].0, "同名");
+        let target = db::open(&root.join("target.db")).unwrap();
+        let ids = db::import_notes(&target, &parsed).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(db::get_note(&target, ids[1]).unwrap().unwrap().title, "同名");
+
+        assert_eq!(sanitize_markdown_filename("a/b:c*?\""), "abc");
+        assert_eq!(sanitize_markdown_filename("  "), "未命名笔记");
+        assert_eq!(sanitize_markdown_filename("CON"), "CON_");
+        assert!(collect_markdown_notes(&[]).is_err());
+        assert!(collect_markdown_notes(&[export_dir.join("笔记树").join("父笔记.md").to_string_lossy().to_string()]).is_ok());
+        let bad = root.join("bad.txt");
+        std::fs::write(&bad, "x").unwrap();
+        assert!(collect_markdown_notes(&[bad.to_string_lossy().to_string()]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

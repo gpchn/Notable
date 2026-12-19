@@ -53,8 +53,11 @@ let ready = false
 let renderedId = null
 let pending = null
 let saving = null
+let autoSaveTimer = null
+let composing = false
 let baseline = state.note?.content || ''
 let baselineTitle = state.note?.title || ''
+const AUTOSAVE_DELAY = 1000
 const snapshot = () => ({ id: state.note.id, title: state.note.title, content: state.note.content })
 const withNewline = (v) => (v && !v.endsWith('\n') ? `${v}\n` : v)
 const editorValue = () => (ready && vditor ? withNewline(vditor.getValue()) : state.note?.content || '')
@@ -63,15 +66,45 @@ const isEditorDirty = () => {
   return state.note.title !== baselineTitle || editorValue() !== baseline
 }
 
+function clearAutoSave() {
+  if (autoSaveTimer != null) {
+    clearTimeout(autoSaveTimer)
+    autoSaveTimer = null
+  }
+}
+
+function scheduleAutoSave() {
+  clearAutoSave()
+  if (composing || !state.autoSave) return
+  autoSaveTimer = setTimeout(() => {
+    autoSaveTimer = null
+    if (composing || !state.autoSave || !state.note || state.note.id !== renderedId) return
+    if (!pending && !isEditorDirty()) return
+    saveNow().catch(() => {})
+  }, AUTOSAVE_DELAY)
+}
+
+function onCompositionStart() {
+  composing = true
+  clearAutoSave()
+}
+
+function onCompositionEnd() {
+  composing = false
+  if (pending || isEditorDirty()) scheduleAutoSave()
+}
+
 function markDirty() {
   if (!state.note) return
   if (!isEditorDirty()) {
     pending = null
+    clearAutoSave()
     if (!saving) state.saveState = '已保存'
     return
   }
   pending = snapshot()
   state.saveState = '未保存'
+  scheduleAutoSave()
 }
 
 async function saveNow() {
@@ -94,6 +127,7 @@ async function saveNow() {
 async function flush() {
   if (saving) return true
   if (!pending) return true
+  clearAutoSave()
   const p = pending
   pending = null
   state.saveState = '保存中…'
@@ -129,6 +163,7 @@ async function flush() {
 
 async function flushForClose() {
   syncFromEditor()
+  clearAutoSave()
   while (saving || pending) {
     if (saving) {
       const current = saving
@@ -164,6 +199,7 @@ function hasPendingChanges() {
 }
 
 function discardPending() {
+  clearAutoSave()
   if (ready && vditor && state.note) {
     // 让编辑器内容和内存状态对齐，随后的卸载/切换就不会再把这份内容写回。
     state.note.content = withNewline(vditor.getValue())
@@ -176,6 +212,7 @@ function discardPending() {
 
 function loadValue() {
   if (!ready || !vditor) return
+  clearAutoSave()
   vditor.setValue(state.note?.content || '', true)
   renderedId = state.note?.id ?? null
   baseline = state.note ? withNewline(vditor.getValue()) : ''
@@ -360,8 +397,20 @@ watch(
   }
 )
 
+watch(
+  () => state.autoSave,
+  (on) => {
+    if (!on) {
+      clearAutoSave()
+      return
+    }
+    if (pending || isEditorDirty()) scheduleAutoSave()
+  }
+)
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
+  clearAutoSave()
   flushForClose().then((ok) => {
     if (ok) clearFlusher(flushForClose)
   })
@@ -439,6 +488,8 @@ onBeforeUnmount(() => {
         class="vditor-wrap"
         ref="editorEl"
         @input="syncFromEditor"
+        @compositionstart="onCompositionStart"
+        @compositionend="onCompositionEnd"
         @click.capture="onEditorClick"
       ></div>
       <div v-if="childNotes.length" class="child-notes">
