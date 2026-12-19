@@ -4,6 +4,7 @@ export function matchSnippet(text, terms, max = 1800) {
   const lower = src.toLowerCase()
   let best = null
   for (const term of terms || []) {
+    if (term == null) continue
     const t = String(term).toLowerCase()
     if (!t) continue
     const at = lower.indexOf(t)

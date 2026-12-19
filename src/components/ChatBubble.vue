@@ -15,6 +15,7 @@ const props = defineProps({
 const emit = defineEmits(['append', 'edit', 'recall'])
 const html = ref('')
 const bubbleEl = ref(null)
+const editEl = ref(null)
 const editing = ref(false)
 const draft = ref('')
 let seq = 0
@@ -22,6 +23,11 @@ let seq = 0
 function startEdit() {
   draft.value = props.message.content || ''
   editing.value = true
+  nextTick(() => {
+    editEl.value?.focus()
+    const len = editEl.value?.value.length || 0
+    editEl.value?.setSelectionRange(len, len)
+  })
 }
 
 function cancelEdit() {
@@ -99,14 +105,17 @@ function openSource(source) {
 function onHtmlClick(e) {
   const a = e.target.closest?.('a')
   if (!a) return
-  e.preventDefault()
   const href = a.getAttribute('href') || ''
-  const note = href.match(/note:(\d+)/)
+  const note = href.trim().match(/^note:(\d+)$/)
   if (note) {
+    e.preventDefault()
     openNote(Number(note[1]))
     return
   }
-  if (/^https?:\/\//i.test(href)) openExternal(href)
+  if (/^https?:\/\//i.test(href)) {
+    e.preventDefault()
+    openExternal(href)
+  }
 }
 </script>
 
@@ -114,6 +123,7 @@ function onHtmlClick(e) {
   <div class="msg" :class="[message.role, { error: message.error }]">
     <template v-if="message.role === 'user' && editing">
       <textarea
+        ref="editEl"
         v-model="draft"
         class="msg-edit"
         rows="3"

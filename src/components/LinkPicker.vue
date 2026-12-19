@@ -8,6 +8,7 @@ const q = ref('')
 const inputEl = ref(null)
 const boxEl = ref(null)
 const onKey = (e) => {
+  if (e.defaultPrevented) return
   if (e.key === 'Escape') {
     e.preventDefault()
     emit('close')

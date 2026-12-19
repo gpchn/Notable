@@ -760,3 +760,195 @@ fn study_session_creates_note_and_collects_subtree_notes() {
     delete_study_session(&conn, sid2).unwrap();
     assert!(get_note(&conn, new_root).unwrap().is_some());
 }
+
+#[test]
+fn create_card_validates_column_and_active_note() {
+    let conn = mem();
+    let (_, col) = default_col(&conn);
+    let note = create_note(&conn, None, "n", "").unwrap();
+    assert!(create_card(&conn, 999, note).is_err());
+    assert!(create_card(&conn, col, 999).is_err());
+    delete_note(&conn, note).unwrap();
+    assert!(create_card(&conn, col, note).is_err());
+    assert_eq!(count(&conn, "cards"), 0);
+}
+
+#[test]
+fn move_card_validates_card_and_target_column() {
+    let conn = mem();
+    let (board_id, col1) = default_col(&conn);
+    let col2 = board_data(&conn, board_id).unwrap().columns[1].id;
+    let n = mk(&conn, "n", None);
+    let card = create_card(&conn, col1, n).unwrap();
+    assert!(move_card(&conn, 999, col2, None).is_err());
+    assert!(move_card(&conn, card, 999, None).is_err());
+    assert_eq!(
+        board_data(&conn, board_id)
+            .unwrap()
+            .cards
+            .iter()
+            .find(|c| c.id == card)
+            .unwrap()
+            .column_id,
+        col1
+    );
+}
+
+#[test]
+fn board_column_card_mutations_reject_missing_targets() {
+    let conn = mem();
+    let b = create_board(&conn, "B").unwrap();
+    let col = create_column(&conn, b, "C").unwrap();
+    let n = mk(&conn, "n", None);
+    let card = create_card(&conn, col, n).unwrap();
+    assert!(rename_board(&conn, 9999, "x").is_err());
+    assert!(rename_column(&conn, 9999, "x").is_err());
+    assert!(delete_board(&conn, 9999).is_err());
+    assert!(delete_column(&conn, 9999).is_err());
+    assert!(delete_card(&conn, 9999).is_err());
+    delete_card(&conn, card).unwrap();
+    delete_column(&conn, col).unwrap();
+    delete_board(&conn, b).unwrap();
+    assert!(list_boards(&conn).unwrap().len() == 1);
+}
+
+#[test]
+fn retrieve_matches_case_insensitively_for_uppercase_terms() {
+    let conn = mem();
+    let note = create_note(&conn, None, "SQLite Guide", "body text").unwrap();
+    let hits = retrieve(&conn, &["SQLITE".into()], 6).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, note);
+}
+
+#[test]
+fn delete_forever_active_note_cascades_subtree_and_preserves_trashed_root() {
+    let conn = mem();
+    let a = mk(&conn, "A", None);
+    let b = mk(&conn, "B", Some(a));
+    let c = mk(&conn, "C", Some(b));
+    delete_forever(&conn, a).unwrap();
+    assert!(get_note(&conn, a).unwrap().is_none());
+    assert!(get_note(&conn, b).unwrap().is_none());
+    assert!(get_note(&conn, c).unwrap().is_none());
+    assert_eq!(count(&conn, "notes"), 0);
+
+    let root = mk(&conn, "Root", None);
+    let child = mk(&conn, "Child", Some(root));
+    let trashed = mk(&conn, "Trashed", Some(child));
+    delete_note(&conn, trashed).unwrap();
+    delete_forever(&conn, root).unwrap();
+    assert!(get_note(&conn, root).unwrap().is_none());
+    assert!(get_note(&conn, child).unwrap().is_none());
+    let trash = list_trash(&conn).unwrap();
+    assert_eq!(trash.iter().map(|n| n.id).collect::<Vec<_>>(), vec![trashed]);
+}
+
+#[test]
+fn study_notes_context_handles_empty_content_truncation_and_deleted_root() {
+    let conn = mem();
+    let root = create_note(&conn, None, "  ", "").unwrap();
+    let child = create_note(&conn, Some(root), "子", &"长".repeat(5000)).unwrap();
+    let ctx = study_notes_context(&conn, root).unwrap();
+    assert!(ctx.starts_with("# 根笔记：未命名笔记"));
+    assert!(ctx.contains("## 子笔记：子"));
+    let body_chars = "长".repeat(5000).chars().count();
+    assert!(body_chars > 4000);
+    assert!(ctx.contains('…'));
+    assert!(ctx.chars().count() < 13000);
+
+    let deep_root = mk(&conn, "深根", None);
+    let deep_child = mk(&conn, "深层", Some(deep_root));
+    create_note(&conn, Some(deep_child), "长文", &"文".repeat(5000)).unwrap();
+    for i in 0..4 {
+        create_note(&conn, Some(deep_root), &format!("更多{}", i), &"字".repeat(5000)).unwrap();
+    }
+    create_note(&conn, Some(deep_root), "超限", "内容").unwrap();
+    let deep = study_notes_context(&conn, deep_root).unwrap();
+    assert!(deep.contains("已截断"));
+    assert!(deep.chars().count() <= 13000);
+
+    delete_note(&conn, root).unwrap();
+    assert!(study_notes_context(&conn, root).unwrap().is_empty());
+    let _ = child;
+}
+
+#[test]
+fn add_chat_message_title_rules_and_studies_missing_sessions() {
+    let conn = mem();
+    let sid = create_chat_session(&conn, "新对话").unwrap();
+    add_chat_message(&conn, sid, "assistant", "你好", "[]").unwrap();
+    assert_eq!(list_chat_sessions(&conn).unwrap()[0].title, "新对话");
+    add_chat_message(&conn, sid, "user", "   ", "[]").unwrap();
+    assert_eq!(list_chat_sessions(&conn).unwrap()[0].title, "新对话");
+    let long = "一".repeat(40);
+    add_chat_message(&conn, sid, "user", &long, "[]").unwrap();
+    let title = list_chat_sessions(&conn).unwrap()[0].title.clone();
+    assert_eq!(title.chars().count(), 30);
+    let sid2 = create_chat_session(&conn, "已有标题").unwrap();
+    add_chat_message(&conn, sid2, "user", "新问题", "[]").unwrap();
+    assert_eq!(
+        list_chat_sessions(&conn)
+            .unwrap()
+            .iter()
+            .find(|s| s.id == sid2)
+            .unwrap()
+            .title,
+        "已有标题"
+    );
+    assert!(add_study_message(&conn, 999, "user", "x", "[]").is_err());
+    let root = mk(&conn, "学习根", None);
+    assert!(set_study_root_note(&conn, 999, root).is_err());
+}
+
+#[test]
+fn truncate_chat_messages_updates_timestamp_and_title_rules() {
+    let conn = mem();
+    let sid = create_chat_session(&conn, "新对话").unwrap();
+    let u1 = add_chat_message(&conn, sid, "user", "第一个问题", "[]").unwrap();
+    add_chat_message(&conn, sid, "assistant", "回答", "[]").unwrap();
+    let before: i64 = conn
+        .query_row(
+            "SELECT updated_at FROM chat_sessions WHERE id=?1",
+            params![sid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute("UPDATE chat_sessions SET updated_at=1 WHERE id=?1", params![sid])
+        .unwrap();
+    let u2 = add_chat_message(&conn, sid, "user", "第二个问题", "[]").unwrap();
+    add_chat_message(&conn, sid, "assistant", "回答2", "[]").unwrap();
+    truncate_chat_messages(&conn, sid, u2).unwrap();
+    let after: i64 = conn
+        .query_row(
+            "SELECT updated_at FROM chat_sessions WHERE id=?1",
+            params![sid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(after > 1);
+    assert!(before > 0);
+    assert_eq!(list_chat_messages(&conn, sid).unwrap().len(), 2);
+    assert_eq!(
+        list_chat_sessions(&conn).unwrap()[0].title,
+        "第一个问题"
+    );
+    truncate_chat_messages(&conn, sid, u1).unwrap();
+    assert!(list_chat_messages(&conn, sid).unwrap().is_empty());
+    assert_eq!(list_chat_sessions(&conn).unwrap()[0].title, "新对话");
+    assert!(truncate_study_messages(&conn, 999, 1).is_ok());
+}
+
+#[test]
+fn study_notes_context_includes_deep_descendants() {
+    let conn = mem();
+    let root = mk(&conn, "根", None);
+    let mut cur = root;
+    for i in 0..10 {
+        cur = create_note(&conn, Some(cur), &format!("层{}", i), &format!("内容{}", i)).unwrap();
+    }
+    let ctx = study_notes_context(&conn, root).unwrap();
+    assert!(ctx.contains("内容0"));
+    assert!(ctx.contains("内容9"));
+    assert!(ctx.contains("## 子笔记：层9"));
+}

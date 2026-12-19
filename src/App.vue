@@ -90,15 +90,19 @@ let resizeStartX = 0
 let resizeStartWidth = 0
 let searchTimer = null
 let searchSeq = 0
+let viewSeq = 0
 
 const confirmDanger = (title, message, confirmText) =>
   confirmDialog({ title, message, confirmText, danger: true })
 
 function ancestorsOf(id) {
   const out = []
+  const seen = new Set([id])
   let cur = state.flat.find((n) => n.id === id)
   cur = cur?.parent_id != null ? state.flat.find((n) => n.id === cur.parent_id) : null
   while (cur) {
+    if (seen.has(cur.id)) break
+    seen.add(cur.id)
     out.push(cur.title || '未命名笔记')
     cur = cur.parent_id != null ? state.flat.find((n) => n.id === cur.parent_id) : null
   }
@@ -483,9 +487,14 @@ async function restoreWindow() {
   try {
     saved = JSON.parse(localStorage.getItem('notable.window') || 'null')
   } catch {}
-  if (!saved) return
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return
   try {
-    let { w, h, x, y } = saved
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null)
+    const pos = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+    let w = num(saved.w)
+    let h = num(saved.h)
+    let x = pos(saved.x)
+    let y = pos(saved.y)
     const monitors = await availableMonitors().catch(() => [])
     if (w && h && monitors.length) {
       const hit =
@@ -521,7 +530,7 @@ function scheduleGeometrySave() {
   clearTimeout(geometryTimer)
   geometryTimer = setTimeout(async () => {
     try {
-      if (await appWindow.isMaximized()) return
+      if ((await appWindow.isMaximized()) || (await appWindow.isFullscreen())) return
       const size = await appWindow.innerSize()
       const pos = await appWindow.outerPosition()
       localStorage.setItem(
@@ -591,21 +600,27 @@ function stopResize() {
     window.removeEventListener(type, fn)
   document.body.style.cursor = ''
   document.body.style.userSelect = ''
-  localStorage.setItem('notable.sidebarWidth', String(sidebarWidth.value))
+  try {
+    localStorage.setItem('notable.sidebarWidth', String(sidebarWidth.value))
+  } catch {}
 }
 
 function nudge(step) {
   sidebarWidth.value = clampSidebarWidth(sidebarWidth.value + step)
-  localStorage.setItem('notable.sidebarWidth', String(sidebarWidth.value))
+  try {
+    localStorage.setItem('notable.sidebarWidth', String(sidebarWidth.value))
+  } catch {}
 }
 
 async function setView(v) {
+  const seq = ++viewSeq
   const leavesStudy = state.mode === 'study' && v !== 'study'
   const unmountsEditor =
     state.mode === 'notes' &&
     (v === 'boards' || v === 'ai' || v === 'study' || v === 'graph')
   // 切换会导致编辑器卸载/替换时先落盘；失败就留在原处。
   if ((leavesStudy || unmountsEditor) && !(await flushPending())) return
+  if (seq !== viewSeq) return
   // 在“看板里的笔记”编辑状态下，再点看板应回到看板，而不是折叠侧栏。
   if (state.view === v) {
     if (v === 'boards' && state.mode !== 'boards') {
@@ -649,6 +664,7 @@ async function setView(v) {
   if (v === 'ai') {
     state.mode = 'ai'
     const ok = await refreshChatSessions()
+    if (seq !== viewSeq) return
     if (ok && state.chatCurrentId == null && state.chatSessions.length) {
       await selectChatSession(state.chatSessions[0].id)
     }
@@ -662,6 +678,7 @@ async function setView(v) {
   if (v === 'study') {
     state.mode = 'study'
     const ok = await refreshStudySessions()
+    if (seq !== viewSeq) return
     const sid =
       ok && state.studyCurrentId != null && state.studySessions.some((s) => s.id === state.studyCurrentId)
         ? state.studyCurrentId
@@ -678,10 +695,12 @@ async function setView(v) {
   }
   if (v === 'boards') {
     await refreshBoards()
+    if (seq !== viewSeq) return
     if (!state.boardId && state.boards.length) state.boardId = state.boards[0].id
     if (state.boardId) {
       state.expandedBoards[state.boardId] = true
       await loadBoard(state.boardId)
+      if (seq !== viewSeq) return
     }
     state.mode = 'boards'
     return
@@ -693,9 +712,12 @@ async function setView(v) {
 }
 
 async function openBoard(id) {
+  const seq = ++viewSeq
   // 从“看板里的笔记”切回看板会卸载编辑器，先落盘。
   if (state.mode !== 'boards' && !(await flushPending())) return
+  if (seq !== viewSeq) return
   if (!(await loadBoard(id))) return
+  if (seq !== viewSeq) return
   state.expandedBoards[id] = true
   state.view = 'boards'
   state.mode = 'boards'
@@ -810,11 +832,14 @@ async function deleteColumnFromMenu() {
 }
 
 async function focusBoardColumn(boardId, columnId) {
+  const seq = ++viewSeq
   if (!(await flushPending())) return
+  if (seq !== viewSeq) return
   if (state.boardId !== boardId) {
     await openBoard(boardId)
     if (state.boardId !== boardId) return
   } else {
+    if (seq !== viewSeq) return
     state.view = 'boards'
     if (state.mode !== 'boards') state.mode = 'boards'
   }
@@ -844,12 +869,13 @@ function onKeydown(e) {
     return
   }
   if (e.key === 'Escape' && (menu.value || colMenu.value)) {
+    e.preventDefault()
     menu.value = null
     colMenu.value = null
     return
   }
   const mod = e.ctrlKey && !e.shiftKey && !e.altKey && !e.isComposing
-  const key = e.key.toLowerCase()
+  const key = (e.key || '').toLowerCase()
   if (mod && (key === 'w' || key === 't')) {
     e.preventDefault()
     menu.value = null
@@ -864,6 +890,7 @@ function onKeydown(e) {
   }
   if (e.ctrlKey && !e.shiftKey && !e.altKey && key === 'b') {
     e.preventDefault()
+    if (document.querySelector('.modal-mask')) return
     sidebarOpen.value = !sidebarOpen.value
   }
 }
@@ -1244,11 +1271,7 @@ onBeforeUnmount(() => {
                     </span>
                   </div>
                   <template v-if="state.expandedBoardColumns[col.id] !== false">
-                    <div
-                      class="board-cards"
-                      @dragover.prevent
-                      @drop.prevent="dropCardOnColumn($event, b.id, col.id)"
-                    >
+                    <div class="board-cards">
                       <div
                         v-for="card in boardCards(b.id, col.id)"
                         :key="card.id"

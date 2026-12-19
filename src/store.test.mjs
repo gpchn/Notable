@@ -568,6 +568,30 @@ function makeBackend() {
         }
         case 'study_notes_context':
           return '笔记上下文'
+        case 'search_notes': {
+          const q = (a.q || '').toLowerCase()
+          return [...data.notes.values()]
+            .filter(
+              (n) =>
+                !n.deleted &&
+                ((n.title || '').toLowerCase().includes(q) ||
+                  (n.content || '').toLowerCase().includes(q))
+            )
+            .map((n) => ({
+              id: n.id,
+              title: n.title,
+              snippet: (n.content || '').slice(0, 50),
+              updated_at: n.updated_at
+            }))
+        }
+        case 'image_search':
+          return [
+            {
+              url: 'https://img.example.com/a.jpg',
+              thumbnail: 'https://img.example.com/t.jpg',
+              title: '示例图片'
+            }
+          ]
         case 'web_search':
           return [
             {
@@ -643,7 +667,12 @@ const {
   recallChatMessage,
   editChatMessage,
   recallStudyMessage,
-  editStudyMessage
+  editStudyMessage,
+  openStudyNote,
+  newStudyNote,
+  refreshStudySessions,
+  renameStudySession,
+  startStudy
 } = await import('./store.js')
 const { dialog } = await import('./dialog.js')
 const { setFlusher, clearFlusher } = await import('./lib/saveBridge.js')
@@ -1750,3 +1779,1659 @@ async function deleteNoteHelper(id) {
   backend.handle('delete_note', { id })
   await refreshTree()
 }
+
+test('refreshTree and openNote alert on backend failures; backlinks errors are ignored', async () => {
+  const a = backend.seedNote('A')
+  const originalHandle = backend.handle
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'list_tree') throw new Error('tree boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = refreshTree()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '加载笔记失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'list_trash') throw new Error('trash boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = refreshTree()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '加载笔记失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'get_note') throw new Error('get boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = openNote(a)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '打开笔记失败')
+    await resolveDialog(true)
+    await p
+    assert.equal(state.currentId, null)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'backlinks') throw new Error('links boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    await openNote(a)
+    assert.equal(state.currentId, a)
+    assert.deepEqual(state.backlinks, [])
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('store helpers alert on create/rename/delete/cleanup failures', async () => {
+  await refreshTree()
+  const a = backend.seedNote('A')
+  await refreshTree()
+  const board = backend.seedBoard('B')
+  const col = backend.seedColumn(board, 'C')
+  await refreshBoards()
+  const originalHandle = backend.handle
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'create_note') throw new Error('create boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = newNote(null)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '新建笔记失败')
+    await resolveDialog(true)
+    assert.equal(await p, null)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'rename_note') throw new Error('rename boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = renameNote(a, '新名')
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '重命名失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'delete_note') throw new Error('delete boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = removeNote(a)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '删除失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'create_board_note') throw new Error('board note boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = createBoardNote(col)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '新建笔记失败')
+    await resolveDialog(true)
+    assert.equal(await p, null)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  for (const [cmd, fn, title] of [
+    ['restore_note', () => restoreTrash(a), '还原失败'],
+    ['delete_forever', () => deleteForever(a), '永久删除失败'],
+    ['empty_trash', () => emptyTrash(), '清空回收站失败']
+  ]) {
+    backend.handle = (c, args) => {
+      if (c === cmd) throw new Error('cleanup boom')
+      return originalHandle(c, args)
+    }
+    try {
+      const p = fn()
+      await new Promise((r) => setTimeout(r, 0))
+      assert.equal(dialog.title, title)
+      await resolveDialog(true)
+      assert.equal(await p, false)
+    } finally {
+      backend.handle = originalHandle
+    }
+  }
+})
+
+test('column rename/delete and board deletion error, cancel and pending guards', async () => {
+  const board = backend.seedBoard('B')
+  const col1 = backend.seedColumn(board, 'C1')
+  const col2 = backend.seedColumn(board, 'C2')
+  const note = backend.seedNote('N')
+  backend.seedCard(col1, note)
+  await refreshBoards()
+  await refreshTree()
+  const originalHandle = backend.handle
+
+  await commitColumnRename({ id: 999, name: 'X' })
+  startColumnRename({ id: col2, name: 'C2' }, 'main')
+  state.renamingColumnId = 999
+  await commitColumnRename({ id: col2, name: 'C2' })
+  assert.equal(callsOf('rename_column').length, 0)
+  cancelColumnRename()
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'rename_column') throw new Error('rename column boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = saveColumnName({ id: col2, name: 'C2' }, '新列')
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '重命名列失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  const blocked = async () => false
+  setFlusher(blocked, () => true, () => {})
+  const pBlocked = removeBoardColumn(col1)
+  await resolveDialog(true)
+  await pBlocked
+  assert.ok(backend.data.columns.has(col1))
+  assert.ok(backend.data.notes.get(note) && !backend.data.notes.get(note).deleted)
+  clearFlusher(blocked)
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'delete_column') throw new Error('delete column boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = removeBoardColumn(col2)
+    await resolveDialog(true)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '删除列失败')
+    await resolveDialog(true)
+    await p
+    assert.ok(backend.data.columns.has(col2))
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  const emptyBoard = backend.seedBoard('Empty')
+  await refreshBoards()
+  setFlusher(blocked, () => true, () => {})
+  await refreshBoards()
+  const boardWithCard = backend.seedBoard('WithCard')
+  const col3 = backend.seedColumn(boardWithCard, 'C3')
+  const note3 = backend.seedNote('N3')
+  backend.seedCard(col3, note3)
+  await refreshBoards()
+  assert.equal(await deleteBoardContents(boardWithCard), false)
+  clearFlusher(blocked)
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'delete_board') throw new Error('delete board boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = deleteBoardContents(emptyBoard)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '删除看板失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('removeBoardSelection flush failure and backend error paths', async () => {
+  const board = backend.seedBoard('B')
+  const col = backend.seedColumn(board, 'C')
+  const note = backend.seedNote('N')
+  const card = backend.seedCard(col, note)
+  await refreshBoards()
+  await refreshTree()
+  const blocked = async () => false
+  setFlusher(blocked, () => true, () => {})
+  assert.equal(await removeBoardSelection([board], [], []), false)
+  clearFlusher(blocked)
+  assert.ok(backend.data.boards.has(board))
+  assert.ok(!backend.data.notes.get(note).deleted)
+
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'delete_card') throw new Error('card boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = removeBoardSelection([], [], [card])
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '移除失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+    assert.ok(backend.data.cards.has(card))
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('chat session error paths and guards', async () => {
+  const originalHandle = backend.handle
+  assert.equal(await renameChatSession(1, '   '), false)
+  assert.equal(await refreshChatSessions(true), true)
+
+  for (const [cmd, call, title, expected] of [
+    ['list_chat_sessions', () => refreshChatSessions(), '加载对话历史失败', false],
+    ['create_chat_session', () => newChatSession(), '新建对话失败', null],
+    ['rename_chat_session', async () => {
+      await newChatSession()
+      return renameChatSession(state.chatCurrentId, '新名')
+    }, '重命名失败', false],
+    ['delete_chat_session', async () => {
+      await newChatSession()
+      return deleteChatSession(state.chatCurrentId)
+    }, '删除对话失败', false],
+    ['list_chat_messages', () => {
+      state.chatCurrentId = 123
+      return selectChatSession(123)
+    }, '加载对话失败', false]
+  ]) {
+    resetStore()
+    await nextTick()
+    backend.reset()
+    invokeLog.length = 0
+    backend.handle = (c, args) => {
+      if (c === cmd) throw new Error('boom')
+      return originalHandle(c, args)
+    }
+    try {
+      const p = call()
+      await new Promise((r) => setTimeout(r, 0))
+      assert.equal(dialog.title, title)
+      await resolveDialog(true)
+      assert.equal(await p, expected)
+    } finally {
+      backend.handle = originalHandle
+    }
+  }
+
+  const first = await newChatSession()
+  state.chatLoading = true
+  assert.equal(await selectChatSession(1), false)
+  assert.equal(await newChatSession(), null)
+  assert.equal(await deleteChatSession(1), false)
+  assert.equal(await recallChatMessage(1), false)
+  assert.equal(await editChatMessage(1, 'x'), false)
+  state.chatLoading = false
+
+  const id2 = await newChatSession()
+  await sendChatMessage('一')
+  await new Promise((r) => setTimeout(r, 0))
+  await sendChatMessage('二')
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(await recallChatMessage(first), false)
+  const assistant = state.chatMessages.find((m) => m.role === 'assistant')
+  assert.equal(await recallChatMessage(assistant.id), false)
+  assert.equal(await editChatMessage(assistant.id, 'x'), false)
+  assert.equal(await editChatMessage(state.chatMessages[0].id, '   '), false)
+  await deleteChatSession(first)
+  assert.equal(state.chatCurrentId, id2)
+})
+
+test('recall and edit chat failure paths alert and keep messages', async () => {
+  await sendChatMessage('原问题')
+  await new Promise((r) => setTimeout(r, 0))
+  const userId = state.chatMessages[0].id
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'truncate_chat_messages') throw new Error('truncate boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p1 = recallChatMessage(userId)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '撤回失败')
+    await resolveDialog(true)
+    assert.equal(await p1, false)
+    const p2 = editChatMessage(userId, '新问题')
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '修改失败')
+    await resolveDialog(true)
+    assert.equal(await p2, false)
+    assert.equal(state.chatMessages.length, 2)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('sendChatMessage error, degraded, tool failure and empty answer paths', async () => {
+  const originalHandle = backend.handle
+  assert.equal(await sendChatMessage('   '), false)
+  state.chatLoading = true
+  assert.equal(await sendChatMessage('hi'), false)
+  state.chatLoading = false
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'create_chat_session') throw new Error('session boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = sendChatMessage('你好')
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '新建对话失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+    assert.equal(state.chatLoading, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  const sid = await newChatSession()
+  backend.handle = (cmd, args) => {
+    if (cmd === 'add_chat_message' && args.role === 'user') throw new Error('add boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const ok = await sendChatMessage('失败的消息')
+    assert.equal(ok, true)
+    assert.ok(state.chatMessages.some((m) => m.error && m.content.includes('add boom')))
+    assert.equal(state.chatLoading, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  state.chatMessages = []
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') throw new Error('no tools')
+    if (cmd === 'ai_chat') {
+      if (args.messages?.[0]?.content?.includes('生成简短标题')) return '标题'
+      return '普通回答'
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    await sendChatMessage('普通问题')
+    await new Promise((r) => setTimeout(r, 0))
+    const last = state.chatMessages.at(-1)
+    assert.ok(last.content.includes('普通回答'))
+    assert.ok(last.content.includes('降级为普通回答'))
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  state.chatMessages = []
+  let rounds = 0
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') {
+      rounds++
+      if (rounds === 1) {
+        return {
+          content: '',
+          tool_calls: [{ id: 'c', name: 'list_notes', arguments: '{}' }]
+        }
+      }
+      if (rounds === 2) throw new Error('round two boom')
+      return { content: '', tool_calls: [] }
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    await sendChatMessage('再试一次')
+    assert.ok(state.chatMessages.some((m) => m.error && m.content.includes('round two boom')))
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  state.chatMessages = []
+  let finalSeen = false
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') {
+      if ((args.tools || []).length === 0) {
+        finalSeen = true
+        return { content: '', tool_calls: [] }
+      }
+      return {
+        content: '',
+        tool_calls: [{ id: 'c', name: 'list_notes', arguments: '{}' }]
+      }
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    await sendChatMessage('空回答')
+    assert.equal(finalSeen, true)
+    assert.equal(state.chatMessages.at(-1).content, '操作已完成。')
+  } finally {
+    backend.handle = originalHandle
+  }
+  assert.ok(sid)
+})
+
+test('sendChatMessage image request nudges after image_search without valid tool call', async () => {
+  await newChatSession()
+  const originalHandle = backend.handle
+  let rounds = 0
+  let secondMessages = null
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') {
+      rounds++
+      if (rounds === 1) {
+        return {
+          content: '',
+          tool_calls: [
+            { id: 'img', name: 'image_search', arguments: JSON.stringify({ query: '猫' }) }
+          ]
+        }
+      }
+      if (rounds === 2) return { content: '这是图片说明', tool_calls: [] }
+      secondMessages = args.messages
+      return { content: '最终回答', tool_calls: [] }
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    await sendChatMessage('帮我找一张配图')
+    assert.equal(rounds, 3)
+    const nudge = secondMessages.find((m) => m.role === 'user' && m.content.includes('image_search'))
+    assert.ok(nudge)
+    assert.ok(nudge.content.includes('配图必须使用 image_search 返回的真实图片 URL'))
+    assert.ok(state.chatMessages.at(-1).content.includes('最终回答'))
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('AI read tools return notes, search, web/image results and board info', async () => {
+  const note = backend.seedNote('Alpha 笔记', null, { content: 'hello alpha content' })
+  const child = backend.seedNote('Child', note)
+  const board = backend.seedBoard('主看板')
+  const col = backend.seedColumn(board, '待办')
+  backend.seedCard(col, note)
+  await refreshBoards()
+  await refreshTree()
+  await newChatSession()
+  const originalHandle = backend.handle
+  let secondMessages = null
+  const calls = [
+    { id: '1', name: 'list_notes', arguments: '{}' },
+    { id: '2', name: 'search_notes', arguments: JSON.stringify({ query: 'alpha' }) },
+    { id: '3', name: 'search_notes', arguments: JSON.stringify({ query: '  ' }) },
+    { id: '4', name: 'read_note', arguments: JSON.stringify({ note_id: note }) },
+    { id: '5', name: 'read_note', arguments: JSON.stringify({ note_id: 999 }) },
+    { id: '6', name: 'read_note', arguments: JSON.stringify({ note_id: 'x' }) },
+    { id: '7', name: 'web_search', arguments: JSON.stringify({ query: 'rust' }) },
+    { id: '8', name: 'web_search', arguments: JSON.stringify({ query: '' }) },
+    { id: '9', name: 'image_search', arguments: JSON.stringify({ query: 'cat' }) },
+    { id: '10', name: 'image_search', arguments: JSON.stringify({ query: '' }) },
+    { id: '11', name: 'list_boards', arguments: '{}' },
+    { id: '12', name: 'get_board', arguments: '{}' },
+    { id: '13', name: 'get_board', arguments: JSON.stringify({ board_id: board }) },
+    { id: '14', name: 'get_board', arguments: JSON.stringify({ board_id: 999 }) },
+    { id: '15', name: 'get_board', arguments: JSON.stringify({ board_id: 'x' }) },
+    { id: '16', name: 'unknown_tool', arguments: '{}' },
+    { id: '17', name: 'list_notes', arguments: 'not json' }
+  ]
+  let rounds = 0
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') {
+      rounds++
+      if (rounds === 1) return { content: '', tool_calls: calls }
+      secondMessages = args.messages
+      return { content: '工具已调用', tool_calls: [] }
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    await sendChatMessage('检查工具')
+    const results = secondMessages
+      .filter((m) => m.role === 'tool')
+      .map((m) => JSON.parse(m.content))
+    assert.equal(results.length, calls.length)
+    assert.equal(results[0].total >= 2, true)
+    assert.ok(results[0].notes.some((n) => n.id === note))
+    assert.equal(results[1].hits[0].id, note)
+    assert.equal(results[2].error, 'query 不能为空')
+    assert.equal(results[3].id, note)
+    assert.equal(results[3].children[0].id, child)
+    assert.equal(results[4].error, '笔记不存在或在回收站中')
+    assert.equal(results[5].error, 'note_id 必须是整数')
+    assert.equal(results[6].results[0].url, 'https://example.com')
+    assert.equal(results[7].error, 'query 不能为空')
+    assert.equal(results[8].images[0].url, 'https://img.example.com/a.jpg')
+    assert.equal(results[8].images[0].thumbnail, 'https://img.example.com/t.jpg')
+    assert.equal(results[9].error, 'query 不能为空')
+    assert.equal(results[10].boards[0].id, board)
+    assert.equal(results[11].boards[0].columns[0].id, col)
+    assert.equal(results[11].boards[0].cards[0].note_id, note)
+    assert.equal(results[12].boards[0].name, '主看板')
+    assert.equal(results[13].error, '看板不存在')
+    assert.equal(results[14].error, 'board_id 必须是整数')
+    assert.equal(results[15].error, '未知工具：unknown_tool')
+    assert.equal(results[16].error, '工具参数不是有效的 JSON 对象')
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('AI read tools skip invalid urls, dedupe sources and surface thrown errors', async () => {
+  await newChatSession()
+  const originalHandle = backend.handle
+  let secondMessages = null
+  let rounds = 0
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') {
+      rounds++
+      if (rounds === 1) {
+        return {
+          content: '',
+          tool_calls: [
+            { id: 'a', name: 'web_search', arguments: JSON.stringify({ query: 'q' }) },
+            { id: 'b', name: 'web_search', arguments: JSON.stringify({ query: 'q2' }) },
+            { id: 'c', name: 'image_search', arguments: JSON.stringify({ query: 'x' }) }
+          ]
+        }
+      }
+      secondMessages = args.messages
+      return { content: '完成', tool_calls: [] }
+    }
+    if (cmd === 'web_search') {
+      return [
+        { title: '有效', url: 'https://a.test', snippet: 's', content: 'c' },
+        { title: '无链接', url: '', snippet: '', content: '' },
+        { title: '重复', url: 'https://a.test', snippet: '', content: '' }
+      ]
+    }
+    if (cmd === 'image_search') throw new Error('image boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    await sendChatMessage('搜索资料')
+    const results = secondMessages
+      .filter((m) => m.role === 'tool')
+      .map((m) => JSON.parse(m.content))
+    assert.equal(results[0].results.length, 2)
+    assert.equal(results[0].results[0].citation, results[0].results[1].citation)
+    assert.equal(results[1].results[0].citation, results[0].results[0].citation)
+    assert.ok(results[2].error.includes('image boom'))
+    const sources = state.chatMessages.at(-1).sources
+    assert.equal(sources.filter((s) => s.url === 'https://a.test').length, 1)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+async function runAssistantTool(name, args, approve = true, failCmd = null) {
+  if (state.chatCurrentId == null) await newChatSession()
+  let rounds = 0
+  let toolMessages = []
+  const originalHandle = backend.handle
+  backend.handle = (cmd, a) => {
+    if (cmd === 'ai_chat_tools') {
+      rounds++
+      if (rounds === 1) {
+        return {
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_t',
+              name,
+              arguments: typeof args === 'string' ? args : JSON.stringify(args)
+            }
+          ]
+        }
+      }
+      toolMessages = a.messages
+        .filter((m) => m.role === 'tool')
+        .map((m) => JSON.parse(m.content))
+      return { content: '操作完成', tool_calls: [] }
+    }
+    if (failCmd && cmd === failCmd) throw new Error('execute boom')
+    return originalHandle(cmd, a)
+  }
+  try {
+    const p = sendChatMessage('执行操作')
+    await new Promise((r) => setTimeout(r, 0))
+    const confirm = [...state.chatMessages]
+      .reverse()
+      .find((m) => m.role === 'confirm' && m.pending)
+    if (confirm) resolveToolConfirm(confirm.id, approve)
+    await p
+    await new Promise((r) => setTimeout(r, 0))
+    return { confirm, toolMessages }
+  } finally {
+    backend.handle = originalHandle
+  }
+}
+
+test('AI board and column tools validate arguments and apply confirmed mutations', async () => {
+  const board = backend.seedBoard('旧板')
+  const col = backend.seedColumn(board, '列一')
+  const note = backend.seedNote('笔记一')
+  backend.seedCard(col, note)
+  await refreshBoards()
+  await refreshTree()
+
+  let res = await runAssistantTool('create_board', { name: '   ' })
+  assert.equal(res.confirm, undefined)
+  assert.match(res.toolMessages[0].error, /看板名称不能为空/)
+
+  res = await runAssistantTool('create_board', { name: '取消板' }, false)
+  assert.equal(res.confirm.status, 'cancelled')
+  assert.equal(res.toolMessages[0].cancelled, true)
+  assert.ok(![...backend.data.boards.values()].some((b) => b.name === '取消板'))
+
+  res = await runAssistantTool('create_board', { name: '新板' }, true, 'create_board')
+  assert.equal(res.confirm.status, 'error')
+  assert.ok(res.confirm.resultText.includes('execute boom'))
+  assert.match(res.toolMessages[0].error, /execute boom/)
+
+  res = await runAssistantTool('create_board', { name: '新板' })
+  assert.equal(res.confirm.status, 'done')
+  const newBoard = [...backend.data.boards.values()].find((b) => b.name === '新板')
+  assert.ok(newBoard)
+
+  res = await runAssistantTool('rename_board', { board_id: 'x', name: 'A' })
+  assert.match(res.toolMessages[0].error, /board_id 必须是整数/)
+  res = await runAssistantTool('rename_board', { board_id: 999, name: 'A' })
+  assert.match(res.toolMessages[0].error, /看板不存在/)
+  res = await runAssistantTool('rename_board', { board_id: newBoard.id, name: '  ' })
+  assert.match(res.toolMessages[0].error, /看板名称不能为空/)
+  res = await runAssistantTool('rename_board', { board_id: newBoard.id, name: '新板' })
+  assert.match(res.toolMessages[0].error, /看板名称未变化/)
+  res = await runAssistantTool('rename_board', { board_id: newBoard.id, name: '改名板' })
+  assert.equal(res.confirm.status, 'done')
+  assert.equal(backend.data.boards.get(newBoard.id).name, '改名板')
+
+  res = await runAssistantTool('create_column', { board_id: 'x', name: 'X' })
+  assert.match(res.toolMessages[0].error, /board_id 必须是整数/)
+  res = await runAssistantTool('create_column', { board_id: newBoard.id, name: ' ' })
+  assert.match(res.toolMessages[0].error, /列名称不能为空/)
+  res = await runAssistantTool('create_column', { board_id: 999, name: '列' })
+  assert.match(res.toolMessages[0].error, /看板不存在/)
+  res = await runAssistantTool('create_column', { board_id: newBoard.id, name: '新列' })
+  assert.equal(res.confirm.status, 'done')
+  const newCol = res.toolMessages[0].column_id
+  assert.ok(backend.data.columns.has(newCol))
+
+  res = await runAssistantTool('rename_column', { column_id: 'x', name: 'X' })
+  assert.match(res.toolMessages[0].error, /column_id 必须是整数/)
+  res = await runAssistantTool('rename_column', { column_id: newCol, name: '' })
+  assert.match(res.toolMessages[0].error, /列名称不能为空/)
+  res = await runAssistantTool('rename_column', { column_id: 9999, name: 'X' })
+  assert.match(res.toolMessages[0].error, /列不存在/)
+  res = await runAssistantTool('rename_column', { column_id: newCol, name: '新列' })
+  assert.match(res.toolMessages[0].error, /列名称未变化/)
+  res = await runAssistantTool('rename_column', { column_id: newCol, name: '改名列' })
+  assert.equal(res.confirm.status, 'done')
+  assert.equal(backend.data.columns.get(newCol).name, '改名列')
+
+  res = await runAssistantTool('delete_column', { column_id: 'x' })
+  assert.match(res.toolMessages[0].error, /column_id 必须是整数/)
+  res = await runAssistantTool('delete_column', { column_id: 9999 })
+  assert.match(res.toolMessages[0].error, /列不存在/)
+  res = await runAssistantTool('delete_column', { column_id: newCol })
+  assert.equal(res.confirm.status, 'done')
+  assert.ok(!backend.data.columns.has(newCol))
+
+  res = await runAssistantTool('delete_board', { board_id: 'x' })
+  assert.match(res.toolMessages[0].error, /board_id 必须是整数/)
+  res = await runAssistantTool('delete_board', { board_id: 999 })
+  assert.match(res.toolMessages[0].error, /看板不存在/)
+})
+
+test('AI card tools validate and handle create, move and remove semantics', async () => {
+  const board = backend.seedBoard('卡板')
+  const col1 = backend.seedColumn(board, '列一')
+  const col2 = backend.seedColumn(board, '列二')
+  const note = backend.seedNote('笔记')
+  const card1 = backend.seedCard(col1, note)
+  const card2 = backend.seedCard(col1, note)
+  const card3 = backend.seedCard(col2, note)
+  await refreshBoards()
+  await refreshTree()
+
+  let res = await runAssistantTool('create_card', { column_id: 'x', note_id: note })
+  assert.match(res.toolMessages[0].error, /column_id 和 note_id 必须是整数/)
+  res = await runAssistantTool('create_card', { column_id: 9999, note_id: note })
+  assert.match(res.toolMessages[0].error, /列不存在/)
+  res = await runAssistantTool('create_card', { column_id: col1, note_id: 9999 })
+  assert.match(res.toolMessages[0].error, /笔记不存在或在回收站中/)
+  res = await runAssistantTool('create_card', { column_id: col1, note_id: note })
+  assert.equal(res.confirm.status, 'done')
+  const createdCard = res.toolMessages[0].card_id
+  assert.ok(backend.data.cards.has(createdCard))
+
+  res = await runAssistantTool('move_card', { card_id: 'x', column_id: col1 })
+  assert.match(res.toolMessages[0].error, /card_id 和 column_id 必须是整数/)
+  res = await runAssistantTool('move_card', { card_id: card1, column_id: col1, before_card_id: 'x' })
+  assert.match(res.toolMessages[0].error, /before_card_id 必须是整数/)
+  res = await runAssistantTool('move_card', { card_id: 9999, column_id: col1 })
+  assert.match(res.toolMessages[0].error, /卡片不存在或对应笔记在回收站中/)
+  res = await runAssistantTool('move_card', { card_id: card1, column_id: 9999 })
+  assert.match(res.toolMessages[0].error, /目标列不存在/)
+  res = await runAssistantTool('move_card', {
+    card_id: card1,
+    column_id: col2,
+    before_card_id: card3
+  })
+  assert.equal(res.confirm.status, 'done')
+  assert.ok(res.confirm.message.includes('置于卡片'))
+  assert.equal(backend.data.cards.get(card1).column_id, col2)
+  res = await runAssistantTool('move_card', {
+    card_id: card2,
+    column_id: col2,
+    before_card_id: card1
+  })
+  assert.equal(res.confirm.status, 'done')
+  assert.ok(res.confirm.message.includes('置于卡片'))
+  res = await runAssistantTool('move_card', {
+    card_id: card2,
+    column_id: col2,
+    before_card_id: card2
+  })
+  assert.equal(res.confirm.status, 'done')
+  assert.ok(res.confirm.message.includes('末尾'))
+  const otherColCard = backend.seedCard(col1, note)
+  res = await runAssistantTool('move_card', {
+    card_id: otherColCard,
+    column_id: col2,
+    before_card_id: card1
+  })
+  assert.equal(res.confirm.status, 'done')
+
+  res = await runAssistantTool('delete_card', { card_id: 'x' })
+  assert.match(res.toolMessages[0].error, /card_id 必须是整数/)
+  res = await runAssistantTool('delete_card', { card_id: 9999 })
+  assert.match(res.toolMessages[0].error, /卡片不存在/)
+  res = await runAssistantTool('delete_card', { card_id: createdCard })
+  assert.equal(res.confirm.status, 'done')
+  assert.ok(!backend.data.cards.has(createdCard))
+  assert.ok(!backend.data.notes.get(note).deleted)
+
+  const boardNote = backend.handle('create_board_note', { columnId: col1 })
+  await refreshBoards()
+  await refreshTree()
+  const boardCard = [...backend.data.cards.values()].find((c) => c.note_id === boardNote)
+  res = await runAssistantTool('delete_card', { card_id: boardCard.id })
+  assert.equal(res.confirm.status, 'done')
+  assert.ok(res.confirm.message.includes('看板专属'))
+  assert.equal(state.flat.find((n) => n.id === boardNote).board_only, false)
+})
+
+test('AI note tools validate input and update current editor state', async () => {
+  const parent = backend.seedNote('父笔记')
+  const target = backend.seedNote('原标题', null, { content: '旧内容' })
+  await refreshTree()
+  await openNote(target)
+
+  let res = await runAssistantTool('create_note', {
+    title: '图',
+    content: '![图]()'
+  })
+  assert.match(res.toolMessages[0].error, /空白或占位图片链接/)
+  res = await runAssistantTool('create_note', {
+    title: '子',
+    content: 'x',
+    parent_id: 'x'
+  })
+  assert.match(res.toolMessages[0].error, /parent_id 必须是整数/)
+  res = await runAssistantTool('create_note', {
+    title: '子',
+    content: 'x',
+    parent_id: 9999
+  })
+  assert.match(res.toolMessages[0].error, /父笔记不存在/)
+  res = await runAssistantTool('create_note', { title: '', content: '' })
+  assert.equal(res.confirm.status, 'done')
+  assert.ok(res.confirm.message.includes('根级笔记'))
+  assert.ok(res.confirm.message.includes('（空内容）'))
+  const rootNoteId = res.toolMessages[0].note_id
+  assert.equal(backend.data.notes.get(rootNoteId).title, '未命名笔记')
+  res = await runAssistantTool('create_note', {
+    title: '子笔记',
+    content: '内容',
+    parent_id: parent
+  })
+  assert.equal(res.confirm.status, 'done')
+  assert.ok(res.confirm.message.includes('作为《父笔记》的子笔记'))
+  assert.equal(res.toolMessages[0].parent_id, parent)
+
+  res = await runAssistantTool('append_note', { note_id: 'x', content: '追加' })
+  assert.match(res.toolMessages[0].error, /note_id 必须是整数/)
+  res = await runAssistantTool('append_note', { note_id: target, content: '   ' })
+  assert.match(res.toolMessages[0].error, /追加内容不能为空/)
+  res = await runAssistantTool('append_note', { note_id: target, content: '![x](placeholder)' })
+  assert.match(res.toolMessages[0].error, /空白或占位图片链接/)
+  res = await runAssistantTool('append_note', { note_id: 9999, content: '追加' })
+  assert.match(res.toolMessages[0].error, /笔记不存在/)
+  res = await runAssistantTool('append_note', { note_id: target, content: '追加内容' })
+  assert.equal(res.confirm.status, 'done')
+  assert.equal(res.toolMessages[0].title, '原标题')
+  assert.equal(state.note.content, '旧内容\n\n追加内容\n')
+  assert.equal(backend.data.notes.get(target).content, '旧内容\n\n追加内容\n')
+
+  res = await runAssistantTool('overwrite_note', { note_id: 'x' })
+  assert.match(res.toolMessages[0].error, /note_id 必须是整数/)
+  res = await runAssistantTool('overwrite_note', { note_id: target })
+  assert.match(res.toolMessages[0].error, /content 和 title 至少提供一个/)
+  res = await runAssistantTool('overwrite_note', { note_id: target, title: null, content: null })
+  assert.match(res.toolMessages[0].error, /content 和 title 至少提供一个/)
+  res = await runAssistantTool('overwrite_note', { note_id: 9999, content: 'x' })
+  assert.match(res.toolMessages[0].error, /笔记不存在/)
+  res = await runAssistantTool('overwrite_note', { note_id: target, content: '![x]()' })
+  assert.match(res.toolMessages[0].error, /空白或占位图片链接/)
+  res = await runAssistantTool('overwrite_note', {
+    note_id: target,
+    title: null,
+    content: '覆盖内容'
+  })
+  assert.equal(res.confirm.status, 'done')
+  assert.equal(backend.data.notes.get(target).title, '原标题')
+  assert.equal(state.note.title, '原标题')
+  assert.equal(state.note.content, '覆盖内容\n')
+  res = await runAssistantTool('overwrite_note', {
+    note_id: target,
+    title: '新标题',
+    content: '再覆盖'
+  })
+  assert.equal(res.confirm.status, 'done')
+  assert.ok(res.confirm.message.includes('并改名为《新标题》'))
+  assert.equal(state.note.title, '新标题')
+  assert.equal(state.note.content, '再覆盖\n')
+  assert.equal(res.toolMessages[0].title, '新标题')
+  res = await runAssistantTool('overwrite_note', { note_id: target, title: '只改标题' })
+  assert.equal(res.confirm.status, 'done')
+  assert.equal(state.note.title, '只改标题')
+  assert.equal(state.note.content, '再覆盖\n')
+})
+
+test('resolveToolConfirm ignores unknown ids and mutation errors surface in cards', async () => {
+  assert.doesNotThrow(() => resolveToolConfirm('missing', true))
+  const board = backend.seedBoard('B')
+  await refreshBoards()
+  const originalHandle = backend.handle
+  let rounds = 0
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') {
+      rounds++
+      if (rounds === 1) {
+        return {
+          content: '',
+          tool_calls: [
+            { id: 'x', name: 'create_board', arguments: JSON.stringify({ name: '失败板' }) }
+          ]
+        }
+      }
+      return { content: '失败已处理', tool_calls: [] }
+    }
+    if (cmd === 'create_board') throw new Error('board write failed')
+    return originalHandle(cmd, args)
+  }
+  await newChatSession()
+  try {
+    const p = sendChatMessage('新建失败板')
+    await new Promise((r) => setTimeout(r, 0))
+    const confirm = [...state.chatMessages].reverse().find((m) => m.role === 'confirm')
+    assert.ok(confirm)
+    resolveToolConfirm(confirm.id, true)
+    await p
+    assert.equal(confirm.status, 'error')
+    assert.ok(confirm.resultText.includes('board write failed'))
+    assert.ok(state.chatMessages.at(-1).content)
+    assert.ok(![...backend.data.boards.values()].some((b) => b.name === '失败板'))
+    assert.ok(backend.data.boards.has(board))
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('study session error paths, guards and message flows', async () => {
+  assert.equal(await createStudySession({ title: '   ' }), null)
+  assert.equal(await startStudy(), false)
+  const originalHandle = backend.handle
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat') throw new Error('naming failed')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const id = await createStudySession({ title: 'Rust 入门', goal: '  ', rootNoteId: null })
+    assert.ok(id)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(state.studySession.root_note_id != null, true)
+    assert.equal(state.note.title, 'Rust 入门')
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'create_note') throw new Error('note boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = createStudySession({ title: '失败主题' })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '新建学习笔记失败')
+    await resolveDialog(true)
+    assert.equal(await p, null)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'create_study_session') throw new Error('study boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const existing = backend.seedNote('已有笔记')
+    const p = createStudySession({ title: '失败会话', rootNoteId: existing })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '新建学习失败')
+    await resolveDialog(true)
+    assert.equal(await p, null)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'list_study_sessions') throw new Error('sessions boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = refreshStudySessions()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '加载学习记录失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  assert.equal(await renameStudySession(1, '  '), false)
+  backend.handle = (cmd, args) => {
+    if (cmd === 'rename_study_session') throw new Error('rename study boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = renameStudySession(state.studyCurrentId || 1, '新主题')
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '重命名失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('study note opening, creation and repair error paths', async () => {
+  const parent = backend.seedNote('父')
+  const note = backend.seedNote('笔记', parent)
+  await refreshTree()
+
+  const blocked = async () => false
+  setFlusher(blocked, () => true, () => {})
+  assert.equal(await openStudyNote(note), false)
+  clearFlusher(blocked)
+
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'get_note') throw new Error('get study boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = openStudyNote(note)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '打开笔记失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  state.note = { id: 1 }
+  state.currentId = 1
+  state.backlinks = [{ id: 2 }]
+  assert.equal(await openStudyNote(999), false)
+  assert.equal(state.note, null)
+  assert.equal(state.currentId, null)
+  assert.deepEqual(state.backlinks, [])
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'backlinks') throw new Error('links boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    assert.equal(await openStudyNote(note), true)
+    assert.equal(state.currentId, note)
+    assert.deepEqual(state.backlinks, [])
+    assert.equal(state.expanded[parent], true)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  // openStudyNote refreshes the tree when the note is not yet in flat
+  state.flat = []
+  assert.equal(await openStudyNote(note), true)
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'create_note') throw new Error('new study note boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = newStudyNote(parent)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '新建笔记失败')
+    await resolveDialog(true)
+    assert.equal(await p, null)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  const created = await newStudyNote(parent)
+  assert.ok(created)
+  assert.equal(state.currentId, created)
+  assert.equal(state.expanded[parent], true)
+
+  assert.equal(await repairStudyNote(999), false)
+  state.studySession = { id: 999, title: '修复学习', root_note_id: note }
+  backend.handle = (cmd, args) => {
+    if (cmd === 'create_note') throw new Error('repair note boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = repairStudyNote(999)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '新建学习笔记失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+  backend.handle = (cmd, args) => {
+    if (cmd === 'set_study_root_note') throw new Error('link boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = repairStudyNote(999)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '关联笔记失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('study message guards, stale sessions and failure alert paths', async () => {
+  assert.equal(await sendStudyMessage('   '), false)
+  state.studyLoading = true
+  assert.equal(await sendStudyMessage('x'), false)
+  assert.equal(await startStudy(), false)
+  assert.equal(await recallStudyMessage(1), false)
+  assert.equal(await editStudyMessage(1, 'x'), false)
+  state.studyLoading = false
+  assert.equal(await sendStudyMessage('没有会话'), false)
+  assert.equal(await recallStudyMessage(1), false)
+  assert.equal(await editStudyMessage(1, 'x'), false)
+
+  const id = await createStudySession({ title: '学习', rootNoteId: null })
+  await new Promise((r) => setTimeout(r, 0))
+  assert.ok(id)
+  await sendStudyMessage('回答')
+  const lastUserId = [...state.studyMessages].reverse().find((m) => m.role === 'user').id
+  assert.equal(await recallStudyMessage(999), false)
+  assert.equal(await recallStudyMessage(state.studyMessages[0].id), false)
+  assert.equal(await editStudyMessage(lastUserId, '  '), false)
+
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'truncate_study_messages') throw new Error('truncate study boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p1 = recallStudyMessage(lastUserId)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '撤回失败')
+    await resolveDialog(true)
+    assert.equal(await p1, false)
+    const p2 = editStudyMessage(lastUserId, '修改')
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '修改失败')
+    await resolveDialog(true)
+    assert.equal(await p2, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  const blocked = async () => false
+  setFlusher(blocked, () => true, () => {})
+  assert.equal(await sendStudyMessage('被阻止'), false)
+  assert.equal(await startStudy(), false)
+  clearFlusher(blocked)
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'study_notes_context') throw new Error('ctx boom')
+    if (cmd === 'web_search') throw new Error('search boom')
+    if (cmd === 'add_study_message') throw new Error('add study boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const ok = await sendStudyMessage('会失败')
+    assert.equal(ok, true)
+    assert.ok(state.studyMessages.some((m) => m.error && m.content.includes('add study boom')))
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  // startStudy failing in AI call records an error message and returns true
+  state.studyMessages = []
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat') throw new Error('study ai boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const ok = await startStudy()
+    assert.equal(ok, true)
+    assert.ok(state.studyMessages.some((m) => m.error && m.content.includes('study ai boom')))
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  // stale message load should not overwrite newer selection
+  const id2 = await createStudySession({ title: '学习二', rootNoteId: null })
+  await new Promise((r) => setTimeout(r, 0))
+  await refreshStudySessions()
+  assert.ok(id2)
+  state.studyCurrentId = 999
+  state.studySession = null
+  state.studyMessages = [{ id: 123 }]
+  await refreshStudySessions()
+  assert.equal(state.studyCurrentId, null)
+  assert.equal(state.studySession, null)
+  assert.deepEqual(state.studyMessages, [])
+
+  backend.handle = (cmd, args) => {
+    if (cmd === 'delete_study_session') throw new Error('delete study boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = deleteStudySession(id2)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '删除学习记录失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  // select missing session, flush failure, list error, loading guard
+  assert.equal(await selectStudySession(999), false)
+  state.studyLoading = true
+  assert.equal(await selectStudySession(id2), false)
+  state.studyLoading = false
+  setFlusher(blocked, () => true, () => {})
+  assert.equal(await selectStudySession(id2), false)
+  clearFlusher(blocked)
+  backend.handle = (cmd, args) => {
+    if (cmd === 'list_study_messages') throw new Error('list study boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = selectStudySession(id2)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '加载学习记录失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('stale study selection response is ignored', async () => {
+  const id1 = await createStudySession({ title: '一', rootNoteId: null })
+  await new Promise((r) => setTimeout(r, 0))
+  const id2 = await createStudySession({ title: '二', rootNoteId: null })
+  await new Promise((r) => setTimeout(r, 0))
+  await refreshStudySessions()
+  const originalHandle = backend.handle
+  let release
+  backend.handle = (cmd, args) => {
+    if (cmd === 'list_study_messages' && args.sessionId === id1) {
+      return new Promise((resolve) => {
+        release = () => resolve(originalHandle(cmd, args))
+      })
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    const pOld = selectStudySession(id1)
+    await new Promise((r) => setTimeout(r, 0))
+    await selectStudySession(id2)
+    state.studySession = { id: id2 }
+    release()
+    assert.equal(await pOld, false)
+    assert.equal(state.studyCurrentId, id2)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('delete current study session selects the next one; study start/rename work', async () => {
+  const first = await createStudySession({ title: '一', rootNoteId: null })
+  await new Promise((r) => setTimeout(r, 0))
+  const second = await createStudySession({ title: '二', rootNoteId: null })
+  await new Promise((r) => setTimeout(r, 0))
+  await refreshStudySessions()
+  await selectStudySession(first)
+  await renameStudySession(first, '改名一')
+  assert.equal(state.studySession.title, '改名一')
+  await deleteStudySession(first)
+  assert.equal(state.studyCurrentId, second)
+  assert.equal(state.studySession.id, second)
+  assert.equal(await deleteStudySession(second), true)
+  assert.equal(state.studyCurrentId, null)
+
+  // explicit root note and no-op startStudy when messages already exist
+  const root = backend.seedNote('已有根')
+  await refreshTree()
+  const third = await createStudySession({ title: '三', goal: '目标', rootNoteId: root })
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(state.studySession.root_note_id, root)
+  assert.equal(state.currentId, root)
+  assert.equal(await startStudy(), false)
+  assert.ok(third)
+})
+
+test('graph settings watcher persists to localStorage', async () => {
+  state.graphShowParents = true
+  state.graphShowIsolated = true
+  state.graphAnimate = true
+  await nextTick()
+  lsData.delete('notable.graphSettings')
+  state.graphShowParents = false
+  state.graphShowIsolated = false
+  state.graphAnimate = false
+  await nextTick()
+  const saved = JSON.parse(lsData.get('notable.graphSettings'))
+  assert.deepEqual(saved, { showParents: false, showIsolated: false, animate: false })
+})
+
+test('init tolerates corrupted localStorage session', async () => {
+  const a = backend.seedNote('A')
+  lsData.set('notable.session', '{bad json')
+  await init()
+  assert.equal(state.currentId, a)
+})
+
+test('closeTab saves pending note, refreshGraph failure alerts and title fallback works', async () => {
+  const a = backend.seedNote('A')
+  const b = backend.seedNote('B')
+  await refreshTree()
+  await openNote(a)
+  await openNote(b)
+  let flushes = 0
+  const flusher = async () => {
+    flushes++
+    return true
+  }
+  setFlusher(flusher, () => true, () => {})
+  const p = closeTab(b)
+  await resolveDialog('save')
+  await p
+  assert.ok(flushes >= 1)
+  assert.equal(state.currentId, a)
+  assert.deepEqual(state.openTabs, [a])
+  clearFlusher(flusher)
+
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'graph_data') throw new Error('graph boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const pg = refreshGraph()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '加载关系图谱失败')
+    await resolveDialog(true)
+    assert.equal(await pg, false)
+    assert.equal(state.graphLoading, false)
+  } finally {
+    backend.handle = originalHandle
+  }
+
+  // title generation failure falls back to a truncated first question
+  const id = 901
+  backend.data.chatSessions.set(id, { id, title: '新对话', created_at: 1, updated_at: 1 })
+  backend.data.chatMessages.push({
+    id: 9010,
+    session_id: id,
+    role: 'user',
+    content: '这是一个很长的问题需要回退为截断标题来展示',
+    sources: [],
+    created_at: 1
+  })
+  await refreshChatSessions()
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat' && args.messages?.[0]?.content?.includes('生成简短标题')) {
+      throw new Error('title boom')
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    await selectChatSession(id)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.ok(state.chatSessions.find((s) => s.id === id).title.startsWith('这是一个很长的问题'))
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('AI tool preparation errors and blocked startStudy are handled', async () => {
+  const board = backend.seedBoard('B')
+  await refreshBoards()
+  const res = await runAssistantTool(
+    'rename_board',
+    { board_id: board, name: '新名' },
+    true,
+    'list_boards'
+  )
+  assert.equal(res.confirm, undefined)
+  assert.ok(res.toolMessages[0].error.includes('execute boom'))
+
+  const id = await createStudySession({ title: '启动失败', rootNoteId: null })
+  await new Promise((r) => setTimeout(r, 0))
+  await refreshStudySessions()
+  state.studyMessages = []
+  const blocked = async () => false
+  setFlusher(blocked, () => true, () => {})
+  assert.equal(await startStudy(), false)
+  assert.equal(state.studyLoading, false)
+  clearFlusher(blocked)
+  assert.ok(id)
+})
+
+test('persistNote preserves embedded HTML content', async () => {
+  const id = backend.seedNote('HTML 笔记', null, { content: '' })
+  await refreshTree()
+  await openNote(id)
+  const html =
+    '<div style="color:red">标题</div>\n\n<span class="tag">内容</span>\n\n<iframe src="https://player.bilibili.com/player.html?bvid=BV1xx"></iframe>\n'
+  const saved = await persistNote({ id, title: 'HTML 笔记', content: html })
+  assert.equal(saved, html)
+  assert.equal(backend.data.notes.get(id).content, html)
+  await openNote(id)
+  const note = backend.handle('get_note', { id })
+  assert.equal(note.content, html)
+})
+
+test('openNote and refreshTree keep backlinks in sync and never leak previous note links', async () => {
+  const target = backend.seedNote('目标')
+  const source = backend.seedNote('来源', null, { content: `[目标](note:${target})` })
+  await refreshTree()
+  await openNote(target)
+  assert.deepEqual(
+    state.backlinks.map((n) => n.id),
+    [source]
+  )
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'backlinks') throw new Error('links boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    await openNote(source)
+    assert.deepEqual(state.backlinks, [])
+  } finally {
+    backend.handle = originalHandle
+  }
+  await openNote(target)
+  assert.deepEqual(
+    state.backlinks.map((n) => n.id),
+    [source]
+  )
+  backend.handle('delete_note', { id: source })
+  await refreshTree()
+  assert.equal(state.currentId, target)
+  assert.deepEqual(state.backlinks, [])
+})
+
+test('removeBoardSelection ignores stale ids before calling delete commands', async () => {
+  const b1 = backend.seedBoard('B1')
+  const b2 = backend.seedBoard('B2')
+  const colA = backend.seedColumn(b1, 'A')
+  const colB = backend.seedColumn(b1, 'B')
+  const colC = backend.seedColumn(b2, 'C')
+  const colD = backend.seedColumn(b2, 'D')
+  const n1 = backend.seedNote('N1')
+  const n2 = backend.seedNote('N2')
+  const n3 = backend.seedNote('N3')
+  const n4 = backend.seedNote('N4')
+  backend.seedCard(colA, n1)
+  backend.seedCard(colB, n2)
+  const c3 = backend.seedCard(colC, n3)
+  const c4 = backend.seedCard(colD, n4)
+  await refreshBoards()
+  invokeLog.length = 0
+  const ok = await removeBoardSelection(
+    [b1, 999],
+    [colB, colC, 998],
+    [c3, c4, 997]
+  )
+  assert.equal(ok, true)
+  assert.deepEqual(
+    callsOf('delete_board').map((c) => c.args.id),
+    [b1]
+  )
+  assert.deepEqual(
+    callsOf('delete_column').map((c) => c.args.id),
+    [colC]
+  )
+  assert.deepEqual(
+    callsOf('delete_card').map((c) => c.args.id),
+    [c4]
+  )
+  assert.ok(!backend.data.boards.has(b1))
+  assert.ok(backend.data.boards.has(b2))
+  assert.ok(backend.data.columns.has(colD))
+  assert.ok(backend.data.notes.get(n4) && !backend.data.notes.get(n4).deleted)
+})
+
+test('refreshGraph ignores stale responses', async () => {
+  const originalHandle = backend.handle
+  let releaseOld
+  let call = 0
+  backend.handle = (cmd, args) => {
+    if (cmd === 'graph_data') {
+      call++
+      if (call === 1) {
+        return new Promise((resolve) => {
+          releaseOld = () => resolve({ nodes: [{ id: 1, title: '旧' }], links: [] })
+        })
+      }
+      return originalHandle(cmd, args)
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p1 = refreshGraph()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(state.graphLoading, true)
+    backend.seedNote('新')
+    assert.equal(await refreshGraph(), true)
+    assert.equal(state.graphLoading, false)
+    releaseOld()
+    assert.equal(await p1, false)
+    assert.equal(state.graphNodes.length, 1)
+    assert.equal(state.graphNodes[0].title, '新')
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('openStudyNote ignores stale note loads from earlier selections', async () => {
+  const root1 = backend.seedNote('根一')
+  const root2 = backend.seedNote('根二')
+  await refreshTree()
+  const originalHandle = backend.handle
+  let releaseFirst
+  backend.handle = (cmd, args) => {
+    if (cmd === 'get_note' && args.id === root1) {
+      return new Promise((resolve) => {
+        releaseFirst = () => resolve(originalHandle(cmd, args))
+      })
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p1 = openStudyNote(root1)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(await openStudyNote(root2), true)
+    releaseFirst()
+    assert.equal(await p1, false)
+    assert.equal(state.currentId, root2)
+    assert.equal(state.note.id, root2)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('init ignores non-object saved sessions and malformed tabs', async () => {
+  const a = backend.seedNote('A')
+  lsData.set('notable.session', JSON.stringify([1, 2]))
+  await init()
+  assert.equal(state.currentId, a)
+  resetStore()
+  lsData.set('notable.session', JSON.stringify({ tabs: 'oops', currentId: 5 }))
+  await init()
+  assert.equal(state.currentId, null)
+  assert.deepEqual(state.openTabs, [])
+})
+
+test('new note creation aborts before touching backend when pending save fails', async () => {
+  const a = backend.seedNote('A')
+  await refreshTree()
+  await openNote(a)
+  const blocked = async () => false
+  setFlusher(blocked, () => true, () => {})
+  assert.equal(await newNote(null), null)
+  assert.equal(await newStudyNote(a), null)
+  assert.equal(await createBoardNote(1), null)
+  assert.equal(await createStudySession({ title: '主题' }), null)
+  assert.equal(await repairStudyNote(1), false)
+  assert.equal(backend.data.notes.size, 1)
+  assert.equal(callsOf('create_note').length, 0)
+  assert.equal(callsOf('create_board_note').length, 0)
+  assert.equal(callsOf('create_study_session').length, 0)
+  clearFlusher(blocked)
+})
+
+test('closeTab clears current note when the next tab fails to load', async () => {
+  const a = backend.seedNote('A')
+  const b = backend.seedNote('B')
+  await refreshTree()
+  await openNote(a)
+  await openNote(b)
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'get_note' && args.id === a) throw new Error('open boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = closeTab(b)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '打开笔记失败')
+    await resolveDialog(true)
+    await p
+    assert.equal(state.currentId, null)
+    assert.equal(state.note, null)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('refreshBoards drops selected cards that no longer exist on current board', async () => {
+  const b1 = backend.seedBoard('B1')
+  const c1 = backend.seedColumn(b1, 'C1')
+  const n1 = backend.seedNote('N1')
+  const card = backend.seedCard(c1, n1)
+  const b2 = backend.seedBoard('B2')
+  const c2 = backend.seedColumn(b2, 'C2')
+  const n2 = backend.seedNote('N2')
+  backend.seedCard(c2, n2)
+  await refreshBoards()
+  state.boardId = b1
+  await loadBoard(b1)
+  state.boardBatchMode = true
+  state.selectedCardIds = [card]
+  backend.data.cards.delete(card)
+  await refreshBoards()
+  assert.deepEqual(state.selectedCardIds, [])
+})
+
+test('selectChatSession restores previous conversation when loading fails', async () => {
+  const id1 = await newChatSession()
+  await sendChatMessage('第一段')
+  await new Promise((r) => setTimeout(r, 0))
+  const id2 = await newChatSession()
+  assert.equal(state.chatCurrentId, id2)
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'list_chat_messages' && args.sessionId === id1) throw new Error('load boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const prevMessages = state.chatMessages
+    const p = selectChatSession(id1)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.title, '加载对话失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+    assert.equal(state.chatCurrentId, id2)
+    assert.equal(state.chatMessages, prevMessages)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('refreshTree backlinks failure clears stale backlinks', async () => {
+  const a = backend.seedNote('A')
+  await refreshTree()
+  await openNote(a)
+  state.backlinks = [{ id: 99, title: '旧' }]
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'backlinks') throw new Error('links boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    await refreshTree()
+    assert.deepEqual(state.backlinks, [])
+  } finally {
+    backend.handle = originalHandle
+  }
+})

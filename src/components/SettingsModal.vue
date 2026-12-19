@@ -11,10 +11,12 @@ const apiKey = ref('')
 const saving = ref(false)
 const error = ref('')
 const onKey = (e) => {
+  if (e.defaultPrevented || saving.value) return
   if (e.key === 'Escape') emit('close')
 }
 
 onMounted(async () => {
+  window.addEventListener('keydown', onKey)
   try {
     state.aiConfig = await api.getAiConfig()
     baseUrl.value = state.aiConfig.base_url
@@ -22,7 +24,6 @@ onMounted(async () => {
   } catch (e) {
     error.value = String(e)
   }
-  window.addEventListener('keydown', onKey)
 })
 
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
@@ -71,7 +72,7 @@ async function openDataDir() {
 </script>
 
 <template>
-  <div class="modal-mask" @click.self="emit('close')">
+  <div class="modal-mask" @click.self="!saving && emit('close')">
     <div
       class="modal settings-modal"
       role="dialog"
@@ -130,7 +131,7 @@ async function openDataDir() {
       </div>
       <p v-if="error" class="settings-error">{{ error }}</p>
       <div class="modal-actions settings-actions">
-        <button class="ghost" @click="emit('close')">取消</button>
+        <button class="ghost" :disabled="saving" @click="!saving && emit('close')">取消</button>
         <button class="primary" :disabled="saving" @click="save">
           <Icon name="check" :size="14" /> 保存
         </button>

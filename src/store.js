@@ -82,6 +82,7 @@ let openSeq = 0
 let boardSeq = 0
 let chatSeq = 0
 let studySeq = 0
+let graphSeq = 0
 
 const findNote = (id) => state.flat.find((n) => n.id === id)
 const noteExists = (id) => state.flat.some((n) => n.id === id)
@@ -148,6 +149,17 @@ export async function refreshTree() {
     state.currentId = null
     if (state.view === 'boards') state.mode = 'boards'
   }
+  if (state.currentId) {
+    const id = state.currentId
+    try {
+      const backlinks = await api.backlinks(id)
+      if (state.currentId === id) state.backlinks = backlinks
+    } catch {
+      if (state.currentId === id) state.backlinks = []
+    }
+  } else {
+    state.backlinks = []
+  }
   return true
 }
 
@@ -164,6 +176,8 @@ export async function refreshBoards() {
   if (state.boardId && !state.boards.some((b) => b.id === state.boardId)) state.boardId = null
   if (!state.boardId && state.boards.length) state.boardId = state.boards[0].id
   state.boardData = state.boardId ? state.boardDetails[state.boardId] || null : null
+  const currentCardIds = new Set((state.boardData?.cards || []).map((c) => c.id))
+  state.selectedCardIds = state.selectedCardIds.filter((id) => currentCardIds.has(id))
   const vals = Object.values(state.boardDetails)
   const boardIds = new Set(state.boards.map((b) => b.id))
   const columnIds = new Set(vals.flatMap((d) => d.columns.map((c) => c.id)))
@@ -218,24 +232,30 @@ export async function openNote(id, keepView = false) {
     if (state.currentId === id) {
       state.note = null
       state.currentId = null
+      state.backlinks = []
     }
     return
   }
   state.note = note
   state.currentId = id
+  state.backlinks = []
   state.mode = 'notes'
   if (!keepView) state.view = 'notes'
   if (!state.openTabs.includes(id)) state.openTabs.push(id)
   // 展开所有祖先，保证侧栏能看到当前笔记
   let p = note.parent_id
-  while (p != null) {
+  const seen = new Set([id])
+  while (p != null && !seen.has(p)) {
+    seen.add(p)
     state.expanded[p] = true
     p = findNote(p)?.parent_id ?? null
   }
   try {
     const backlinks = await api.backlinks(id)
     if (seq === openSeq) state.backlinks = backlinks
-  } catch {}
+  } catch {
+    if (seq === openSeq) state.backlinks = []
+  }
 }
 
 export async function closeTab(id) {
@@ -252,15 +272,24 @@ export async function closeTab(id) {
   const next = state.openTabs[idx] ?? state.openTabs[idx - 1]
   if (next != null) {
     await openNote(next, true)
+    if (state.currentId === id) {
+      openSeq++
+      state.note = null
+      state.currentId = null
+      state.backlinks = []
+      if (state.view === 'boards') state.mode = 'boards'
+    }
   } else {
     openSeq++
     state.note = null
     state.currentId = null
+    state.backlinks = []
     if (state.view === 'boards') state.mode = 'boards'
   }
 }
 
 export async function newNote(parentId = null) {
+  if (!(await flushPending())) return null
   let id
   try {
     id = await api.createNote(parentId, '未命名笔记', '')
@@ -275,7 +304,8 @@ export async function newNote(parentId = null) {
 }
 
 export async function persistNote(p) {
-  const content = p.content && !p.content.endsWith('\n') ? `${p.content}\n` : p.content
+  const raw = typeof p.content === 'string' ? p.content : ''
+  const content = raw && !raw.endsWith('\n') ? `${raw}\n` : raw
   await api.updateNote(p.id, p.title, content)
   const meta = findNote(p.id)
   if (meta && meta.title !== p.title) {
@@ -316,10 +346,6 @@ export async function removeNote(id) {
     state.currentId = null
   }
   await refreshTree()
-  if (state.currentId && !noteExists(state.currentId)) {
-    state.note = null
-    state.currentId = null
-  }
   return true
 }
 
@@ -348,6 +374,7 @@ async function deleteNotesOfCards(cards) {
 }
 
 export async function createBoardNote(columnId) {
+  if (!(await flushPending())) return null
   let id
   try {
     id = await api.createBoardNote(columnId)
@@ -382,6 +409,7 @@ export async function removeBoardColumn(id) {
     await api.deleteColumn(id)
   } catch (e) {
     await alertDialog({ title: '删除列失败', message: String(e) })
+    await refreshBoards()
     await refreshTree()
     return
   }
@@ -431,6 +459,7 @@ export async function deleteBoardContents(boardId) {
     return true
   } catch (e) {
     await alertDialog({ title: '删除看板失败', message: String(e) })
+    await refreshBoards()
     await refreshTree()
     return false
   }
@@ -478,24 +507,25 @@ export function toggleSidebarSelected(kind, id) {
 }
 
 export async function removeBoardSelection(boardIds, columnIds, cardIds) {
-  const boardSet = new Set(boardIds)
-  const columnSet = new Set(columnIds)
+  const boardSet = new Set(boardIds.filter((id) => state.boards.some((b) => b.id === id)))
   const columnBoard = new Map()
   const cardColumn = new Map()
   for (const data of Object.values(state.boardDetails)) {
     for (const col of data.columns) columnBoard.set(col.id, col.board_id)
     for (const card of data.cards) cardColumn.set(card.id, card.column_id)
   }
+  const columnSet = new Set(columnIds.filter((id) => columnBoard.has(id)))
   const notesCards = []
-  for (const id of boardIds) notesCards.push(...(state.boardDetails[id]?.cards || []))
-  const topColumns = []
-  for (const id of columnIds) {
+  for (const id of boardSet) notesCards.push(...(state.boardDetails[id]?.cards || []))
+  const topColumns = columnIds.filter(
+    (id) => columnSet.has(id) && !boardSet.has(columnBoard.get(id))
+  )
+  for (const id of topColumns) {
     const boardId = columnBoard.get(id)
-    if (boardSet.has(boardId)) continue
-    topColumns.push(id)
-    notesCards.push(...(state.boardDetails[boardId]?.cards.filter((c) => c.column_id === id) || []))
+    notesCards.push(...(state.boardDetails[boardId]?.cards || []).filter((c) => c.column_id === id))
   }
   const topCards = cardIds.filter((id) => {
+    if (!cardColumn.has(id)) return false
     const columnId = cardColumn.get(id)
     return !columnSet.has(columnId) && !boardSet.has(columnBoard.get(columnId))
   })
@@ -503,9 +533,10 @@ export async function removeBoardSelection(boardIds, columnIds, cardIds) {
     if (!(await deleteNotesOfCards(notesCards))) return false
     for (const id of topCards) await api.deleteCard(id)
     for (const id of topColumns) await api.deleteColumn(id)
-    for (const id of boardIds) await api.deleteBoard(id)
+    for (const id of boardSet) await api.deleteBoard(id)
   } catch (e) {
     await alertDialog({ title: '移除失败', message: String(e) })
+    await refreshBoards()
     await refreshTree()
     return false
   }
@@ -559,9 +590,11 @@ export async function emptyTrash() {
 }
 
 export async function refreshGraph() {
+  const seq = ++graphSeq
   state.graphLoading = true
   try {
     const data = await api.graphData()
+    if (seq !== graphSeq) return false
     state.graphNodes = data?.nodes || []
     state.graphLinks = data?.links || []
     if (
@@ -573,10 +606,10 @@ export async function refreshGraph() {
     state.graphLoaded = true
     return true
   } catch (e) {
-    await alertDialog({ title: '加载关系图谱失败', message: String(e) })
+    if (seq === graphSeq) await alertDialog({ title: '加载关系图谱失败', message: String(e) })
     return false
   } finally {
-    state.graphLoading = false
+    if (seq === graphSeq) state.graphLoading = false
   }
 }
 
@@ -652,6 +685,8 @@ async function nameChatSession(sessionId, seedText, force = false) {
 export async function selectChatSession(id) {
   if (state.chatLoading) return false
   const seq = ++chatSeq
+  const prevId = state.chatCurrentId
+  const prevMessages = state.chatMessages
   state.chatCurrentId = id
   state.chatMessages = []
   try {
@@ -669,7 +704,11 @@ export async function selectChatSession(id) {
       }
     }
   } catch (e) {
-    if (seq === chatSeq) await alertDialog({ title: '加载对话失败', message: String(e) })
+    if (seq === chatSeq) {
+      state.chatCurrentId = prevId
+      state.chatMessages = prevMessages
+      await alertDialog({ title: '加载对话失败', message: String(e) })
+    }
     return false
   }
   return true
@@ -1122,6 +1161,7 @@ async function prepareMutation(name, args) {
           state.note.title = note.title
           state.note.content = saved
         }
+        await refreshTree()
         return { ok: true, note_id: noteId, title: noteTitle }
       }
     }
@@ -1129,14 +1169,16 @@ async function prepareMutation(name, args) {
   if (name === 'overwrite_note') {
     const noteId = Number(args.note_id)
     if (!Number.isInteger(noteId)) return { error: 'note_id 必须是整数' }
-    if (args.content === undefined && args.title === undefined) {
+    const hasTitle = args.title != null
+    const hasContent = args.content != null
+    if (!hasTitle && !hasContent) {
       return { error: 'content 和 title 至少提供一个' }
     }
     const note = await api.getNote(noteId)
     if (!note) return { error: '笔记不存在或在回收站中' }
-    const newTitle = args.title !== undefined ? String(args.title).trim() : note.title
-    const newContent = args.content !== undefined ? String(args.content) : note.content
-    if (args.content !== undefined && hasInvalidImageMarkdown(newContent)) {
+    const newTitle = hasTitle ? String(args.title).trim() : note.title
+    const newContent = hasContent ? String(args.content) : note.content
+    if (hasContent && hasInvalidImageMarkdown(newContent)) {
       return {
         error:
           '新内容包含空白或占位图片链接；请先调用 image_search 获取真实图片 URL，再用 ![说明](URL) 写入，不能留空占位符。'
@@ -1155,6 +1197,7 @@ async function prepareMutation(name, args) {
           state.note.title = newTitle
           state.note.content = saved
         }
+        await refreshTree()
         return { ok: true, note_id: noteId, title: newTitle || '未命名笔记' }
       }
     }
@@ -1182,7 +1225,10 @@ async function prepareMutation(name, args) {
         card = found
         fromColumn = colMap.get(found.column_id) || null
         toColumn = colMap.get(columnId) || null
-        if (beforeId != null) beforeCard = data.cards.find((c) => c.id === beforeId) || null
+        if (beforeId != null && beforeId !== cardId) {
+          beforeCard =
+            data.cards.find((c) => c.id === beforeId && c.column_id === columnId) || null
+        }
         break
       }
     }
@@ -1246,7 +1292,6 @@ function mutationDoneText(name, result) {
 async function executeToolCall(call, toolSources, toolState) {
   const args = parseToolArgs(call.arguments)
   if (!args) return toolResult({ error: '工具参数不是有效的 JSON 对象' })
-  if (call.name === 'image_search') toolState.imageSearched = true
   if (MUTATING_TOOLS.has(call.name)) {
     let prepared
     try {
@@ -1272,9 +1317,9 @@ async function executeToolCall(call, toolSources, toolState) {
         result.note_id != null
       ) {
         toolState.noteSaved = true
-        if (!toolSources.some((s) => s.id === result.note_id)) {
-          toolSources.push({ id: result.note_id, title: result.title || '未命名笔记' })
-        }
+        const existing = toolSources.find((s) => s.id === result.note_id)
+        if (existing) existing.title = result.title || existing.title || '未命名笔记'
+        else toolSources.push({ id: result.note_id, title: result.title || '未命名笔记' })
       }
       return toolResult(result)
     } catch (e) {
@@ -1288,6 +1333,7 @@ async function executeToolCall(call, toolSources, toolState) {
   try {
     const result = await runReadTool(call.name, args, toolSources)
     if (result == null) return toolResult({ error: `未知工具：${call.name}` })
+    if (call.name === 'image_search' && !result.error) toolState.imageSearched = true
     return toolResult(result)
   } catch (e) {
     return toolResult({ error: String(e) })
@@ -1495,37 +1541,47 @@ export async function refreshStudySessions() {
 
 export async function openStudyNote(id) {
   if (!(await flushPending())) return false
+  const seq = ++openSeq
   let note
   try {
     note = await api.getNote(id)
   } catch (e) {
-    await alertDialog({ title: '打开笔记失败', message: String(e) })
+    if (seq === openSeq) await alertDialog({ title: '打开笔记失败', message: String(e) })
     return false
   }
+  if (seq !== openSeq) return false
   if (!note) {
     state.note = null
     state.currentId = null
     state.backlinks = []
     return false
   }
-  if (!findNote(id)) await refreshTree()
+  if (!findNote(id)) {
+    await refreshTree()
+    if (seq !== openSeq) return false
+  }
   state.note = note
   state.currentId = id
+  state.backlinks = []
   if (!state.openTabs.includes(id)) state.openTabs.push(id)
   let p = note.parent_id
-  while (p != null) {
+  const seen = new Set([id])
+  while (p != null && !seen.has(p)) {
+    seen.add(p)
     state.expanded[p] = true
     p = findNote(p)?.parent_id ?? null
   }
   try {
-    state.backlinks = await api.backlinks(id)
+    const backlinks = await api.backlinks(id)
+    if (seq === openSeq) state.backlinks = backlinks
   } catch {
-    state.backlinks = []
+    if (seq === openSeq) state.backlinks = []
   }
   return true
 }
 
 export async function newStudyNote(parentId = null) {
+  if (!(await flushPending())) return null
   let id
   try {
     id = await api.createNote(parentId, '未命名笔记', '')
@@ -1554,7 +1610,7 @@ export async function selectStudySession(id) {
   }
   if (seq !== studySeq) return false
   state.studyCurrentId = id
-  state.studySession = session
+  state.studySession = state.studySessions.find((s) => s.id === id) || session
   state.studyMessages = msgs
   await openStudyNote(session.root_note_id)
   return true
@@ -1582,6 +1638,7 @@ export async function createStudySession({ title, goal = '', rootNoteId = null }
   const trimmed = (title || '').trim()
   const trimmedGoal = (goal || '').trim()
   if (!trimmed) return null
+  if (!(await flushPending())) return null
   let rootId = rootNoteId
   if (rootId == null) {
     const noteTitle = await generateStudyNoteTitle(trimmed, trimmedGoal)
@@ -1643,6 +1700,7 @@ export async function deleteStudySession(id) {
 export async function repairStudyNote(sessionId) {
   const session = state.studySessions.find((s) => s.id === sessionId) || state.studySession
   if (!session) return false
+  if (!(await flushPending())) return false
   let noteId
   try {
     noteId = await api.createNote(null, session.title || '学习笔记', '')
@@ -1839,8 +1897,9 @@ export async function init() {
   try {
     saved = JSON.parse(localStorage.getItem('notable.session') || 'null')
   } catch {}
-  if (saved) {
-    const tabs = (saved.tabs || []).filter(noteExists)
+  if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+    const savedTabs = Array.isArray(saved.tabs) ? saved.tabs : []
+    const tabs = savedTabs.filter(noteExists)
     state.openTabs = tabs
     const target =
       saved.currentId && tabs.includes(saved.currentId) ? saved.currentId : tabs[tabs.length - 1]
@@ -1849,7 +1908,7 @@ export async function init() {
       return
     }
     // 之前有标签但都被删了，退回最近一篇；之前就是零标签则保持空会话。
-    if (saved.tabs?.length && state.flat.length) await openNote(state.flat[0].id)
+    if (savedTabs.length && state.flat.length) await openNote(state.flat[0].id)
     return
   }
   if (state.flat.length) await openNote(state.flat[0].id)

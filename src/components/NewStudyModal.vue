@@ -17,6 +17,7 @@ const noteOptions = computed(() =>
 )
 
 const onKey = (e) => {
+  if (e.defaultPrevented) return
   if (e.key === 'Escape' && !creating.value) emit('close')
 }
 onMounted(() => {
@@ -29,14 +30,17 @@ async function submit() {
   const t = title.value.trim()
   if (!t || creating.value || state.studyLoading) return
   creating.value = true
-  const rootNoteId = rootChoice.value === 'new' ? null : Number(rootChoice.value)
-  const id = await createStudySession({
-    title: t,
-    goal: goal.value.trim(),
-    rootNoteId
-  })
-  creating.value = false
-  if (id != null) emit('close')
+  try {
+    const rootNoteId = rootChoice.value === 'new' ? null : Number(rootChoice.value)
+    const id = await createStudySession({
+      title: t,
+      goal: goal.value.trim(),
+      rootNoteId
+    })
+    if (id != null) emit('close')
+  } finally {
+    creating.value = false
+  }
 }
 </script>
 

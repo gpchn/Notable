@@ -7,7 +7,7 @@
 - `bun install`
 - `bun run tauri dev`
 - `bun run build`
-- `bun run test`（`node --test`，纯函数测试，文件为 `src/**/*.test.mjs`）
+- `bun run test`（`node --test`，纯函数/状态测试，文件为 `src/**/*.test.mjs`；覆盖率可用 `node --test --experimental-test-coverage`）
 - `bun run test src/lib/terms.test.mjs`（单个前端测试文件）
 - `cd src-tauri && cargo test`（可加测试名过滤：`cargo test <name>`）
 - `bun run tauri build`
@@ -21,7 +21,7 @@
 - Rust：`src-tauri/src/db.rs`（schema/查询/迁移）、`src-tauri/src/lib.rs`（commands/窗口/AI）。普通 DB command 用 `lib.rs` 的 `cmd!` 宏加锁/转错；新增 command 要同时加入 `generate_handler!` 和 `src/lib/api.js`。
 - 前端辅助模块：`src/lib/api.js`（invoke 封装）、`saveBridge.js`（`NoteEditor.vue` 注册 flush/pending/discard，`App.vue`/`store.js` 检查与触发）、`dialog.js`、`terms.js`、`snippet.js`、`selection.js`、`ai.js`。Rust 测试在 `src-tauri/src/db_tests.rs`（由 `db.rs` 引入）和 `lib.rs` 内联模块。
 - 数据库：应用数据目录的 `notable.db`，WAL 模式。
-- 编辑器：Vditor 4 IR；工具栏隐藏，格式按钮通过 `vditor.vditor.toolbar.elements[...]` 触发。笔记允许内嵌 HTML（Vditor `preview.markdown.sanitize: false`）；加载/追加笔记内容前用 `src/lib/noteHtml.js` 的 `sanitizeNoteHtml` 清理 `<script/style/iframe/object/embed>`、`on*` 事件属性和 `javascript:` URL，但保留 fenced/inline code 内容原样。笔记“修改/撤回”和 AI 消息操作按钮统一使用 `icon-btn msg-action`（32px 透明图标按钮）。
+- 编辑器：Vditor 4 IR；工具栏隐藏，格式按钮通过 `vditor.vditor.toolbar.elements[...]` 触发。笔记允许内嵌 HTML（Vditor `preview.markdown.sanitize: false`），包括 `<iframe>` 等嵌入（CSP `frame-src` / `object-src` 放行 http/https/data/blob）；不要清洗、改写用户笔记内容。笔记“修改/撤回”和 AI 消息操作按钮统一使用 `icon-btn msg-action`（32px 透明图标按钮）。
 - Vditor 运行时资源在 `public/vditor/dist`，配置 `cdn: '/vditor'`；不要改成 CDN，也不要删除该目录（否则离线编辑器无法启动）。
 - 窗口：`decorations: false` 无原生标题栏；窗口按钮悬浮右上角；`dragDropEnabled: false` 用于启用 HTML5 拖拽；拖动区依赖 `data-tauri-drag-region`（标签栏、侧栏标题栏、看板顶栏的空白处）；F11 通过 `setFullscreen` 切换全屏，capabilities 需保留 `allow-set-fullscreen` / `allow-is-fullscreen`。
 - 单实例：`tauri-plugin-single-instance` 在 `run()` 里注册，再次启动聚焦已有窗口。

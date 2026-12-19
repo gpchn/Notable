@@ -5,8 +5,11 @@ export function topLevelIds(flat, ids) {
   const selected = new Set(ids)
   return ids.filter((id) => {
     let parent = parents.get(id)
+    const seen = new Set([id])
     while (parent != null) {
+      if (seen.has(parent)) break
       if (selected.has(parent)) return false
+      seen.add(parent)
       parent = parents.get(parent)
     }
     return true

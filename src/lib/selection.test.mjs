@@ -34,3 +34,14 @@ test('preserves input order and treats missing parents/ids as roots', () => {
 test('handles empty selection', () => {
   assert.deepEqual(topLevelIds(flat, []), [])
 })
+
+test('topLevelIds does not hang on cyclic parent data', () => {
+  const flat = [
+    { id: 1, parent_id: 2 },
+    { id: 2, parent_id: 1 },
+    { id: 3, parent_id: 3 }
+  ]
+  assert.deepEqual(topLevelIds(flat, [1]), [1])
+  assert.deepEqual(topLevelIds(flat, [3]), [3])
+  assert.deepEqual(topLevelIds(flat, [1, 2, 3]), [3])
+})

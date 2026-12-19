@@ -19,6 +19,7 @@ const editorRef = ref(null)
 const splitEl = ref(null)
 const notesEl = ref(null)
 const notice = ref('')
+const repairing = ref(false)
 let noticeTimer = null
 let dragStartX = 0
 let dragStartWidth = 0
@@ -54,7 +55,7 @@ const scrollBottom = () =>
   nextTick(() => {
     if (chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight
   })
-watch(() => [state.studyMessages.length, state.studyLoading], scrollBottom)
+watch(() => [state.studyMessages.length, state.studyLoading, state.studyCurrentId], scrollBottom)
 
 function onSend() {
   const text = q.value.trim()
@@ -74,6 +75,16 @@ function onAskEnter(e) {
 function onStart() {
   if (state.studyLoading) return
   startStudy()
+}
+
+async function onRepair() {
+  if (repairing.value || !state.studySession) return
+  repairing.value = true
+  try {
+    await repairStudyNote(state.studySession.id)
+  } finally {
+    repairing.value = false
+  }
 }
 
 function appendToNote(content) {
@@ -121,7 +132,9 @@ function stopDrag() {
   document.body.style.cursor = ''
   document.body.style.userSelect = ''
   if (noteWidth.value != null) {
-    localStorage.setItem('notable.studyNoteWidth', String(Math.round(noteWidth.value)))
+    try {
+      localStorage.setItem('notable.studyNoteWidth', String(Math.round(noteWidth.value)))
+    } catch {}
   }
 }
 
@@ -205,7 +218,7 @@ onBeforeUnmount(() => {
         <div v-else class="study-note-empty">
           <div class="empty-icon"><Icon name="book-open" :size="24" /></div>
           <p>关联的学习笔记不存在或已删除</p>
-          <button class="primary" @click="repairStudyNote(state.studySession.id)">
+          <button class="primary" :disabled="repairing" @click="onRepair">
             新建学习笔记
           </button>
         </div>

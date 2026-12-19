@@ -506,15 +506,18 @@ fn save_api_key(key: String) -> Result<(), String> {
     Ok(())
 }
 
+fn is_allowed_external_url(url: &str) -> bool {
+    let lower = url.trim().to_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 #[tauri::command]
 fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
-    let url = url.trim();
-    let lower = url.to_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+    if !is_allowed_external_url(&url) {
         return Err("只支持 http/https 链接".into());
     }
     app.opener()
-        .open_url(url.to_string(), None::<&str>)
+        .open_url(url.trim().to_string(), None::<&str>)
         .map_err(|e| e.to_string())
 }
 
@@ -574,13 +577,7 @@ async fn ai_chat(state: State<'_, AppState>, messages: Vec<ChatMessage>) -> Resu
         .ok_or_else(|| "AI 返回格式异常".to_string())
 }
 
-#[tauri::command]
-async fn ai_chat_tools(
-    state: State<'_, AppState>,
-    messages: Vec<ChatMessage>,
-    tools: Option<serde_json::Value>,
-) -> Result<AiToolResponse, String> {
-    let v = chat_completion(&state, messages, tools).await?;
+fn parse_tool_response(v: &serde_json::Value) -> Result<AiToolResponse, String> {
     let message = &v["choices"][0]["message"];
     if !message.is_object() {
         return Err("AI 返回格式异常".to_string());
@@ -597,10 +594,14 @@ async fn ai_chat_tools(
                 .as_str()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("call_{i}"));
-            let arguments = item["function"]["arguments"]
-                .as_str()
-                .unwrap_or("{}")
-                .to_string();
+            let raw_args = &item["function"]["arguments"];
+            let arguments = if let Some(s) = raw_args.as_str() {
+                s.to_string()
+            } else if raw_args.is_object() {
+                raw_args.to_string()
+            } else {
+                "{}".to_string()
+            };
             tool_calls.push(AiToolCall {
                 id,
                 name,
@@ -612,6 +613,16 @@ async fn ai_chat_tools(
         content,
         tool_calls,
     })
+}
+
+#[tauri::command]
+async fn ai_chat_tools(
+    state: State<'_, AppState>,
+    messages: Vec<ChatMessage>,
+    tools: Option<serde_json::Value>,
+) -> Result<AiToolResponse, String> {
+    let v = chat_completion(&state, messages, tools).await?;
+    parse_tool_response(&v)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -795,5 +806,147 @@ mod tests {
         let html = "<html><head><title>t</title></head><body><style>x{}</style><script>bad()</script><h1>标题</h1><p>Hello &amp; 世界</p></body></html>";
         assert_eq!(html_to_text(html), "标题 Hello & 世界");
         assert_eq!(html_to_text("<header>保留</header>"), "保留");
+    }
+
+    #[test]
+    fn decode_entities_handles_named_numeric_unknown_and_incomplete() {
+        assert_eq!(
+            decode_entities("&lt;a&gt; &amp; &quot;b&quot; &apos;c&apos; &nbsp;"),
+            "<a> & \"b\" 'c'  "
+        );
+        assert_eq!(decode_entities("&#65;&#x42;&#X43;"), "ABC");
+        assert_eq!(decode_entities("&#xZZ;&#999999999;&unknown;"), "&#xZZ;&#999999999;&unknown;");
+        assert_eq!(decode_entities("unterminated &amp"), "unterminated &amp");
+        assert_eq!(decode_entities("中文&#x4E2D;文"), "中文中文");
+        assert_eq!(decode_entities(""), "");
+    }
+
+    #[test]
+    fn truncate_chars_respects_char_boundaries() {
+        assert_eq!(truncate_chars("abc", 3), "abc");
+        assert_eq!(truncate_chars("abcd", 3), "abc…");
+        assert_eq!(truncate_chars("你好世界", 2), "你好…");
+        assert_eq!(truncate_chars("", 4), "");
+        assert_eq!(truncate_chars("abc", 0), "…");
+    }
+
+    #[test]
+    fn clean_text_and_strip_tag_blocks_edge_cases() {
+        assert_eq!(clean_text("<p>Hello <b>World</b></p>"), "Hello World");
+        assert_eq!(clean_text("  a   b  &amp;  c "), "a b & c");
+        assert_eq!(clean_text("open<tag never closed"), "open");
+        let nested = "<script>a<script>b</script>ok".to_string();
+        let stripped = strip_tag_blocks(nested, "script");
+        assert_eq!(stripped.trim(), "ok");
+        let unclosed = "<style>hidden".to_string();
+        assert_eq!(strip_tag_blocks(unclosed, "style"), "");
+    }
+
+    #[test]
+    fn html_to_text_strips_noscript_svg_and_decodes_entities() {
+        let html = "<header>保</header><noscript>no</noscript><svg><text>vec</text></svg><p>A &lt; B</p>";
+        assert_eq!(html_to_text(html), "保 A < B");
+    }
+
+    #[test]
+    fn extract_xml_tag_handles_cdata_missing_and_whitespace() {
+        assert_eq!(extract_xml_tag("<item><title><![CDATA[hello]]></title></item>", "title").as_deref(), Some("hello"));
+        assert_eq!(extract_xml_tag("<item><title> t </title></item>", "title").as_deref(), Some("t"));
+        assert_eq!(extract_xml_tag("<item><title>unclosed</title></item>", "link"), None);
+        assert_eq!(extract_xml_tag("<item><title>no close", "title"), None);
+    }
+
+    #[test]
+    fn parse_bing_rss_filters_links_and_limits_five_items() {
+        let mut xml = String::from("<rss><channel>");
+        for i in 0..8 {
+            xml.push_str(&format!(
+                "<item><title>T{}</title><link>ftp://bad{}</link><description>D</description></item>",
+                i, i
+            ));
+        }
+        for i in 0..8 {
+            xml.push_str(&format!(
+                "<item><title>Good{}</title><link>https://example.com/{}</link><description>desc{}</description></item>",
+                i, i, i
+            ));
+        }
+        xml.push_str("</channel></rss>");
+        let items = parse_bing_rss(&xml);
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].1, "https://example.com/0");
+        assert_eq!(parse_bing_rss("no items"), Vec::new());
+        assert_eq!(parse_bing_rss("<item><title>x</title>"), Vec::new());
+    }
+
+    #[test]
+    fn parse_bing_images_skips_bad_entries_and_respects_limit() {
+        let html = r#"<a m="{&quot;murl&quot;:&quot;ftp://bad&quot;,&quot;turl&quot;:&quot;x&quot;,&quot;t&quot;:&quot;bad&quot;}"></a>
+<a m="not-json"></a>
+<a m="{&quot;murl&quot;:&quot; https://img.test/1.jpg &quot;,&quot;turl&quot;:&quot;/rel.jpg&quot;,&quot;t&quot;:&quot; one &quot;}"></a>
+<a m="{&quot;murl&quot;:&quot;https://img.test/2.jpg&quot;,&quot;turl&quot;:&quot;https://img.test/t2.jpg&quot;}"></a>"#;
+        let images = parse_bing_images(html, 1);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].url, "https://img.test/1.jpg");
+        assert_eq!(images[0].thumbnail, "");
+        assert_eq!(images[0].title, "one");
+        let all = parse_bing_images(html, 8);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].url, "https://img.test/2.jpg");
+        assert_eq!(all[1].title, "");
+        assert_eq!(parse_bing_images("", 8).len(), 0);
+    }
+
+    #[test]
+    fn external_url_guard_only_allows_http_and_https() {
+        assert!(is_allowed_external_url("http://example.com"));
+        assert!(is_allowed_external_url("  HTTPS://Example.com/a  "));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+        assert!(!is_allowed_external_url("file:///C:/secret"));
+        assert!(!is_allowed_external_url("mailto:a@b.com"));
+        assert!(!is_allowed_external_url(""));
+        assert!(!is_allowed_external_url("ftp://example.com"));
+    }
+
+    #[test]
+    fn parse_tool_response_extracts_content_calls_and_defaults() {
+        let v = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "hi",
+                    "tool_calls": [
+                        {"id": "c1", "function": {"name": "list_notes", "arguments": "{}"}},
+                        {"function": {"name": "", "arguments": "{}"}},
+                        {"function": {"name": "read_note"}}
+                    ]
+                }
+            }]
+        });
+        let parsed = parse_tool_response(&v).unwrap();
+        assert_eq!(parsed.content, "hi");
+        assert_eq!(parsed.tool_calls.len(), 2);
+        assert_eq!(parsed.tool_calls[0].id, "c1");
+        assert_eq!(parsed.tool_calls[0].name, "list_notes");
+        assert_eq!(parsed.tool_calls[0].arguments, "{}");
+        assert_eq!(parsed.tool_calls[1].id, "call_2");
+        assert_eq!(parsed.tool_calls[1].name, "read_note");
+        assert_eq!(parsed.tool_calls[1].arguments, "{}");
+
+        let no_content = serde_json::json!({"choices":[{"message":{}}]});
+        let parsed = parse_tool_response(&no_content).unwrap();
+        assert_eq!(parsed.content, "");
+        assert!(parsed.tool_calls.is_empty());
+        assert!(parse_tool_response(&serde_json::json!({"choices": []})).is_err());
+        assert!(parse_tool_response(&serde_json::json!({})).is_err());
+
+        let object_args = serde_json::json!({
+            "choices": [{"message": {"tool_calls": [
+                {"id": "o1", "function": {"name": "create_note", "arguments": {"title": "x"}}},
+                {"id": "o2", "function": {"name": "list_notes", "arguments": null}}
+            ]}}]
+        });
+        let parsed = parse_tool_response(&object_args).unwrap();
+        assert_eq!(parsed.tool_calls[0].arguments, "{\"title\":\"x\"}");
+        assert_eq!(parsed.tool_calls[1].arguments, "{}");
     }
 }

@@ -74,3 +74,26 @@ test('matchSnippet: case-insensitive matching', () => {
   const snippet = matchSnippet(text, ['WORLD'], 10)
   assert.ok(snippet.toLowerCase().includes('world'))
 })
+
+test('extractTerms: only stop words or punctuation falls back to raw query', () => {
+  assert.deepEqual(extractTerms('的'), ['的'])
+  assert.deepEqual(extractTerms('  ???  '), ['???'])
+  assert.ok(extractTerms('的了吗').includes('的了吗'))
+  assert.ok(extractTerms('项目 的 复盘').includes('项目'))
+  assert.ok(!extractTerms('项目的复盘').includes('的'))
+})
+
+test('matchSnippet: ignores empty terms and keeps first match when counts tie', () => {
+  const text = 'aa bb aa'
+  const snippet = matchSnippet(text, ['', null, 'aa'], 20)
+  assert.equal(snippet, text)
+  assert.equal(matchSnippet('abc', null), 'abc')
+  const tied = matchSnippet('x y', ['x', 'y'], 10)
+  assert.equal(tied, 'x y')
+  assert.equal(matchSnippet('0123456789', ['9'], 5), '89')
+})
+
+test('matchSnippet ignores null terms safely', () => {
+  assert.equal(matchSnippet('abcdef', [null, '', 'cd'], 10), 'abcdef')
+  assert.equal(matchSnippet('abcdef', [null], 3), 'abc')
+})

@@ -6,7 +6,6 @@ import { state, persistNote, openNote, newStudyNote, openStudyNote } from '../st
 import * as api from '../lib/api.js'
 import { setFlusher, clearFlusher } from '../lib/saveBridge.js'
 import { alertDialog } from '../dialog.js'
-import { sanitizeNoteHtml } from '../lib/noteHtml.js'
 import LinkPicker from './LinkPicker.vue'
 import Icon from './Icon.vue'
 
@@ -14,6 +13,7 @@ const props = defineProps({
   embedded: { type: Boolean, default: false }
 })
 const pickerOpen = ref(false)
+const addingChild = ref(false)
 const editorEl = ref(null)
 const childNotes = computed(() => {
   if (!state.note) return []
@@ -25,8 +25,10 @@ const crumbs = computed(() => {
   if (!props.embedded || !state.note) return []
   const map = new Map(state.flat.map((n) => [n.id, n]))
   const out = []
+  const seen = new Set()
   let cur = state.note
-  while (cur) {
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id)
     out.unshift(cur)
     cur = cur.parent_id != null ? map.get(cur.parent_id) : null
   }
@@ -80,8 +82,12 @@ async function saveNow() {
     const ok = await current
     if (saving === current) saving = null
     if (!ok) return
+    syncFromEditor()
   }
-  if (!pending) return
+  if (!pending) {
+    if (!isEditorDirty()) return
+    pending = snapshot()
+  }
   await flush()
 }
 
@@ -96,7 +102,7 @@ async function flush() {
       const saved = await persistNote(p)
       if (!pending && p.id === state.note?.id) {
         state.note.content = saved
-        if (ready && vditor && vditor.getValue() !== saved) vditor.setValue(saved)
+        if (ready && vditor && withNewline(vditor.getValue()) !== saved) vditor.setValue(saved)
         baseline = ready && vditor ? withNewline(vditor.getValue()) : saved
         baselineTitle = state.note.title
       }
@@ -170,7 +176,7 @@ function discardPending() {
 
 function loadValue() {
   if (!ready || !vditor) return
-  vditor.setValue(sanitizeNoteHtml(state.note?.content || ''), true)
+  vditor.setValue(state.note?.content || '', true)
   renderedId = state.note?.id ?? null
   baseline = state.note ? withNewline(vditor.getValue()) : ''
   baselineTitle = state.note?.title ?? ''
@@ -201,7 +207,7 @@ function appendContent(text) {
   if (!chunk) return false
   const current = ready && vditor ? vditor.getValue() : state.note.content || ''
   const base = current.replace(/\s+$/, '')
-  const next = sanitizeNoteHtml(base ? `${base}\n\n${chunk}\n` : `${chunk}\n`)
+  const next = base ? `${base}\n\n${chunk}\n` : `${chunk}\n`
   if (ready && vditor) vditor.setValue(next, false)
   state.note.content = next
   markDirty()
@@ -213,8 +219,13 @@ function openInCurrent(id) {
 }
 
 async function addChild() {
-  if (!state.note || !props.embedded) return
-  await newStudyNote(state.note.id)
+  if (!state.note || !props.embedded || addingChild.value) return
+  addingChild.value = true
+  try {
+    await newStudyNote(state.note.id)
+  } finally {
+    addingChild.value = false
+  }
 }
 
 defineExpose({ appendContent })
@@ -248,13 +259,14 @@ async function openExternalLink(href) {
 }
 
 function openHref(href) {
-  const m = href.match(/note:(\d+)/)
+  const url = String(href || '').trim()
+  const m = url.match(/^note:(\d+)$/)
   if (m) {
     openInCurrent(Number(m[1]))
     return true
   }
-  if (/^https?:\/\//i.test(href)) {
-    openExternalLink(href)
+  if (/^https?:\/\//i.test(url)) {
+    openExternalLink(url)
     return true
   }
   return false
@@ -271,7 +283,7 @@ function onEditorClick(e) {
   const linkNode = e.target.closest?.('[data-type="a"]')
   if (linkNode && (e.ctrlKey || e.metaKey)) {
     const marker = linkNode.querySelector('.vditor-ir__marker--link')
-    const m = (marker?.textContent || '').match(/note:(\d+)/)
+    const m = (marker?.textContent || '').trim().match(/^note:(\d+)$/)
     if (m) {
       e.preventDefault()
       e.stopPropagation()
@@ -306,7 +318,7 @@ onMounted(() => {
         openHref((marker?.textContent || '').trim())
       }
     },
-    value: sanitizeNoteHtml(state.note?.content || ''),
+    value: state.note?.content || '',
     input: syncFromEditor,
     after: () => {
       ready = true
@@ -329,7 +341,22 @@ watch(
 watch(
   () => state.note?.title,
   (title) => {
-    if (pending && pending.id === state.note?.id) pending.title = title
+    if (pending && pending.id === state.note?.id) {
+      pending.title = title
+    } else if (state.note?.id === renderedId) {
+      // 从侧栏/看板等外部重命名时同步基准，避免误判为有未保存修改。
+      baselineTitle = title
+    }
+  }
+)
+
+watch(
+  () => state.note?.content,
+  (content) => {
+    // AI 追加/覆盖当前笔记等外部修改后，重新载入编辑器，避免界面里的旧内容覆盖新内容。
+    if (!state.note || state.note.id !== renderedId || pending || saving) return
+    if (content === editorValue()) return
+    loadValue()
   }
 )
 
@@ -381,6 +408,7 @@ onBeforeUnmount(() => {
           class="icon-btn"
           title="新建子笔记"
           aria-label="新建子笔记"
+          :disabled="addingChild"
           @click="addChild"
         >
           <Icon name="plus" :size="16" />

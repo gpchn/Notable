@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { retrieve, SYSTEM_PROMPT, STUDY_SYSTEM_PROMPT, cleanNoteTitle } from './ai.js'
 import {
+  ASSISTANT_TOOLS,
+  MUTATING_TOOLS,
   isWritingRequest,
   isImageRequest,
   hasInvalidImageMarkdown,
@@ -108,4 +110,71 @@ test('ai retrieve: long question with fewer than two terms still uses previous q
   assert.equal(calls.length, 1)
   assert.ok(calls[0].args.terms.includes('旧问题'))
   assert.ok(calls[0].args.terms.includes('zzzzzzzzzz'))
+})
+
+test('aiTools: tool registry has unique names and mutating tools are registered', () => {
+  const names = ASSISTANT_TOOLS.map((t) => t.function.name)
+  assert.equal(new Set(names).size, names.length)
+  for (const name of MUTATING_TOOLS) assert.ok(names.includes(name), `${name} missing`)
+  for (const tool of ASSISTANT_TOOLS) {
+    assert.equal(tool.type, 'function')
+    assert.ok(tool.function.description)
+    assert.equal(tool.function.parameters.type, 'object')
+    assert.equal(tool.function.parameters.additionalProperties, false)
+  }
+  assert.ok(MUTATING_TOOLS.has('delete_board'))
+  assert.ok(!MUTATING_TOOLS.has('web_search'))
+  for (const tool of ASSISTANT_TOOLS) {
+    const needsConfirm = tool.function.description.includes('执行前需用户确认')
+    assert.equal(
+      MUTATING_TOOLS.has(tool.function.name),
+      needsConfirm,
+      `confirmation metadata mismatch for ${tool.function.name}`
+    )
+  }
+})
+
+test('aiTools: parseToolArgs and previewText edge cases', () => {
+  assert.deepEqual(parseToolArgs(''), {})
+  assert.deepEqual(parseToolArgs(null), {})
+  assert.equal(parseToolArgs('[1,2]'), null)
+  assert.equal(parseToolArgs('123'), null)
+  assert.equal(parseToolArgs('"x"'), null)
+  assert.equal(parseToolArgs('null'), null)
+  assert.equal(previewText(null), '')
+  assert.equal(previewText(undefined), '')
+  assert.equal(previewText('abcdef', 6), 'abcdef')
+  assert.equal(previewText(12345, 2), '12…')
+})
+
+test('aiTools: image and writing intent edge cases', () => {
+  assert.equal(isImageRequest(null), false)
+  assert.equal(isImageRequest('   '), false)
+  assert.equal(isImageRequest('插入一张图'), true)
+  assert.equal(isImageRequest('搜索图片'), true)
+  assert.equal(isImageRequest('搜索图片，不用配图'), false)
+  assert.equal(isImageRequest('别配图了'), false)
+  assert.equal(isImageRequest('什么是插图'), true)
+
+  assert.equal(isWritingRequest(null), false)
+  assert.equal(isWritingRequest('写一段感谢信'), true)
+  assert.equal(isWritingRequest('请起草一份合同'), true)
+  assert.equal(isWritingRequest('总结成三点'), true)
+  assert.equal(isWritingRequest('帮我改写一下'), true)
+  assert.equal(isWritingRequest('把这段翻译成英文'), true)
+  assert.equal(isWritingRequest('生成一份报告'), true)
+  assert.equal(isWritingRequest('写代码'), false)
+  assert.equal(isWritingRequest('先别保存，只输出就行'), false)
+  assert.equal(isWritingRequest('写一篇文章，不要写入文件'), false)
+})
+
+test('aiTools: invalid image markdown detection', () => {
+  assert.equal(hasInvalidImageMarkdown('![a](   )'), true)
+  assert.equal(hasInvalidImageMarkdown('![a](待补充)'), true)
+  assert.equal(hasInvalidImageMarkdown('![a](placeholder)'), true)
+  assert.equal(hasInvalidImageMarkdown('![a](URL)'), true)
+  assert.equal(hasInvalidImageMarkdown('![a](…)'), true)
+  assert.equal(hasInvalidImageMarkdown('![a](https://x.test/a.png)'), false)
+  assert.equal(hasInvalidImageMarkdown(''), false)
+  assert.equal(hasInvalidImageMarkdown(null), false)
 })

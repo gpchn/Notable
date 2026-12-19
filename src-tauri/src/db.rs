@@ -457,7 +457,7 @@ pub fn delete_forever(conn: &Connection, id: i64) -> rusqlite::Result<()> {
         UNION ALL
         SELECT n.id FROM notes n JOIN sub s ON n.parent_id=s.id)
       UPDATE notes SET parent_id=NULL WHERE id IN (SELECT id FROM sub)
-        AND (deleted_at IS NULL OR (id = trash_root AND trash_root <> ?1))",
+        AND deleted_at IS NOT NULL AND id = trash_root AND id <> ?1",
         params![id],
     )?;
     tx.execute("DELETE FROM notes WHERE id=?1", params![id])?;
@@ -519,6 +519,7 @@ pub fn retrieve(conn: &Connection, terms: &[String], limit: usize) -> rusqlite::
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     // 只按“是否命中”计分，再乘以 IDF；不再按出现次数累加。
+    let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
     let mut df = vec![0usize; terms.len()];
     let mut candidates: Vec<(i64, i64, Vec<bool>, Vec<bool>)> = Vec::new();
     for (id, title, content, updated_at) in &notes {
@@ -630,13 +631,18 @@ pub fn create_board(conn: &Connection, name: &str) -> rusqlite::Result<i64> {
 }
 
 pub fn rename_board(conn: &Connection, id: i64, name: &str) -> rusqlite::Result<()> {
-    conn.execute("UPDATE boards SET name=?2 WHERE id=?1", params![id, name])?;
+    let changed = conn.execute("UPDATE boards SET name=?2 WHERE id=?1", params![id, name])?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     Ok(())
 }
 
 pub fn delete_board(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM boards WHERE id=?1", params![id])?;
+    if tx.execute("DELETE FROM boards WHERE id=?1", params![id])? == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     promote_orphan_board_notes(&tx)?;
     tx.commit()
 }
@@ -681,18 +687,55 @@ pub fn create_column(conn: &Connection, board_id: i64, name: &str) -> rusqlite::
 }
 
 pub fn rename_column(conn: &Connection, id: i64, name: &str) -> rusqlite::Result<()> {
-    conn.execute("UPDATE columns SET name=?2 WHERE id=?1", params![id, name])?;
+    let changed = conn.execute("UPDATE columns SET name=?2 WHERE id=?1", params![id, name])?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     Ok(())
 }
 
 pub fn delete_column(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM columns WHERE id=?1", params![id])?;
+    if tx.execute("DELETE FROM columns WHERE id=?1", params![id])? == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     promote_orphan_board_notes(&tx)?;
     tx.commit()
 }
 
 pub fn create_card(conn: &Connection, column_id: i64, note_id: i64) -> rusqlite::Result<i64> {
+    let column: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM columns WHERE id=?1",
+            params![column_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if column.is_none() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "column not found".into(),
+        ));
+    }
+    let note_state: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT deleted_at FROM notes WHERE id=?1",
+            params![note_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match note_state {
+        Some(None) => {}
+        Some(Some(_)) => {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "note is in trash".into(),
+            ))
+        }
+        None => {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "note not found".into(),
+            ))
+        }
+    }
     conn.execute("INSERT INTO cards(column_id, note_id, position) VALUES(?1, ?2, (SELECT COALESCE(MAX(position),-1)+1 FROM cards WHERE column_id=?1))",
         params![column_id, note_id])?;
     Ok(conn.last_insert_rowid())
@@ -710,6 +753,18 @@ pub fn move_card(
         params![card_id],
         |r| r.get(0),
     )?;
+    let target_column: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM columns WHERE id=?1",
+            params![column_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if target_column.is_none() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "column not found".into(),
+        ));
+    }
     // 目标列中排除被移动卡片后的顺序
     let mut stmt =
         tx.prepare("SELECT id FROM cards WHERE column_id=?1 AND id<>?2 ORDER BY position, id")?;
@@ -752,7 +807,9 @@ pub fn move_card(
 
 pub fn delete_card(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM cards WHERE id=?1", params![id])?;
+    if tx.execute("DELETE FROM cards WHERE id=?1", params![id])? == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     promote_orphan_board_notes(&tx)?;
     tx.commit()
 }
@@ -1031,11 +1088,15 @@ pub fn set_study_root_note(conn: &Connection, id: i64, root_note_id: i64) -> Res
         Some(Some(_)) => return Err("关联的笔记在回收站中".into()),
         None => return Err("关联的笔记不存在".into()),
     }
-    conn.execute(
-        "UPDATE study_sessions SET root_note_id=?2, updated_at=?3 WHERE id=?1",
-        params![id, root_note_id, now_ms()],
-    )
-    .map_err(|e| e.to_string())?;
+    let changed = conn
+        .execute(
+            "UPDATE study_sessions SET root_note_id=?2, updated_at=?3 WHERE id=?1",
+            params![id, root_note_id, now_ms()],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("学习记录不存在".into());
+    }
     Ok(())
 }
 
@@ -1085,7 +1146,7 @@ pub fn study_notes_context(conn: &Connection, root_note_id: i64) -> rusqlite::Re
            SELECT id, 0 FROM notes WHERE id=?1 AND deleted_at IS NULL
            UNION ALL
            SELECT n.id, s.depth + 1 FROM notes n JOIN sub s ON n.parent_id = s.id
-             WHERE n.deleted_at IS NULL AND s.depth < 8
+             WHERE n.deleted_at IS NULL AND s.depth < 64
          )
          SELECT n.id, n.parent_id, n.title, n.content FROM sub JOIN notes n ON n.id=sub.id
          ORDER BY sub.depth, n.id",
@@ -1105,7 +1166,7 @@ pub fn study_notes_context(conn: &Connection, root_note_id: i64) -> rusqlite::Re
     const MAX_TOTAL: usize = 12000;
     const MAX_NOTE: usize = 4000;
     let mut out = String::new();
-    for (idx, (_, parent, title, content)) in nodes.iter().enumerate() {
+    for (idx, (_, _, title, content)) in nodes.iter().enumerate() {
         let title = if title.trim().is_empty() {
             "未命名笔记"
         } else {
@@ -1113,8 +1174,6 @@ pub fn study_notes_context(conn: &Connection, root_note_id: i64) -> rusqlite::Re
         };
         if idx == 0 {
             out.push_str(&format!("# 根笔记：{}\n", title));
-        } else if *parent == Some(root_note_id) {
-            out.push_str(&format!("\n## 子笔记：{}\n", title));
         } else {
             out.push_str(&format!("\n## 子笔记：{}\n", title));
         }

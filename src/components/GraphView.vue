@@ -24,6 +24,7 @@ let lastX = 0
 let lastY = 0
 let hoverId = null
 let lastTime = 0
+let needsDraw = true
 let stars = []
 let resizeObserver = null
 
@@ -158,6 +159,19 @@ function buildGraph() {
   if (state.graphSelectedId != null && !nodeById.has(state.graphSelectedId)) {
     selectGraphNode(null)
   }
+  invalidate()
+}
+
+function ensureFrame() {
+  if (!raf) {
+    lastTime = 0
+    raf = requestAnimationFrame(frame)
+  }
+}
+
+function invalidate() {
+  needsDraw = true
+  ensureFrame()
 }
 
 function projectPoint(x, y, z, cx, cy, baseScale, cosY, sinY, cosP, sinP) {
@@ -427,16 +441,27 @@ function resize() {
   canvas.height = Math.max(1, Math.round(height * dpr))
   ctx = canvas.getContext('2d')
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  invalidate()
 }
 
 function frame(now) {
-  if (!lastTime) lastTime = now
-  const dt = Math.min(0.05, (now - lastTime) / 1000)
-  lastTime = now
+  raf = 0
   const animate = state.graphAnimate !== false
-  if (!dragging && animate) yaw += dt * 0.13
-  draw(animate ? now : 0)
-  raf = requestAnimationFrame(frame)
+  if (animate) {
+    if (!lastTime) lastTime = now
+    const dt = Math.min(0.05, (now - lastTime) / 1000)
+    lastTime = now
+    if (!dragging) yaw += dt * 0.13
+    draw(now)
+    ensureFrame()
+    return
+  }
+  lastTime = 0
+  if (needsDraw) {
+    needsDraw = false
+    draw(0)
+  }
+  if (needsDraw) ensureFrame()
 }
 
 function onPointerDown(e) {
@@ -465,10 +490,14 @@ function onPointerMove(e) {
     pitch = clamp(pitch + dy * 0.006, -1.15, 1.15)
     lastX = e.clientX
     lastY = e.clientY
+    invalidate()
     return
   }
   const hit = hitTest(px, py)
-  if (hit !== hoverId) hoverId = hit
+  if (hit !== hoverId) {
+    hoverId = hit
+    invalidate()
+  }
   canvas.style.cursor = hit != null ? 'pointer' : 'grab'
 }
 
@@ -489,16 +518,19 @@ function onPointerUp(e) {
       selectGraphNode(hit)
       if (hit == null) hoverId = null
     }
+    invalidate()
   }
 }
 
 function onPointerCancel() {
   dragging = false
   if (canvasEl.value) canvasEl.value.style.cursor = 'grab'
+  invalidate()
 }
 
 function onPointerLeave() {
   if (dragging) return
+  if (hoverId != null) invalidate()
   hoverId = null
   if (canvasEl.value) canvasEl.value.style.cursor = 'grab'
 }
@@ -513,9 +545,11 @@ function onWheel(e) {
   e.preventDefault()
   const delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY
   zoom = clamp(zoom * Math.exp(-delta * 0.001), 0.55, 3)
+  invalidate()
 }
 
 function onKeyDown(e) {
+  if (e.defaultPrevented) return
   if (e.key === 'Escape' && state.graphSelectedId != null) {
     selectGraphNode(null)
   }
@@ -539,11 +573,12 @@ onMounted(() => {
     canvas.addEventListener('wheel', onWheel, { passive: false })
   }
   window.addEventListener('keydown', onKeyDown)
-  raf = requestAnimationFrame(frame)
+  invalidate()
 })
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(raf)
+  raf = 0
   resizeObserver?.disconnect()
   const canvas = canvasEl.value
   if (canvas) {
@@ -561,6 +596,11 @@ onBeforeUnmount(() => {
 watch(
   () => [state.graphNodes, state.graphLinks, state.graphShowParents, state.graphShowIsolated],
   () => buildGraph()
+)
+
+watch(
+  () => [state.graphAnimate, state.graphSearch, state.graphSelectedId],
+  () => invalidate()
 )
 </script>
 
