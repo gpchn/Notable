@@ -41,7 +41,8 @@ import {
   deleteStudySession,
   refreshGraph,
   handleMcpWriteRequest,
-  cancelMcpWriteRequest
+  cancelMcpWriteRequest,
+  openExternalFile
 } from './store.js'
 import * as api from './lib/api.js'
 import { computeGraphView } from './lib/graph.js'
@@ -89,6 +90,7 @@ let unlistenResize = null
 let unlistenMove = null
 let unlistenMcp = null
 let unlistenMcpCancel = null
+let unlistenExternalFile = null
 let geometryTimer = null
 let closeConfirmed = false
 let closeDiscard = false
@@ -1045,6 +1047,12 @@ onMounted(async () => {
     unlistenMcpCancel = await listen('mcp-write-cancel', (event) => {
       cancelMcpWriteRequest(event?.payload?.request_id)
     })
+    unlistenExternalFile = await listen('open-external-file', async () => {
+      try {
+        const path = await api.takeCliOpenFile()
+        if (path) await openExternalFile(path)
+      } catch {}
+    })
   } catch {}
   await restoreWindow()
   refreshMaximized()
@@ -1053,6 +1061,10 @@ onMounted(async () => {
   } catch (e) {
     await alertDialog({ title: '启动失败', message: String(e) })
   }
+  try {
+    const cliPath = await api.takeCliOpenFile()
+    if (cliPath) await openExternalFile(cliPath)
+  } catch {}
 })
 
 onBeforeUnmount(() => {
@@ -1061,6 +1073,7 @@ onBeforeUnmount(() => {
   unlistenMove?.()
   unlistenMcp?.()
   unlistenMcpCancel?.()
+  unlistenExternalFile?.()
   clearTimeout(geometryTimer)
   window.removeEventListener('resize', refreshMaximized)
   window.removeEventListener('keydown', onKeydown)

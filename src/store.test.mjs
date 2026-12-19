@@ -41,24 +41,37 @@ function makeBackend() {
     const n = data.notes.get(id)
     return n && !n.deleted ? n : null
   }
-  const effectiveHidden = (n) => {
-    let cur = n
+  const visibilityOf = (n) => n.ai_visibility || 'inherit'
+  const effectiveVisible = (n) => {
+    const chain = []
     const seen = new Set()
+    let cur = n
     while (cur && !seen.has(cur.id)) {
       seen.add(cur.id)
-      if (cur.ai_hidden) return true
+      chain.unshift(cur)
       cur = cur.parent_id != null ? data.notes.get(cur.parent_id) : null
     }
-    return false
+    let inheritedHidden = false
+    let visible = true
+    for (const item of chain) {
+      const vis = visibilityOf(item)
+      if (vis === 'allow') visible = true
+      else if (vis === 'deny' || vis === 'private') visible = false
+      else visible = !inheritedHidden
+      inheritedHidden = inheritedHidden || vis === 'private'
+    }
+    return visible
   }
+  const effectiveHidden = (n) => !effectiveVisible(n)
   const meta = (n) => ({
     id: n.id,
     parent_id: n.parent_id,
     title: n.title,
     updated_at: n.updated_at,
     board_only: !!n.board_only,
-    ai_hidden: !!n.ai_hidden,
-    ai_hidden_effective: effectiveHidden(n)
+    ai_visibility: visibilityOf(n),
+    ai_visible: effectiveVisible(n),
+    external_path: n.external_path || null
   })
   const noteOut = (n) => ({
     id: n.id,
@@ -66,8 +79,9 @@ function makeBackend() {
     title: n.title,
     content: n.content,
     updated_at: n.updated_at,
-    ai_hidden: !!n.ai_hidden,
-    ai_hidden_effective: effectiveHidden(n)
+    ai_visibility: visibilityOf(n),
+    ai_visible: effectiveVisible(n),
+    external_path: n.external_path || null
   })
   const sortedCards = (columnId) =>
     [...data.cards.values()]
@@ -151,7 +165,8 @@ function makeBackend() {
         content: opts.content || '',
         updated_at: nextTime(),
         board_only: !!opts.board_only,
-        ai_hidden: !!opts.ai_hidden,
+        ai_visibility: opts.ai_visibility || 'inherit',
+        external_path: opts.external_path || null,
         deleted: false,
         trash_root: null
       }
@@ -185,7 +200,7 @@ function makeBackend() {
             .map(meta)
         case 'list_tree_for_ai':
           return [...data.notes.values()]
-            .filter((n) => !n.deleted && !effectiveHidden(n))
+            .filter((n) => !n.deleted && !n.external_path && !effectiveHidden(n))
             .sort((x, y) => y.updated_at - x.updated_at)
             .map(meta)
         case 'get_note': {
@@ -194,12 +209,37 @@ function makeBackend() {
         }
         case 'get_note_for_ai': {
           const n = active(a.id)
-          return n && !effectiveHidden(n) ? noteOut(n) : null
+          return n && !n.external_path && !effectiveHidden(n) ? noteOut(n) : null
         }
-        case 'set_note_ai_hidden': {
+        case 'take_cli_open_file':
+          return data.cliOpenFile || null
+        case 'open_external_md': {
+          let n = [...data.notes.values()].find(
+            (x) => x.external_path === a.path && !x.deleted
+          )
+          if (!n) {
+            const id = nextId()
+            n = {
+              id,
+              parent_id: null,
+              title: String(a.path).split(/[\\/]/).pop().replace(/\.md$/i, ''),
+              content: data.externalContent || '',
+              updated_at: nextTime(),
+              board_only: false,
+              ai_visibility: 'inherit',
+              external_path: a.path,
+              deleted: false,
+              trash_root: null,
+              _links: []
+            }
+            data.notes.set(id, n)
+          }
+          return noteOut(n)
+        }
+        case 'set_note_ai_visibility': {
           const n = active(a.id)
           if (!n) throw new Error('note not found')
-          n.ai_hidden = !!a.hidden
+          n.ai_visibility = a.visibility || 'inherit'
           n.updated_at = nextTime()
           return null
         }
@@ -212,7 +252,7 @@ function makeBackend() {
             content: a.content ?? '',
             updated_at: nextTime(),
             board_only: false,
-            ai_hidden: false,
+            ai_visibility: 'inherit',
             deleted: false,
             trash_root: null,
             _links: []
@@ -232,7 +272,7 @@ function makeBackend() {
             content: '',
             updated_at: nextTime(),
             board_only: true,
-            ai_hidden: false,
+            ai_visibility: 'inherit',
             deleted: false,
             trash_root: null,
             _links: []
@@ -737,7 +777,8 @@ const {
   refreshStudySessions,
   renameStudySession,
   startStudy,
-  handleMcpWriteRequest
+  handleMcpWriteRequest,
+  openExternalFile
 } = await import('./store.js')
 const { dialog } = await import('./dialog.js')
 const { setFlusher, clearFlusher } = await import('./lib/saveBridge.js')
@@ -3518,14 +3559,20 @@ test('autoSave defaults to false and persists preference', async () => {
 
 test('AI tools hide AI-hidden notes and chat history containing hidden sources is frozen', async () => {
   const visible = backend.seedNote('公开', null, { content: '公开内容' })
-  const hidden = backend.seedNote('秘密', null, { ai_hidden: true, content: '不应读取' })
+  const hidden = backend.seedNote('秘密', null, { ai_visibility: 'private', content: '不应读取' })
   const child = backend.seedNote('继承隐藏', hidden)
+  const allowed = backend.seedNote('例外可见', hidden, {
+    ai_visibility: 'allow',
+    content: '允许读取'
+  })
   await refreshTree()
 
   let res = await runAssistantTool('read_note', { note_id: hidden })
   assert.match(res.toolMessages[0].error, /笔记不存在或在回收站中/)
   res = await runAssistantTool('read_note', { note_id: child })
   assert.match(res.toolMessages[0].error, /笔记不存在或在回收站中/)
+  res = await runAssistantTool('read_note', { note_id: allowed })
+  assert.equal(res.toolMessages[0].title, '例外可见')
   res = await runAssistantTool('read_note', { note_id: visible })
   assert.equal(res.toolMessages[0].title, '公开')
 
@@ -3541,6 +3588,18 @@ test('AI tools hide AI-hidden notes and chat history containing hidden sources i
   assert.equal(dialog.title, '此对话包含已隐藏笔记')
   await resolveDialog(true)
   assert.equal(await pending, false)
+})
+
+test('external md opened from CLI stays out of the note tree and opens in a tab', async () => {
+  backend.data.externalContent = '# 临时文件\n\n内容'
+  await refreshTree()
+  const ok = await openExternalFile('C:/tmp/临时.md')
+  assert.equal(ok, true)
+  assert.equal(state.note.title, '临时')
+  assert.match(state.note.content, /临时文件/)
+  assert.ok(state.note.external_path)
+  assert.equal(state.tree.length, 0)
+  assert.ok(state.openTabs.includes(state.currentId))
 })
 
 test('MCP write requests go through the confirmation dialog before executing', async () => {

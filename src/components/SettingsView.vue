@@ -20,6 +20,7 @@ const saving = ref(false)
 const error = ref('')
 const notice = ref('')
 const exporting = ref(false)
+const exportExcludePrivate = ref(false)
 const exportProgress = ref({ done: 0, total: 0 })
 const exportResult = ref(null)
 const importSource = ref('')
@@ -332,7 +333,7 @@ async function exportAllData() {
       exporting.value = true
       exportProgress.value = { done: 0, total: 0 }
       try {
-        const result = await api.exportMarkdown(destination)
+        const result = await api.exportMarkdown(destination, exportExcludePrivate.value)
         exportResult.value = result
         showNotice(`已导出 ${result?.count ?? 0} 篇笔记`)
       } finally {
@@ -554,6 +555,18 @@ async function openDataDir() {
               </button>
             </span>
           </div>
+          <label class="settings-check">
+            <input
+              v-model="exportExcludePrivate"
+              type="checkbox"
+              class="settings-check-input"
+              :disabled="saving || exporting"
+            />
+            <span class="settings-check-box" aria-hidden="true">
+              <Icon v-if="exportExcludePrivate" name="check" :size="12" />
+            </span>
+            <span>导出时排除私密区</span>
+          </label>
           <div v-if="importPreview" class="import-preview">
             <div class="import-preview-head">
               <div class="import-preview-heading">

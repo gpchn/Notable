@@ -495,7 +495,11 @@ fn read_tool(
     name: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    let (id_to_uid, _) = id_maps(conn)?;
+    let visible_notes = db::list_tree_for_ai(conn).map_err(|e| e.to_string())?;
+    let id_to_uid: HashMap<i64, String> = visible_notes
+        .iter()
+        .map(|n| (n.id, n.uid.clone()))
+        .collect();
     match name {
         "list_notes" => {
             let notes = db::list_tree_for_ai(conn).map_err(|e| e.to_string())?;
@@ -1428,7 +1432,7 @@ mod tests {
         let conn = mem();
         let visible = db::create_note(&conn, None, "公开", "内容").unwrap();
         let hidden = db::create_note(&conn, None, "秘密", "内容").unwrap();
-        db::set_note_ai_hidden(&conn, hidden, true).unwrap();
+        db::set_note_ai_visibility(&conn, hidden, "private").unwrap();
         let notes = db::list_notes_for_export(&conn).unwrap();
         let visible_uid = notes.iter().find(|n| n.id == visible).unwrap().uid.clone();
         let hidden_uid = notes.iter().find(|n| n.id == hidden).unwrap().uid.clone();

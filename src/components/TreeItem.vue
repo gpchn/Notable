@@ -130,10 +130,26 @@ const cancelRename = () => {
         ><Icon name="board" :size="12"
       /></span>
       <span
-        v-if="node.ai_hidden_effective"
+        v-if="!node.ai_visible || node.ai_visibility === 'allow'"
         class="tree-board-mark tree-ai-hidden"
-        :title="node.ai_hidden ? '对 AI 隐藏（含子笔记）' : '继承自父笔记：对 AI 隐藏'"
-        ><Icon name="eye-off" :size="12"
+        :title="
+          node.ai_visibility === 'private'
+            ? '私密区根：自己及子笔记对 AI 不可见'
+            : node.ai_visibility === 'allow'
+              ? '单笔记可见例外'
+              : node.ai_visibility === 'deny'
+                ? '单笔记隐藏例外'
+                : '继承自私密区：对 AI 不可见'
+        "
+        ><Icon
+          :name="
+            node.ai_visibility === 'private'
+              ? 'lock'
+              : node.ai_visible
+                ? 'eye'
+                : 'eye-off'
+          "
+          :size="12"
       /></span>
       <span v-if="!state.batchMode" class="row-actions">
         <button title="新建子笔记" aria-label="新建子笔记" @click.stop="emit('add-child', node.id)">

@@ -552,7 +552,10 @@ input, textarea, select,
 .tree-board-mark {
   display: inline-flex;
   align-items: center;
-  flex: 0 0 auto;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
   color: var(--accent-ink);
   opacity: 0.8;
 }
@@ -609,6 +612,8 @@ input, textarea, select,
 .row-actions { display: none; gap: 0; align-self: stretch; height: 100%; }
 .tree-item .row:hover .row-actions,
 .tree-item .row:focus-within .row-actions { display: flex; }
+.tree-item .row:hover .tree-board-mark,
+.tree-item .row:focus-within .tree-board-mark { display: none; }
 .row-actions button {
   width: 32px;
   height: 32px;
@@ -2075,6 +2080,36 @@ button.danger:hover {
 
 .ai-visibility-active { color: var(--accent); }
 .ai-visibility-inherited { opacity: 0.55; }
+.ai-visibility-wrap { position: relative; display: inline-flex; }
+.ai-visibility-menu {
+  position: absolute;
+  top: 36px;
+  right: 0;
+  z-index: 30;
+  min-width: 210px;
+  padding: 4px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+}
+.ai-visibility-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  text-align: left;
+  white-space: nowrap;
+}
+.ai-visibility-menu button:hover { background: var(--panel-3); color: var(--ink); }
+.ai-visibility-menu button.active { color: var(--accent-ink); background: var(--accent-soft); }
+.ai-visibility-backdrop { position: fixed; inset: 0; z-index: 25; }
 .tree-ai-hidden { color: var(--muted); }
 .study-hidden-notice {
   display: inline-flex;

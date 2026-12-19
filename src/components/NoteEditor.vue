@@ -14,7 +14,14 @@ const props = defineProps({
 })
 const pickerOpen = ref(false)
 const addingChild = ref(false)
-const togglingAiHidden = ref(false)
+const visibilityMenuOpen = ref(false)
+const togglingAiVisibility = ref(false)
+const AI_VISIBILITY_OPTIONS = [
+  { value: 'inherit', label: '跟随父级' },
+  { value: 'private', label: '设为私密区（含子笔记）' },
+  { value: 'allow', label: '单笔记可见（例外）' },
+  { value: 'deny', label: '单笔记隐藏（例外）' }
+]
 const editorEl = ref(null)
 const childNotes = computed(() => {
   if (!state.note) return []
@@ -238,30 +245,36 @@ function exec(name) {
   setTimeout(syncFromEditor, 0)
 }
 
-const aiHiddenTitle = computed(() => {
+const aiVisibilityTitle = computed(() => {
   if (!state.note) return ''
-  if (state.note.ai_hidden_effective && !state.note.ai_hidden) return '继承自父笔记：对 AI 隐藏'
-  return state.note.ai_hidden ? '对 AI 隐藏（仅对 AI/MCP 不可见，不是加密）' : '对 AI 可见'
+  if (state.note.ai_visibility === 'private') return '私密区根：自己及子笔记默认对 AI 不可见'
+  if (state.note.ai_visibility === 'allow') return '单笔记可见例外'
+  if (state.note.ai_visibility === 'deny') return '单笔记隐藏例外'
+  return state.note.ai_visible ? '对 AI 可见（跟随父级）' : '继承自私密区：对 AI 不可见'
 })
 
-async function toggleAiHidden() {
-  if (!state.note || togglingAiHidden.value) return
-  if (state.note.ai_hidden_effective && !state.note.ai_hidden) return
-  const next = !state.note.ai_hidden
-  togglingAiHidden.value = true
+const aiVisibilityIcon = computed(() => {
+  if (state.note?.ai_visibility === 'private') return 'lock'
+  return state.note?.ai_visible ? 'eye' : 'eye-off'
+})
+
+async function setAiVisibility(visibility) {
+  if (!state.note || togglingAiVisibility.value) return
+  visibilityMenuOpen.value = false
+  togglingAiVisibility.value = true
   try {
-    await api.setNoteAiHidden(state.note.id, next)
-    state.note.ai_hidden = next
+    await api.setNoteAiVisibility(state.note.id, visibility)
+    state.note.ai_visibility = visibility
     await refreshTree()
     const fresh = state.flat.find((n) => n.id === state.note?.id)
     if (fresh) {
-      state.note.ai_hidden = fresh.ai_hidden
-      state.note.ai_hidden_effective = fresh.ai_hidden_effective
+      state.note.ai_visibility = fresh.ai_visibility
+      state.note.ai_visible = fresh.ai_visible
     }
   } catch (e) {
     await alertDialog({ title: '设置 AI 可见性失败', message: String(e) })
   } finally {
-    togglingAiHidden.value = false
+    togglingAiVisibility.value = false
   }
 }
 
@@ -295,6 +308,10 @@ async function addChild() {
 defineExpose({ appendContent })
 
 function onKey(e) {
+  if (e.key === 'Escape' && visibilityMenuOpen.value) {
+    visibilityMenuOpen.value = false
+    return
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     e.preventDefault()
     saveNow()
@@ -496,23 +513,46 @@ onBeforeUnmount(() => {
         >
           <Icon name="plus" :size="16" />
         </button>
-        <button
-          class="icon-btn"
-          :class="{
-            'ai-visibility-active': state.note.ai_hidden_effective,
-            'ai-visibility-inherited': state.note.ai_hidden_effective && !state.note.ai_hidden
-          }"
-          :title="aiHiddenTitle"
-          :aria-label="aiHiddenTitle"
-          :aria-pressed="Boolean(state.note.ai_hidden_effective)"
-          :disabled="togglingAiHidden || (state.note.ai_hidden_effective && !state.note.ai_hidden)"
-          @click="toggleAiHidden"
-        >
-          <Icon
-            :name="state.note.ai_hidden_effective ? 'eye-off' : 'eye'"
-            :size="16"
-          />
-        </button>
+        <div v-if="!state.note.external_path" class="ai-visibility-wrap">
+          <button
+            class="icon-btn"
+            :class="{
+              'ai-visibility-active': !state.note.ai_visible,
+              'ai-visibility-inherited': !state.note.ai_visible && state.note.ai_visibility === 'inherit'
+            }"
+            :title="aiVisibilityTitle"
+            :aria-label="aiVisibilityTitle"
+            :aria-expanded="visibilityMenuOpen"
+            :disabled="togglingAiVisibility"
+            @click.stop="visibilityMenuOpen = !visibilityMenuOpen"
+          >
+            <Icon :name="aiVisibilityIcon" :size="16" />
+          </button>
+          <div
+            v-if="visibilityMenuOpen"
+            class="ai-visibility-menu"
+            role="menu"
+            @click.stop
+          >
+            <button
+              v-for="option in AI_VISIBILITY_OPTIONS"
+              :key="option.value"
+              type="button"
+              role="menuitemradio"
+              :aria-checked="state.note.ai_visibility === option.value"
+              :class="{ active: state.note.ai_visibility === option.value }"
+              @click="setAiVisibility(option.value)"
+            >
+              <span>{{ option.label }}</span>
+              <Icon v-if="state.note.ai_visibility === option.value" name="check" :size="13" />
+            </button>
+          </div>
+        </div>
+        <div
+          v-if="visibilityMenuOpen && !state.note.external_path"
+          class="ai-visibility-backdrop"
+          @click="visibilityMenuOpen = false"
+        ></div>
         <button
           class="icon-btn"
           title="插入笔记链接"

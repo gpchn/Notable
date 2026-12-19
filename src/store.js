@@ -125,7 +125,7 @@ const clearSidebarBoardSelection = () =>
 
 function buildTree(flat) {
   const map = new Map()
-  for (const n of flat) if (!n.board_only) map.set(n.id, { ...n, children: [] })
+  for (const n of flat) if (!n.board_only && !n.external_path) map.set(n.id, { ...n, children: [] })
   const roots = []
   for (const n of map.values()) {
     const p = n.parent_id != null ? map.get(n.parent_id) : null
@@ -229,6 +229,24 @@ export async function loadBoard(id) {
     data.cards.some((c) => c.id === cardId)
   )
   rebuildBoardNoteIds()
+  return true
+}
+
+export async function openExternalFile(path) {
+  const target = String(path || '').trim()
+  if (!target) return false
+  if (!(await flushPending())) return false
+  let note
+  try {
+    note = await api.openExternalMd(target)
+  } catch (e) {
+    await alertDialog({ title: '打开外部文件失败', message: String(e) })
+    return false
+  }
+  if (!note) return false
+  await refreshTree()
+  if (!findNote(note.id)) await refreshTree()
+  await openNote(note.id)
   return true
 }
 
@@ -937,12 +955,12 @@ function summaryNoteTitles(flat, ids, max = 6) {
 }
 
 function hiddenEffectiveIds(notes) {
-  return new Set((notes || []).filter((n) => n.ai_hidden_effective).map((n) => n.id))
+  return new Set((notes || []).filter((n) => !n.ai_visible).map((n) => n.id))
 }
 
 async function requireVisibleNote(id, error = '笔记不存在或在回收站中') {
   const note = await api.getNote(id)
-  if (!note || note.ai_hidden_effective) return null
+  if (!note || !note.ai_visible || note.external_path) return null
   return note
 }
 
@@ -1131,7 +1149,7 @@ async function prepareMutation(name, args) {
     if (!info) return { error: '卡片不存在或对应笔记在回收站中' }
     const flat = await api.listTree()
     const noteMeta = flat.find((n) => n.id === info.card.note_id)
-    if (noteMeta?.ai_hidden_effective) {
+    if (noteMeta && !noteMeta.ai_visible) {
       return { error: '卡片不存在或对应笔记对 AI 隐藏' }
     }
     const boardOnly = Boolean(noteMeta?.board_only)
@@ -1282,7 +1300,7 @@ async function prepareMutation(name, args) {
     if (!card) return { error: '卡片不存在或对应笔记在回收站中' }
     const cardFlat = await api.listTree()
     const cardMeta = cardFlat.find((n) => n.id === card.note_id)
-    if (cardMeta?.ai_hidden_effective) {
+    if (cardMeta && !cardMeta.ai_visible) {
       return { error: '卡片不存在或对应笔记对 AI 隐藏' }
     }
     if (!toColumn) return { error: '目标列不存在' }
@@ -1507,7 +1525,7 @@ export async function sendChatMessage(rawQuestion) {
   const question = (rawQuestion || '').trim()
   if (!question || state.chatLoading) return false
   const hiddenIds = new Set(
-    state.flat.filter((n) => n.ai_hidden_effective).map((n) => n.id)
+    state.flat.filter((n) => !n.ai_visible).map((n) => n.id)
   )
   const hasHiddenSource = state.chatMessages.some(
     (m) =>
@@ -1866,7 +1884,7 @@ export async function repairStudyNote(sessionId) {
 function studyRootIsHidden(session) {
   if (!session) return false
   const root = state.flat.find((n) => n.id === session.root_note_id)
-  return Boolean(root && root.ai_hidden_effective)
+  return Boolean(root && !root.ai_visible)
 }
 
 async function blockHiddenStudy(session) {

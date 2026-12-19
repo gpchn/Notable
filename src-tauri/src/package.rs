@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 #[derive(Serialize)]
 pub struct ExportResult {
@@ -22,7 +22,7 @@ struct ManifestNote {
     title: String,
     parent_uid: Option<String>,
     board_only: bool,
-    ai_hidden: bool,
+    ai_visibility: String,
     path: String,
     source_hash: String,
     export_hash: String,
@@ -65,6 +65,7 @@ struct Manifest {
     format_version: u32,
     app_version: String,
     exported_at: i64,
+    excluded_private: bool,
     notes: Vec<ManifestNote>,
     boards: Vec<ManifestBoard>,
 }
@@ -75,7 +76,7 @@ struct NotableMeta {
     title: Option<String>,
     parent_uid: Option<String>,
     board_only: Option<bool>,
-    ai_hidden: Option<bool>,
+    ai_visibility: Option<String>,
     board_uid: Option<String>,
     column_uid: Option<String>,
 }
@@ -214,12 +215,8 @@ fn build_export_file(content: &str, meta: &NotableMeta) -> String {
         }
     ));
     lines.push_str(&format!(
-        "notable_ai_hidden: {}\n",
-        if meta.ai_hidden.unwrap_or(false) {
-            "true"
-        } else {
-            "false"
-        }
+        "notable_ai_visibility: {}\n",
+        yaml_string(meta.ai_visibility.as_deref().unwrap_or("inherit"))
     ));
     if let Some(board_uid) = meta.board_uid.as_deref() {
         lines.push_str(&format!("notable_board: {}\n", yaml_string(board_uid)));
@@ -289,9 +286,11 @@ fn parse_frontmatter_meta(s: &str) -> (NotableMeta, String) {
                     meta.board_only = Some(v == "board");
                 }
             }
-            "notable_ai_hidden" => {
+            "notable_ai_visibility" => {
                 found_notable = true;
-                meta.ai_hidden = Some(raw == "true");
+                if let Some(v) = parse_yaml_scalar(raw) {
+                    meta.ai_visibility = Some(db::normalize_ai_visibility(&v).to_string());
+                }
             }
             "notable_board" => {
                 found_notable = true;
@@ -412,6 +411,7 @@ fn transform_links_to_wikilinks(
     id_to_path: &HashMap<i64, String>,
     id_to_uid: &HashMap<i64, String>,
     id_to_title: &HashMap<i64, String>,
+    excluded_ids: Option<&HashSet<i64>>,
     links_out: &mut Vec<ManifestLink>,
 ) -> String {
     let skip_until = frontmatter_span(content).map(|s| s.close_end).unwrap_or(0);
@@ -434,16 +434,22 @@ fn transform_links_to_wikilinks(
                     let Ok(target_id) = id_str.parse::<i64>() else {
                         continue;
                     };
+                    let end = range.end.max(start);
+                    if start >= content.len() || end > content.len() || start >= end {
+                        continue;
+                    }
                     let Some(target_path) = id_to_path.get(&target_id) else {
+                        if excluded_ids
+                            .map(|ids| ids.contains(&target_id))
+                            .unwrap_or(false)
+                        {
+                            replacements.push((start, end, "[已隐藏笔记]".to_string()));
+                        }
                         continue;
                     };
                     let Some(target_uid) = id_to_uid.get(&target_id) else {
                         continue;
                     };
-                    let end = range.end.max(start);
-                    if start >= content.len() || end > content.len() || start >= end {
-                        continue;
-                    }
                     let source = &content[start..end];
                     let inner = source
                         .strip_prefix('[')
@@ -591,7 +597,7 @@ fn convert_wikilinks_to_note_links(
     }
     let mut replacements = Vec::new();
     for (start, end, target, alias) in links {
-        // 兼容旧导出不带 .md 的路径，以及用户手写的前导斜杠。
+        // 接受不带 .md 的路径、反斜杠和前导斜杠写法。
         let normalized = target
             .trim_start_matches("./")
             .trim_start_matches('/')
@@ -697,7 +703,11 @@ type BoardColumnsSnap = Vec<(String, String, i64)>;
 type BoardCardsSnap = Vec<(String, String, String, i64)>;
 type BoardSnap = (String, BoardColumnsSnap, BoardCardsSnap);
 
-fn board_snapshot_current(conn: &Connection, board_id: i64) -> Result<BoardSnap, String> {
+fn board_snapshot_current(
+    conn: &Connection,
+    board_id: i64,
+    allowed_note_uids: Option<&HashSet<String>>,
+) -> Result<BoardSnap, String> {
     let board = db::list_boards(conn)
         .map_err(|e| e.to_string())?
         .into_iter()
@@ -714,18 +724,22 @@ fn board_snapshot_current(conn: &Connection, board_id: i64) -> Result<BoardSnap,
         .collect();
     let mut cards = Vec::new();
     for column in &data.columns {
-        for (i, card) in data
-            .cards
-            .iter()
-            .filter(|c| c.column_id == column.id)
-            .enumerate()
-        {
+        let mut position = 0i64;
+        for card in data.cards.iter().filter(|c| c.column_id == column.id) {
+            let note_uid = id_to_uid.get(&card.note_id).cloned().unwrap_or_default();
+            if allowed_note_uids
+                .map(|allowed| !allowed.contains(&note_uid))
+                .unwrap_or(false)
+            {
+                continue;
+            }
             cards.push((
                 card.uid.clone(),
                 column.uid.clone(),
-                id_to_uid.get(&card.note_id).cloned().unwrap_or_default(),
-                i as i64,
+                note_uid,
+                position,
             ));
+            position += 1;
         }
     }
     Ok((board.name, columns, cards))
@@ -859,6 +873,7 @@ fn analyze_package(conn: &Connection, dir: &Path) -> Result<Analysis, String> {
                     &current_id_to_path,
                     &current_id_to_uid,
                     &current_id_to_title,
+                    None,
                     &mut ignored_links,
                 );
                 let current_source_hash = sha256_hex(canonical_current.as_bytes());
@@ -866,17 +881,23 @@ fn analyze_package(conn: &Connection, dir: &Path) -> Result<Analysis, String> {
                     .parent_id
                     .and_then(|pid| current_by_id.get(&pid))
                     .map(|p| p.uid.clone());
+                let mnote_visibility =
+                    db::normalize_ai_visibility(&mnote.ai_visibility).to_string();
                 let db_changed = current_source_hash != mnote.source_hash
                     || current.title != mnote.title
                     || current.board_only != mnote.board_only
-                    || current.ai_hidden != mnote.ai_hidden
+                    || db::normalize_ai_visibility(&current.ai_visibility) != mnote_visibility
                     || current_parent_uid != mnote.parent_uid;
                 let (file_changed, metadata_changed) = match file {
                     Some(f) => {
                         let changed = f.hash != mnote.export_hash;
                         let meta_changed = f.meta.title.as_deref().unwrap_or(&mnote.title) != mnote.title
                             || f.meta.parent_uid != mnote.parent_uid
-                            || f.meta.ai_hidden.unwrap_or(mnote.ai_hidden) != mnote.ai_hidden
+                            || f.meta
+                                .ai_visibility
+                                .clone()
+                                .unwrap_or_else(|| mnote_visibility.clone())
+                                != mnote_visibility
                             || f.meta.board_only.unwrap_or(mnote.board_only) != mnote.board_only;
                         (changed, meta_changed)
                     }
@@ -932,10 +953,17 @@ fn analyze_package(conn: &Connection, dir: &Path) -> Result<Analysis, String> {
         });
     }
 
+    let manifest_note_uids: HashSet<String> =
+        manifest.notes.iter().map(|n| n.uid.clone()).collect();
+    let allowed_board_notes = if manifest.excluded_private {
+        Some(&manifest_note_uids)
+    } else {
+        None
+    };
     let mut board_previews = Vec::new();
     for board in &manifest.boards {
         let action = if let Some(&board_id) = db_board_uids.get(&board.uid) {
-            let current = board_snapshot_current(conn, board_id)?;
+            let current = board_snapshot_current(conn, board_id, allowed_board_notes)?;
             let expected = board_snapshot_manifest(board);
             if current == expected {
                 "unchanged"
@@ -1077,10 +1105,28 @@ fn cleanup_previous_package(destination: &Path) {
 pub struct ExportBundle {
     notes: Vec<db::ExportNote>,
     boards: Vec<(db::Board, db::BoardData)>,
+    exclude_private: bool,
+    hidden_ids: HashSet<i64>,
 }
 
-pub fn collect_export_bundle(conn: &Connection) -> Result<ExportBundle, String> {
+pub fn collect_export_bundle(
+    conn: &Connection,
+    exclude_private: bool,
+) -> Result<ExportBundle, String> {
     let notes = db::list_notes_for_export(conn).map_err(|e| e.to_string())?;
+    let hidden_ids = if exclude_private {
+        db::hidden_note_ids(conn).map_err(|e| e.to_string())?
+    } else {
+        HashSet::new()
+    };
+    let notes = if exclude_private {
+        notes
+            .into_iter()
+            .filter(|n| !hidden_ids.contains(&n.id))
+            .collect()
+    } else {
+        notes
+    };
     let boards = db::list_boards(conn).map_err(|e| e.to_string())?;
     let mut board_data = Vec::with_capacity(boards.len());
     for board in boards {
@@ -1090,6 +1136,8 @@ pub fn collect_export_bundle(conn: &Connection) -> Result<ExportBundle, String> 
     Ok(ExportBundle {
         notes,
         boards: board_data,
+        exclude_private,
+        hidden_ids,
     })
 }
 
@@ -1099,7 +1147,7 @@ pub fn export_package(
     destination: &Path,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<ExportResult, String> {
-    let bundle = collect_export_bundle(conn)?;
+    let bundle = collect_export_bundle(conn, false)?;
     export_bundle(&bundle, destination, progress)
 }
 
@@ -1238,12 +1286,8 @@ pub fn export_bundle(
                 let col_dir = destination.join(&col_rel);
                 let mut card_used = HashSet::new();
                 let mut mcards = Vec::new();
-                for (card_index, card) in data
-                    .cards
-                    .iter()
-                    .filter(|c| c.column_id == column.id)
-                    .enumerate()
-                {
+                let mut card_position = 0i64;
+                for card in data.cards.iter().filter(|c| c.column_id == column.id) {
                     let Some(note) = notes_by_id.get(&card.note_id) else {
                         continue;
                     };
@@ -1251,8 +1295,9 @@ pub fn export_bundle(
                     mcards.push(ManifestCard {
                         uid: card.uid.clone(),
                         note_uid: note.uid.clone(),
-                        position: card_index as i64,
+                        position: card_position,
                     });
+                    card_position += 1;
                     if note.board_only && !rel_path_by_id.contains_key(&note.id) {
                         let base = unique_export_base(
                             &col_dir,
@@ -1312,6 +1357,11 @@ pub fn export_bundle(
             &id_to_path,
             &id_to_uid,
             &id_to_title,
+            if bundle.exclude_private {
+                Some(&bundle.hidden_ids)
+            } else {
+                None
+            },
             &mut converted_links,
         );
         let parent_uid = note
@@ -1329,7 +1379,7 @@ pub fn export_bundle(
             title: Some(note.title.clone()),
             parent_uid: parent_uid.clone(),
             board_only: Some(note.board_only),
-            ai_hidden: Some(note.ai_hidden),
+            ai_visibility: Some(note.ai_visibility.clone()),
             board_uid,
             column_uid,
         };
@@ -1341,7 +1391,7 @@ pub fn export_bundle(
             title: note.title.clone(),
             parent_uid,
             board_only: note.board_only,
-            ai_hidden: note.ai_hidden,
+            ai_visibility: db::normalize_ai_visibility(&note.ai_visibility).to_string(),
             path: rel_path.clone(),
             source_hash: sha256_hex(linked.as_bytes()),
             export_hash: sha256_hex(file_text.as_bytes()),
@@ -1356,6 +1406,7 @@ pub fn export_bundle(
         format_version: FORMAT_VERSION,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         exported_at: now,
+        excluded_private: bundle.exclude_private,
         notes: manifest_notes,
         boards: manifest_boards,
     };
@@ -1455,7 +1506,7 @@ pub fn apply_import(
         }
         all_uids.insert(uid.clone());
         tx.execute(
-            "INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only,ai_hidden,uid) VALUES(NULL,'','',?1,?1,0,0,?2)",
+            "INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only,ai_visibility,uid) VALUES(NULL,'','',?1,?1,0,'inherit',?2)",
             params![now, uid],
         )
         .map_err(|e| e.to_string())?;
@@ -1472,7 +1523,7 @@ pub fn apply_import(
         let uid = uid.unwrap();
         all_uids.insert(uid.clone());
         tx.execute(
-            "INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only,ai_hidden,uid) VALUES(NULL,'','',?1,?1,0,0,?2)",
+            "INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only,ai_visibility,uid) VALUES(NULL,'','',?1,?1,0,'inherit',?2)",
             params![now, uid],
         )
         .map_err(|e| e.to_string())?;
@@ -1491,7 +1542,7 @@ pub fn apply_import(
             let uid = db::new_uid(&tx).map_err(|e| e.to_string())?;
             all_uids.insert(uid.clone());
             tx.execute(
-                "INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only,ai_hidden,uid) VALUES(NULL,'','',?1,?1,0,0,?2)",
+                "INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only,ai_visibility,uid) VALUES(NULL,'','',?1,?1,0,'inherit',?2)",
                 params![now, uid],
             )
             .map_err(|e| e.to_string())?;
@@ -1540,7 +1591,8 @@ pub fn apply_import(
         let existing_id = existing_note_ids.get(&mnote.uid).copied();
         let mut target_title = mnote.title.clone();
         let mut target_parent_uid = mnote.parent_uid.clone();
-        let mut target_hidden = mnote.ai_hidden;
+        let mut target_visibility =
+            db::normalize_ai_visibility(&mnote.ai_visibility).to_string();
         let mut target_board_only = mnote.board_only;
         let should_create = preview.action == "new";
         let should_update = preview.action == "update"
@@ -1561,7 +1613,9 @@ pub fn apply_import(
                 .parent_uid
                 .clone()
                 .or_else(|| mnote.parent_uid.clone());
-            target_hidden = file.meta.ai_hidden.unwrap_or(mnote.ai_hidden);
+            target_visibility = file.meta.ai_visibility.clone().unwrap_or_else(|| {
+                db::normalize_ai_visibility(&mnote.ai_visibility).to_string()
+            });
             if file.meta.board_only.is_some() {
                 target_board_only = file.meta.board_only.unwrap_or(mnote.board_only);
             }
@@ -1579,14 +1633,14 @@ pub fn apply_import(
         if should_create {
             let Some(&id) = uid_to_id.get(&mnote.uid) else { continue };
             tx.execute(
-                "UPDATE notes SET title=?2, content=?3, parent_id=?4, board_only=?5, ai_hidden=?6, updated_at=?7 WHERE id=?1",
+                "UPDATE notes SET title=?2, content=?3, parent_id=?4, board_only=?5, ai_visibility=?6, updated_at=?7 WHERE id=?1",
                 params![
                     id,
                     target_title,
                     content,
                     parent_id,
                     if target_board_only { 1 } else { 0 },
-                    if target_hidden { 1 } else { 0 },
+                    target_visibility,
                     now
                 ],
             )
@@ -1597,14 +1651,14 @@ pub fn apply_import(
         } else if should_update {
             let Some(id) = existing_id else { continue };
             tx.execute(
-                "UPDATE notes SET title=?2, content=?3, parent_id=?4, board_only=?5, ai_hidden=?6, updated_at=?7 WHERE id=?1",
+                "UPDATE notes SET title=?2, content=?3, parent_id=?4, board_only=?5, ai_visibility=?6, updated_at=?7 WHERE id=?1",
                 params![
                     id,
                     target_title,
                     content,
                     parent_id,
                     if target_board_only { 1 } else { 0 },
-                    if target_hidden { 1 } else { 0 },
+                    target_visibility,
                     now
                 ],
             )
@@ -1615,13 +1669,13 @@ pub fn apply_import(
         } else if should_copy {
             let Some(&id) = copy_ids.get(&mnote.uid) else { continue };
             tx.execute(
-                "UPDATE notes SET title=?2, content=?3, parent_id=?4, board_only=0, ai_hidden=?5, updated_at=?6 WHERE id=?1",
+                "UPDATE notes SET title=?2, content=?3, parent_id=?4, board_only=0, ai_visibility=?5, updated_at=?6 WHERE id=?1",
                 params![
                     id,
                     target_title,
                     content,
                     parent_id,
-                    if target_hidden { 1 } else { 0 },
+                    target_visibility,
                     now
                 ],
             )
@@ -1669,13 +1723,16 @@ pub fn apply_import(
             &mut unresolved,
         );
         tx.execute(
-            "UPDATE notes SET title=?2, content=?3, parent_id=?4, ai_hidden=?5, updated_at=?6 WHERE id=?1",
+            "UPDATE notes SET title=?2, content=?3, parent_id=?4, ai_visibility=?5, updated_at=?6 WHERE id=?1",
             params![
                 id,
                 title,
                 content,
                 parent_id,
-                if file.meta.ai_hidden.unwrap_or(false) { 1 } else { 0 },
+                file.meta
+                    .ai_visibility
+                    .clone()
+                    .unwrap_or_else(|| "inherit".to_string()),
                 now
             ],
         )
@@ -1812,6 +1869,7 @@ mod tests {
             &id_to_path,
             &id_to_uid,
             &id_to_title,
+            None,
             &mut links,
         );
         assert!(out.contains("[[笔记树/子笔记|子笔记]]"));
@@ -1836,7 +1894,7 @@ mod tests {
         let board_note = db::create_board_note(&conn, col).unwrap();
         db::update_note(&conn, board_note, "看板任务", "任务内容").unwrap();
         let hidden = db::create_note(&conn, None, "私密", "秘密").unwrap();
-        db::set_note_ai_hidden(&conn, hidden, true).unwrap();
+        db::set_note_ai_visibility(&conn, hidden, "private").unwrap();
 
         let dir = temp_dir("export");
         let mut progress = Vec::new();
@@ -1853,7 +1911,7 @@ mod tests {
         assert!(parent_file.contains("[[笔记树/父笔记/子笔记|子笔记]]"));
         assert!(!dir.join("笔记树/看板任务.md").exists());
         let hidden_file = std::fs::read_to_string(dir.join("笔记树/私密.md")).unwrap();
-        assert!(hidden_file.contains("notable_ai_hidden: true"));
+        assert!(hidden_file.contains("notable_ai_visibility: \"private\""));
 
         let fresh = mem();
         let preview = preview_import(&fresh, &dir).unwrap();
@@ -1874,7 +1932,7 @@ mod tests {
         );
         assert_eq!(db::backlinks(&fresh, child_new.id).unwrap().len(), 1);
         let hidden_new = notes.iter().find(|n| n.title == "私密").unwrap();
-        assert!(hidden_new.ai_hidden);
+        assert_eq!(hidden_new.ai_visibility, "private");
         let boards = db::list_boards(&fresh).unwrap();
         let board_datas: Vec<_> = boards
             .iter()
@@ -1954,6 +2012,69 @@ mod tests {
         assert!(content.contains("手写 [[未收录]]"));
         assert!(content.contains(&format!("[目标](note:{})", target_new.id)));
         assert!(content.contains(&format!("`[代码](note:{target})`")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_can_exclude_private_and_preserves_visibility_exceptions() {
+        let conn = mem();
+        let visible = db::create_note(&conn, None, "公开", "").unwrap();
+        let private_root = db::create_note(&conn, None, "私密区", "秘密正文").unwrap();
+        let inherited = db::create_note(&conn, Some(private_root), "继承隐藏", "继承秘密").unwrap();
+        let allowed = db::create_note(&conn, Some(private_root), "例外可见", "可导出").unwrap();
+        let denied = db::create_note(&conn, None, "单笔记隐藏", "不可导出").unwrap();
+        db::set_note_ai_visibility(&conn, private_root, "private").unwrap();
+        db::set_note_ai_visibility(&conn, allowed, "allow").unwrap();
+        db::set_note_ai_visibility(&conn, denied, "deny").unwrap();
+        db::update_note(
+            &conn,
+            visible,
+            "公开",
+            &format!(
+                "链接 [私密](note:{private_root}) [继承](note:{inherited}) [例外](note:{allowed})"
+            ),
+        )
+        .unwrap();
+        let board = db::list_boards(&conn).unwrap()[0].id;
+        let col = db::board_data(&conn, board).unwrap().columns[0].id;
+        db::create_card(&conn, col, visible).unwrap();
+        db::create_card(&conn, col, denied).unwrap();
+        db::create_card(&conn, col, allowed).unwrap();
+
+        let dir = temp_dir("exclude-private");
+        let bundle = collect_export_bundle(&conn, true).unwrap();
+        let result = export_bundle(&bundle, &dir, &mut |_, _| {}).unwrap();
+        assert_eq!(result.count, 2);
+        assert!(!dir.join("笔记树/私密区.md").exists());
+        assert!(!dir.join("笔记树/单笔记隐藏.md").exists());
+        let visible_file = std::fs::read_to_string(dir.join("笔记树/公开.md")).unwrap();
+        assert!(visible_file.contains("[已隐藏笔记]"));
+        assert!(!visible_file.contains("私密区"));
+        assert!(visible_file.contains("[[笔记树/例外可见|例外]]"));
+        let allowed_file = std::fs::read_to_string(dir.join("笔记树/例外可见.md")).unwrap();
+        assert!(allowed_file.contains("notable_ai_visibility: \"allow\""));
+        let manifest: Manifest = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("notable-export.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(manifest.excluded_private);
+        assert_eq!(manifest.notes.len(), 2);
+        assert_eq!(manifest.boards[0].columns[0].cards.len(), 2);
+
+        let preview = preview_import(&conn, &dir).unwrap();
+        assert_eq!(preview.summary.changed_boards, 0);
+        assert_eq!(preview.summary.conflicts, 0);
+
+        let fresh = mem();
+        apply_import(&fresh, &dir, &HashMap::new()).unwrap();
+        let notes = db::list_notes_for_export(&fresh).unwrap();
+        assert_eq!(notes.len(), 2);
+        let allowed_new = notes.iter().find(|n| n.title == "例外可见").unwrap();
+        assert_eq!(allowed_new.ai_visibility, "allow");
+        let visible_new = notes.iter().find(|n| n.title == "公开").unwrap();
+        let content = db::get_note(&fresh, visible_new.id).unwrap().unwrap().content;
+        assert!(content.contains("[已隐藏笔记]"));
+        assert!(!content.contains("秘密"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

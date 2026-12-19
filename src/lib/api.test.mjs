@@ -60,7 +60,16 @@ const cases = [
   [() => api.getDataLocation(), 'get_data_location', {}],
   [() => api.setDataLocation('install'), 'set_data_location', { location: 'install' }],
   [() => api.pickOpenPath({ title: 't' }), 'plugin:dialog|open', { options: { title: 't' } }],
-  [() => api.exportMarkdown('dir'), 'export_markdown', { destination: 'dir' }],
+  [
+    () => api.exportMarkdown('dir'),
+    'export_markdown',
+    { destination: 'dir', excludePrivate: false }
+  ],
+  [
+    () => api.exportMarkdown('dir', true),
+    'export_markdown',
+    { destination: 'dir', excludePrivate: true }
+  ],
   [() => api.importMarkdown(['a.md']), 'import_markdown', { paths: ['a.md'] }],
   [
     () => api.aiChat([{ role: 'user', content: 'hi' }]),
@@ -74,6 +83,9 @@ const cases = [
   ],
   [() => api.openExternal('https://example.com'), 'open_external', { url: 'https://example.com' }],
   [() => api.openDataDir(), 'open_data_dir', {}],
+  [() => api.setNoteAiVisibility(2, 'private'), 'set_note_ai_visibility', { id: 2, visibility: 'private' }],
+  [() => api.takeCliOpenFile(), 'take_cli_open_file', {}],
+  [() => api.openExternalMd('C:/tmp/a.md'), 'open_external_md', { path: 'C:/tmp/a.md' }],
   [() => api.graphData(), 'graph_data', {}],
   [() => api.listChatSessions(), 'list_chat_sessions', {}],
   [() => api.createChatSession('新对话'), 'create_chat_session', { title: '新对话' }],

@@ -16,6 +16,7 @@ use tauri_plugin_opener::OpenerExt;
 pub struct AppState {
     pub db: Mutex<Connection>,
     pub mcp: Arc<mcp::McpState>,
+    pub pending_cli_open: Mutex<Option<String>>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -112,11 +113,10 @@ cmd!(list_tree() -> Vec<db::NoteMeta> => |conn| db::list_tree(&conn));
 cmd!(list_tree_for_ai() -> Vec<db::NoteMeta> => |conn| db::list_tree_for_ai(&conn));
 cmd!(get_note(id: i64) -> Option<db::Note> => |conn| db::get_note(&conn, id));
 cmd!(get_note_for_ai(id: i64) -> Option<db::Note> => |conn| db::get_note_for_ai(&conn, id));
-cmd!(set_note_ai_hidden(id: i64, hidden: bool) -> () => |conn| db::set_note_ai_hidden(&conn, id, hidden));
+cmd!(set_note_ai_visibility(id: i64, visibility: String) -> () => |conn| db::set_note_ai_visibility(&conn, id, &visibility));
 cmd!(create_note(parent_id: Option<i64>, title: String, content: String) -> i64 => |conn|
     db::create_note(&conn, parent_id, &title, &content));
 cmd!(create_board_note(column_id: i64) -> i64 => |conn| db::create_board_note(&conn, column_id));
-cmd!(update_note(id: i64, title: String, content: String) -> () => |conn| db::update_note(&conn, id, &title, &content));
 cmd!(rename_note(id: i64, title: String) -> () => |conn| db::rename_note(&conn, id, &title));
 cmd!(move_note(id: i64, parent_id: Option<i64>) -> () => |conn| db::move_note(&conn, id, parent_id));
 cmd!(delete_note(id: i64) -> () => |conn| db::delete_note(&conn, id));
@@ -921,12 +921,13 @@ fn collect_markdown_notes(paths: &[String]) -> Result<Vec<(String, String)>, Str
 async fn export_markdown(
     app: tauri::AppHandle,
     destination: String,
+    exclude_private: Option<bool>,
 ) -> Result<package::ExportResult, String> {
     // 数据库快照在锁内快速取完，随后释放数据库锁并在后台线程写文件，避免大库导出卡住界面。
     let bundle = {
         let state = app.state::<AppState>();
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        package::collect_export_bundle(&conn)?
+        package::collect_export_bundle(&conn, exclude_private.unwrap_or(false))?
     };
     let emit_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1131,13 +1132,128 @@ pub fn run_mcp_bridge() -> i32 {
     mcp::run_bridge()
 }
 
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "文件路径无效".to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("note.md");
+    let tmp = parent.join(format!(".{name}.notable.tmp"));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入文件失败：{e}"))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入文件失败：{err}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn update_note(
+    state: State<AppState>,
+    id: i64,
+    title: String,
+    content: String,
+) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    if let Some(path) = db::note_external_path(&conn, id).map_err(|e| e.to_string())? {
+        write_file_atomic(Path::new(&path), content.as_bytes())?;
+    }
+    db::update_note(&conn, id, &title, &content).map_err(|e| e.to_string())
+}
+
+fn parse_external_md_arg(args: &[String], cwd: &Path) -> Option<String> {
+    for arg in args {
+        if arg.starts_with('-') {
+            continue;
+        }
+        let lower = arg.to_ascii_lowercase();
+        if lower.ends_with(".exe") {
+            continue;
+        }
+        let path = Path::new(arg);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if !matches!(ext.as_deref(), Some("md") | Some("markdown")) {
+            continue;
+        }
+        let full = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        if full.is_file() {
+            return Some(full.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+#[tauri::command]
+fn take_cli_open_file(state: State<AppState>) -> Option<String> {
+    state
+        .pending_cli_open
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take())
+}
+
+#[tauri::command]
+fn open_external_md(state: State<AppState>, path: String) -> Result<db::Note, String> {
+    let input = PathBuf::from(&path);
+    if !input.is_file() {
+        return Err("文件不存在".into());
+    }
+    let ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("md") | Some("markdown")) {
+        return Err("只支持打开 .md / .markdown 文件".into());
+    }
+    let canonical = std::fs::canonicalize(&input).map_err(|e| format!("打开文件失败：{e}"))?;
+    let bytes = std::fs::read(&canonical).map_err(|e| format!("读取文件失败：{e}"))?;
+    let content = String::from_utf8_lossy(&bytes)
+        .trim_start_matches('\u{feff}')
+        .to_string();
+    let title = canonical
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("未命名笔记")
+        .to_string();
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let id = db::open_or_create_external_note(
+        &conn,
+        &title,
+        &content,
+        &canonical.to_string_lossy(),
+    )
+    .map_err(|e| e.to_string())?;
+    db::get_note(&conn, id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "打开文件失败".to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
+            }
+            if let Some(path) = parse_external_md_arg(&args, Path::new(&cwd)) {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(mut pending) = state.pending_cli_open.lock() {
+                        *pending = Some(path);
+                    }
+                }
+                let _ = app.emit("open-external-file", serde_json::json!({}));
             }
         }))
         .plugin(tauri_plugin_opener::init())
@@ -1176,9 +1292,13 @@ pub fn run() {
                 }
                 Err(err) => return Err(err.to_string().into()),
             };
+            let initial_args: Vec<String> = std::env::args().collect();
+            let initial_cwd = std::env::current_dir().unwrap_or_default();
+            let pending_cli_open = parse_external_md_arg(&initial_args, &initial_cwd);
             app.manage(AppState {
                 db: Mutex::new(conn),
                 mcp: mcp::McpState::new(),
+                pending_cli_open: Mutex::new(pending_cli_open),
             });
             if let Err(err) = mcp::init_from_settings(app.handle()) {
                 eprintln!("MCP 初始化失败：{err}");
@@ -1190,7 +1310,7 @@ pub fn run() {
             list_tree_for_ai,
             get_note,
             get_note_for_ai,
-            set_note_ai_hidden,
+            set_note_ai_visibility,
             create_note,
             create_board_note,
             update_note,
@@ -1233,6 +1353,8 @@ pub fn run() {
             import_markdown,
             open_external,
             open_data_dir,
+            take_cli_open_file,
+            open_external_md,
             ai_chat,
             ai_chat_tools,
             graph_data,
@@ -1620,6 +1742,40 @@ mod tests {
         let bad = root.join("bad.txt");
         std::fs::write(&bad, "x").unwrap();
         assert!(collect_markdown_notes(&[bad.to_string_lossy().to_string()]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_md_cli_argument_and_atomic_write_work() {
+        let root = std::env::temp_dir().join(format!(
+            "notable_cli_test_{}_{}",
+            std::process::id(),
+            db::now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let md = root.join("临时.md");
+        std::fs::write(&md, "旧内容").unwrap();
+        let args = vec![
+            "Notable.exe".to_string(),
+            "--unused".to_string(),
+            "临时.md".to_string(),
+        ];
+        let parsed = parse_external_md_arg(&args, &root).unwrap();
+        assert!(Path::new(&parsed).ends_with("临时.md"));
+        let txt = root.join("not-md.txt");
+        std::fs::write(&txt, "x").unwrap();
+        assert!(parse_external_md_arg(
+            &["Notable.exe".to_string(), "not-md.txt".to_string()],
+            &root
+        )
+        .is_none());
+        assert!(parse_external_md_arg(
+            &["Notable.exe".to_string(), "missing.md".to_string()],
+            &root
+        )
+        .is_none());
+        write_file_atomic(&md, "新内容".as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), "新内容");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
