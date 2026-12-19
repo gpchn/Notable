@@ -41,19 +41,33 @@ function makeBackend() {
     const n = data.notes.get(id)
     return n && !n.deleted ? n : null
   }
+  const effectiveHidden = (n) => {
+    let cur = n
+    const seen = new Set()
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id)
+      if (cur.ai_hidden) return true
+      cur = cur.parent_id != null ? data.notes.get(cur.parent_id) : null
+    }
+    return false
+  }
   const meta = (n) => ({
     id: n.id,
     parent_id: n.parent_id,
     title: n.title,
     updated_at: n.updated_at,
-    board_only: !!n.board_only
+    board_only: !!n.board_only,
+    ai_hidden: !!n.ai_hidden,
+    ai_hidden_effective: effectiveHidden(n)
   })
   const noteOut = (n) => ({
     id: n.id,
     parent_id: n.parent_id,
     title: n.title,
     content: n.content,
-    updated_at: n.updated_at
+    updated_at: n.updated_at,
+    ai_hidden: !!n.ai_hidden,
+    ai_hidden_effective: effectiveHidden(n)
   })
   const sortedCards = (columnId) =>
     [...data.cards.values()]
@@ -137,6 +151,7 @@ function makeBackend() {
         content: opts.content || '',
         updated_at: nextTime(),
         board_only: !!opts.board_only,
+        ai_hidden: !!opts.ai_hidden,
         deleted: false,
         trash_root: null
       }
@@ -168,9 +183,25 @@ function makeBackend() {
             .filter((n) => !n.deleted)
             .sort((x, y) => y.updated_at - x.updated_at)
             .map(meta)
+        case 'list_tree_for_ai':
+          return [...data.notes.values()]
+            .filter((n) => !n.deleted && !effectiveHidden(n))
+            .sort((x, y) => y.updated_at - x.updated_at)
+            .map(meta)
         case 'get_note': {
           const n = active(a.id)
           return n ? noteOut(n) : null
+        }
+        case 'get_note_for_ai': {
+          const n = active(a.id)
+          return n && !effectiveHidden(n) ? noteOut(n) : null
+        }
+        case 'set_note_ai_hidden': {
+          const n = active(a.id)
+          if (!n) throw new Error('note not found')
+          n.ai_hidden = !!a.hidden
+          n.updated_at = nextTime()
+          return null
         }
         case 'create_note': {
           const id = nextId()
@@ -181,6 +212,7 @@ function makeBackend() {
             content: a.content ?? '',
             updated_at: nextTime(),
             board_only: false,
+            ai_hidden: false,
             deleted: false,
             trash_root: null,
             _links: []
@@ -200,6 +232,7 @@ function makeBackend() {
             content: '',
             updated_at: nextTime(),
             board_only: true,
+            ai_hidden: false,
             deleted: false,
             trash_root: null,
             _links: []
@@ -305,6 +338,17 @@ function makeBackend() {
             .filter((n) => !n.deleted && (n._links || []).includes(a.id))
             .sort((x, y) => y.updated_at - x.updated_at)
             .map(meta)
+        case 'backlinks_for_ai':
+          return [...data.notes.values()]
+            .filter(
+              (n) =>
+                !n.deleted &&
+                !effectiveHidden(n) &&
+                !effectiveHidden(active(a.id) || {}) &&
+                (n._links || []).includes(a.id)
+            )
+            .sort((x, y) => y.updated_at - x.updated_at)
+            .map(meta)
         case 'list_boards':
           return [...data.boards.values()]
             .sort((x, y) => x.position - y.position || x.id - y.id)
@@ -332,11 +376,17 @@ function makeBackend() {
           promoteOrphans()
           return null
         }
-        case 'board_data': {
+        case 'board_data':
+        case 'board_data_for_ai': {
           const columns = sortedColumns(a.boardId).map((c) => ({ ...c }))
           const colIds = new Set(columns.map((c) => c.id))
           const cards = [...data.cards.values()]
-            .filter((c) => colIds.has(c.column_id) && active(c.note_id))
+            .filter(
+              (c) =>
+                colIds.has(c.column_id) &&
+                active(c.note_id) &&
+                (cmd !== 'board_data_for_ai' || !effectiveHidden(active(c.note_id)))
+            )
             .sort((x, y) => x.position - y.position || x.id - y.id)
             .map((c) => ({ ...c, title: data.notes.get(c.note_id).title }))
           return { columns, cards }
@@ -566,14 +616,23 @@ function makeBackend() {
           s.updated_at = now
           return id
         }
-        case 'study_notes_context':
-          return '笔记上下文'
-        case 'search_notes': {
+        case 'study_notes_context': {
+          const root = active(a.rootNoteId)
+          const rootHidden = !!root && effectiveHidden(root)
+          return {
+            content: rootHidden ? '' : '笔记上下文',
+            hidden_excluded: 0,
+            root_hidden: rootHidden
+          }
+        }
+        case 'search_notes':
+        case 'search_notes_for_ai': {
           const q = (a.q || '').toLowerCase()
           return [...data.notes.values()]
             .filter(
               (n) =>
                 !n.deleted &&
+                (cmd !== 'search_notes_for_ai' || !effectiveHidden(n)) &&
                 ((n.title || '').toLowerCase().includes(q) ||
                   (n.content || '').toLowerCase().includes(q))
             )
@@ -602,7 +661,12 @@ function makeBackend() {
             }
           ]
         case 'retrieve_notes':
+        case 'retrieve_notes_for_ai':
           return [{ id: 1, title: '测试笔记', content: '内容', updated_at: 1 }]
+        case 'claim_mcp_write':
+          return true
+        case 'resolve_mcp_write':
+          return null
         case 'ai_chat':
           if (a.messages?.[0]?.content?.includes('文件名')) return 'Rust 学习笔记'
           if (a.messages?.[0]?.content?.includes('生成简短标题')) return '测试对话标题'
@@ -672,7 +736,8 @@ const {
   newStudyNote,
   refreshStudySessions,
   renameStudySession,
-  startStudy
+  startStudy,
+  handleMcpWriteRequest
 } = await import('./store.js')
 const { dialog } = await import('./dialog.js')
 const { setFlusher, clearFlusher } = await import('./lib/saveBridge.js')
@@ -691,6 +756,7 @@ function resetStore() {
     openTabs: [],
     saveState: '已保存',
     autoSave: false,
+    autoSaveDelay: 1000,
     batchMode: false,
     selectedIds: [],
     renamingId: null,
@@ -3445,4 +3511,60 @@ test('autoSave defaults to false and persists preference', async () => {
   state.autoSave = false
   await nextTick()
   assert.equal(lsData.get('notable.autoSave'), '0')
+  state.autoSaveDelay = 5000
+  await nextTick()
+  assert.equal(lsData.get('notable.autoSaveDelay'), '5000')
+})
+
+test('AI tools hide AI-hidden notes and chat history containing hidden sources is frozen', async () => {
+  const visible = backend.seedNote('公开', null, { content: '公开内容' })
+  const hidden = backend.seedNote('秘密', null, { ai_hidden: true, content: '不应读取' })
+  const child = backend.seedNote('继承隐藏', hidden)
+  await refreshTree()
+
+  let res = await runAssistantTool('read_note', { note_id: hidden })
+  assert.match(res.toolMessages[0].error, /笔记不存在或在回收站中/)
+  res = await runAssistantTool('read_note', { note_id: child })
+  assert.match(res.toolMessages[0].error, /笔记不存在或在回收站中/)
+  res = await runAssistantTool('read_note', { note_id: visible })
+  assert.equal(res.toolMessages[0].title, '公开')
+
+  res = await runAssistantTool('overwrite_note', { note_id: hidden, content: '篡改' }, true)
+  assert.equal(res.confirm, undefined)
+  assert.match(res.toolMessages[0].error, /笔记不存在或在回收站中/)
+  assert.equal(backend.data.notes.get(hidden).content, '不应读取')
+
+  await newChatSession()
+  state.chatMessages = [{ id: 1, role: 'assistant', content: '旧回答', sources: [{ id: hidden, title: '秘密' }] }]
+  const pending = sendChatMessage('继续')
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(dialog.title, '此对话包含已隐藏笔记')
+  await resolveDialog(true)
+  assert.equal(await pending, false)
+})
+
+test('MCP write requests go through the confirmation dialog before executing', async () => {
+  const note = backend.seedNote('A', null, { content: '旧内容' })
+  await refreshTree()
+  const pending = handleMcpWriteRequest({
+    request_id: 'req-1',
+    client: '测试 Agent',
+    tool: 'append_note',
+    args: { note_id: note, content: '追加内容' },
+    timeout_ms: 5000
+  })
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(dialog.open, true)
+  assert.equal(dialog.title, 'MCP 写入请求')
+  assert.match(dialog.message, /测试 Agent/)
+  assert.match(dialog.message, /append_note/)
+  assert.equal(backend.data.notes.get(note).content, '旧内容')
+  await resolveDialog(true)
+  await pending
+  await new Promise((r) => setTimeout(r, 0))
+  assert.match(backend.data.notes.get(note).content, /追加内容/)
+  const resolved = invokeLog.filter((c) => c.cmd === 'resolve_mcp_write').pop()
+  assert.ok(resolved)
+  assert.equal(resolved.args.requestId, 'req-1')
+  assert.equal(resolved.args.result.ok, true)
 })

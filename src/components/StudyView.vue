@@ -168,6 +168,9 @@ onBeforeUnmount(() => {
     <div v-else ref="splitEl" class="study-work">
       <div class="study-chat">
         <div ref="chatEl" class="ai-msgs study-msgs">
+          <div v-if="state.studyHiddenNotice" class="study-hidden-notice">
+            <Icon name="eye-off" :size="12" /> {{ state.studyHiddenNotice }}
+          </div>
           <ChatBubble
             v-for="(m, i) in state.studyMessages"
             :key="m.id ?? i"

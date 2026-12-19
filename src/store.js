@@ -12,7 +12,7 @@ import {
   isImageRequest,
   hasInvalidImageMarkdown
 } from './lib/aiTools.js'
-import { alertDialog, confirmDialog, saveChoiceDialog } from './dialog.js'
+import { alertDialog, confirmDialog, saveChoiceDialog, cancelDialog } from './dialog.js'
 
 function loadGraphPrefs() {
   try {
@@ -31,6 +31,17 @@ function loadAutoSavePref() {
   }
 }
 
+const AUTOSAVE_DELAY_OPTIONS = [1000, 2000, 3000, 5000, 10000]
+
+function loadAutoSaveDelayPref() {
+  try {
+    const raw = Number(localStorage.getItem('notable.autoSaveDelay'))
+    return AUTOSAVE_DELAY_OPTIONS.includes(raw) ? raw : 1000
+  } catch {
+    return 1000
+  }
+}
+
 const savedGraphPrefs = loadGraphPrefs()
 
 export const state = reactive({
@@ -45,6 +56,7 @@ export const state = reactive({
   openTabs: [],
   saveState: '已保存',
   autoSave: loadAutoSavePref(),
+  autoSaveDelay: loadAutoSaveDelayPref(),
   batchMode: false,
   selectedIds: [],
   renamingId: null,
@@ -76,6 +88,7 @@ export const state = reactive({
   studySession: null,
   studyMessages: [],
   studyLoading: false,
+  studyHiddenNotice: '',
   graphNodes: [],
   graphLinks: [],
   graphSelectedId: null,
@@ -774,7 +787,7 @@ const toolResult = (value) => JSON.stringify(value)
 async function runReadTool(name, args, toolSources) {
   switch (name) {
     case 'list_notes': {
-      const notes = await api.listTree()
+      const notes = await api.listTreeForAi()
       return {
         total: notes.length,
         notes: notes.slice(0, 300).map((n) => ({
@@ -788,7 +801,7 @@ async function runReadTool(name, args, toolSources) {
     case 'search_notes': {
       const query = String(args.query ?? '').trim()
       if (!query) return { error: 'query 不能为空' }
-      const hits = await api.searchNotes(query)
+      const hits = await api.searchNotesForAi(query)
       return {
         query,
         total: hits.length,
@@ -802,9 +815,9 @@ async function runReadTool(name, args, toolSources) {
     case 'read_note': {
       const id = Number(args.note_id)
       if (!Number.isInteger(id)) return { error: 'note_id 必须是整数' }
-      const note = await api.getNote(id)
+      const note = await api.getNoteForAi(id)
       if (!note) return { error: '笔记不存在或在回收站中' }
-      const flat = await api.listTree()
+      const flat = await api.listTreeForAi()
       const children = flat
         .filter((n) => n.parent_id === id)
         .map((n) => ({ id: n.id, title: n.title || '未命名笔记' }))
@@ -863,7 +876,7 @@ async function runReadTool(name, args, toolSources) {
       if (!wanted.length) return { error: '看板不存在' }
       const out = []
       for (const b of wanted) {
-        const data = await api.boardData(b.id)
+        const data = await api.boardDataForAi(b.id)
         out.push({
           id: b.id,
           name: b.name,
@@ -923,6 +936,16 @@ function summaryNoteTitles(flat, ids, max = 6) {
   return names.length > max ? `${shown} 等 ${names.length} 篇` : shown
 }
 
+function hiddenEffectiveIds(notes) {
+  return new Set((notes || []).filter((n) => n.ai_hidden_effective).map((n) => n.id))
+}
+
+async function requireVisibleNote(id, error = '笔记不存在或在回收站中') {
+  const note = await api.getNote(id)
+  if (!note || note.ai_hidden_effective) return null
+  return note
+}
+
 async function prepareMutation(name, args) {
   if (name === 'create_board') {
     const boardName = String(args.name ?? '').trim()
@@ -968,6 +991,10 @@ async function prepareMutation(name, args) {
     if (!board) return { error: '看板不存在' }
     const data = await api.boardData(boardId)
     const flat = await api.listTree()
+    const hiddenIds = hiddenEffectiveIds(flat)
+    if (data.cards.some((c) => hiddenIds.has(c.note_id))) {
+      return { error: '看板包含对 AI 隐藏的笔记，无法执行该操作' }
+    }
     const noteIds = [...new Set(data.cards.map((c) => c.note_id))]
     const top = topLevelIds(flat, noteIds)
     const titles = summaryNoteTitles(flat, top)
@@ -1041,6 +1068,14 @@ async function prepareMutation(name, args) {
     const info = findColumnInfo(boards, map, columnId)
     if (!info) return { error: '列不存在' }
     const flat = await api.listTree()
+    const hiddenIds = hiddenEffectiveIds(flat)
+    if (
+      info.data.cards.some(
+        (c) => c.column_id === columnId && hiddenIds.has(c.note_id)
+      )
+    ) {
+      return { error: '列包含对 AI 隐藏的笔记，无法执行该操作' }
+    }
     const noteIds = [...new Set(info.data.cards.filter((c) => c.column_id === columnId).map((c) => c.note_id))]
     const top = topLevelIds(flat, noteIds)
     const titles = summaryNoteTitles(flat, top)
@@ -1072,7 +1107,7 @@ async function prepareMutation(name, args) {
     const { boards, map } = await loadBoardRecords()
     const info = findColumnInfo(boards, map, columnId)
     if (!info) return { error: '列不存在' }
-    const note = await api.getNote(noteId)
+    const note = await requireVisibleNote(noteId)
     if (!note) return { error: '笔记不存在或在回收站中' }
     const noteTitle = note.title || '未命名笔记'
     return {
@@ -1096,6 +1131,9 @@ async function prepareMutation(name, args) {
     if (!info) return { error: '卡片不存在或对应笔记在回收站中' }
     const flat = await api.listTree()
     const noteMeta = flat.find((n) => n.id === info.card.note_id)
+    if (noteMeta?.ai_hidden_effective) {
+      return { error: '卡片不存在或对应笔记对 AI 隐藏' }
+    }
     const boardOnly = Boolean(noteMeta?.board_only)
     return {
       title: '移除卡片',
@@ -1127,7 +1165,7 @@ async function prepareMutation(name, args) {
     if (args.parent_id != null) {
       parentId = Number(args.parent_id)
       if (!Number.isInteger(parentId)) return { error: 'parent_id 必须是整数' }
-      const parent = await api.getNote(parentId)
+      const parent = await requireVisibleNote(parentId, '父笔记不存在或在回收站中')
       if (!parent) return { error: '父笔记不存在或在回收站中' }
       parentTitle = parent.title || '未命名笔记'
     }
@@ -1154,7 +1192,7 @@ async function prepareMutation(name, args) {
           '追加内容包含空白或占位图片链接；请先调用 image_search 获取真实图片 URL，再用 ![说明](URL) 写入，不能留空占位符。'
       }
     }
-    const note = await api.getNote(noteId)
+    const note = await requireVisibleNote(noteId)
     if (!note) return { error: '笔记不存在或在回收站中' }
     const noteTitle = note.title || '未命名笔记'
     return {
@@ -1183,7 +1221,7 @@ async function prepareMutation(name, args) {
     if (!hasTitle && !hasContent) {
       return { error: 'content 和 title 至少提供一个' }
     }
-    const note = await api.getNote(noteId)
+    const note = await requireVisibleNote(noteId)
     if (!note) return { error: '笔记不存在或在回收站中' }
     const newTitle = hasTitle ? String(args.title).trim() : note.title
     const newContent = hasContent ? String(args.content) : note.content
@@ -1242,6 +1280,11 @@ async function prepareMutation(name, args) {
       }
     }
     if (!card) return { error: '卡片不存在或对应笔记在回收站中' }
+    const cardFlat = await api.listTree()
+    const cardMeta = cardFlat.find((n) => n.id === card.note_id)
+    if (cardMeta?.ai_hidden_effective) {
+      return { error: '卡片不存在或对应笔记对 AI 隐藏' }
+    }
     if (!toColumn) return { error: '目标列不存在' }
     return {
       title: '移动卡片',
@@ -1349,6 +1392,83 @@ async function executeToolCall(call, toolSources, toolState) {
   }
 }
 
+let activeMcpRequestId = null
+
+export function cancelMcpWriteRequest(requestId) {
+  if (!requestId || activeMcpRequestId !== requestId) return
+  cancelDialog()
+}
+
+export async function handleMcpWriteRequest(payload) {
+  const requestId = payload?.request_id
+  if (!requestId) return
+  const resolveResult = async (result) => {
+    try {
+      await api.resolveMcpWrite(requestId, result)
+    } catch {}
+  }
+  const client = payload?.client || 'MCP 客户端'
+  const tool = payload?.tool || ''
+  const args = payload?.args && typeof payload.args === 'object' ? payload.args : {}
+  const timeoutMs = Math.max(1000, Number(payload?.timeout_ms) || 120000)
+  let prepared
+  try {
+    prepared = await prepareMutation(tool, args)
+  } catch (e) {
+    await resolveResult({ error: String(e) })
+    return
+  }
+  if (!prepared || prepared.error) {
+    await resolveResult({ error: prepared?.error || `未知工具：${tool}` })
+    return
+  }
+  activeMcpRequestId = requestId
+  let settled = false
+  let timer = null
+  const finish = async (result) => {
+    if (settled) return
+    settled = true
+    if (activeMcpRequestId === requestId) activeMcpRequestId = null
+    if (timer != null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    await resolveResult(result)
+  }
+  const message = `来源：${client}\n工具：${tool}\n\n${prepared.message}`
+  const confirmPromise = confirmDialog({
+    title: 'MCP 写入请求',
+    message,
+    confirmText: prepared.confirmText || '确认执行',
+    danger: Boolean(prepared.danger)
+  })
+  timer = setTimeout(async () => {
+    if (settled) return
+    cancelDialog()
+    await finish({ error: '等待确认超时，操作已取消', cancelled: true })
+  }, timeoutMs)
+  const approved = await confirmPromise
+  if (settled) return
+  if (!approved) {
+    await finish({ error: '用户拒绝执行该操作', cancelled: true })
+    return
+  }
+  let claimed = false
+  try {
+    claimed = await api.claimMcpWrite(requestId)
+  } catch {}
+  if (!claimed) {
+    await finish({ error: '请求已超时或取消', cancelled: true })
+    return
+  }
+  try {
+    const result = await prepared.execute()
+    await finish(result)
+  } catch (e) {
+    await finish({ error: String(e) })
+  }
+}
+
 export async function recallChatMessage(messageId) {
   if (state.chatLoading || state.chatCurrentId == null) return false
   const index = state.chatMessages.findIndex((m) => m.id === messageId)
@@ -1386,6 +1506,21 @@ export async function editChatMessage(messageId, rawContent) {
 export async function sendChatMessage(rawQuestion) {
   const question = (rawQuestion || '').trim()
   if (!question || state.chatLoading) return false
+  const hiddenIds = new Set(
+    state.flat.filter((n) => n.ai_hidden_effective).map((n) => n.id)
+  )
+  const hasHiddenSource = state.chatMessages.some(
+    (m) =>
+      Array.isArray(m.sources) &&
+      m.sources.some((src) => src && src.id != null && hiddenIds.has(Number(src.id)))
+  )
+  if (hasHiddenSource) {
+    await alertDialog({
+      title: '此对话包含已隐藏笔记',
+      message: '旧对话引用了已对 AI 隐藏的笔记，历史不会再发送给模型。请新建对话继续。'
+    })
+    return false
+  }
   state.chatLoading = true
   let sid = state.chatCurrentId
   try {
@@ -1728,6 +1863,21 @@ export async function repairStudyNote(sessionId) {
   return await openStudyNote(noteId)
 }
 
+function studyRootIsHidden(session) {
+  if (!session) return false
+  const root = state.flat.find((n) => n.id === session.root_note_id)
+  return Boolean(root && root.ai_hidden_effective)
+}
+
+async function blockHiddenStudy(session) {
+  if (!studyRootIsHidden(session)) return false
+  await alertDialog({
+    title: '学习根笔记已对 AI 隐藏',
+    message: '该学习记录关联的根笔记已对 AI 隐藏，无法继续请求 AI。请取消隐藏该笔记，或删除此学习记录后新建学习。'
+  })
+  return true
+}
+
 function buildStudyRequest({ session, notesContext, webResults, history, userContent }) {
   let ctx = `\n\n【本次学习】\n主题：${session.title}\n学习目标：${session.goal || '未指定'}`
   ctx += `\n\n【用户的学习笔记（根笔记及所有子笔记，只读，不能修改）】\n${notesContext || '（暂无笔记内容）'}`
@@ -1751,7 +1901,15 @@ function buildStudyRequest({ session, notesContext, webResults, history, userCon
 async function studyAiReply({ session, sid, history, userContent, searchQuery }) {
   let notesContext = ''
   try {
-    notesContext = await api.studyNotesContext(session.root_note_id)
+    const ctx = await api.studyNotesContext(session.root_note_id)
+    if (ctx?.root_hidden) {
+      state.studyHiddenNotice = ''
+      throw new Error('学习根笔记已对 AI 隐藏')
+    }
+    notesContext = ctx?.content || ''
+    state.studyHiddenNotice = ctx?.hidden_excluded
+      ? `已排除 ${ctx.hidden_excluded} 篇对 AI 隐藏的笔记`
+      : ''
   } catch {}
   // 导学始终联网搜索，不受旧会话 web_search 标记影响；搜索失败时静默降级。
   let webResults = []
@@ -1777,6 +1935,7 @@ async function studyAiReply({ session, sid, history, userContent, searchQuery })
 export async function startStudy() {
   const session = state.studySession
   if (!session || state.studyLoading) return false
+  if (await blockHiddenStudy(session)) return false
   if (state.studyMessages.some((m) => !m.error)) return false
   state.studyLoading = true
   if (!(await flushPending())) {
@@ -1838,6 +1997,7 @@ export async function recallStudyMessage(messageId) {
 export async function editStudyMessage(messageId, rawContent) {
   const content = (rawContent || '').trim()
   if (!content || state.studyLoading || state.studyCurrentId == null) return false
+  if (await blockHiddenStudy(state.studySession)) return false
   const index = state.studyMessages.findIndex((m) => m.id === messageId)
   if (index < 0 || state.studyMessages[index].role !== 'user') return false
   const sid = state.studyCurrentId
@@ -1855,6 +2015,7 @@ export async function editStudyMessage(messageId, rawContent) {
 export async function sendStudyMessage(rawText) {
   const content = (rawText || '').trim()
   if (!content || state.studyLoading || !state.studySession) return false
+  if (await blockHiddenStudy(state.studySession)) return false
   state.studyLoading = true
   if (!(await flushPending())) {
     state.studyLoading = false
@@ -1956,6 +2117,14 @@ watch(
   (on) => {
     try {
       localStorage.setItem('notable.autoSave', on ? '1' : '0')
+    } catch {}
+  }
+)
+watch(
+  () => state.autoSaveDelay,
+  (ms) => {
+    try {
+      localStorage.setItem('notable.autoSaveDelay', String(ms))
     } catch {}
   }
 )

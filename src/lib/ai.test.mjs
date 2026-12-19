@@ -80,7 +80,7 @@ test('ai retrieve: extracts terms, fetches hits and attaches centered snippet', 
   respond = () => [{ id: 1, title: '复盘', content, updated_at: 10 }]
   const hits = await retrieve('项目复盘')
   assert.equal(calls.length, 1)
-  assert.equal(calls[0].cmd, 'retrieve_notes')
+  assert.equal(calls[0].cmd, 'retrieve_notes_for_ai')
   assert.deepEqual(calls[0].args.terms, extractTerms('项目复盘'))
   assert.equal(hits.length, 1)
   assert.equal(hits[0].id, 1)

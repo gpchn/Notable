@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { availableMonitors, getCurrentWindow } from '@tauri-apps/api/window'
+import { listen } from '@tauri-apps/api/event'
 import { PhysicalPosition, PhysicalSize } from '@tauri-apps/api/dpi'
 import {
   state,
@@ -38,7 +39,9 @@ import {
   selectStudySession,
   renameStudySession,
   deleteStudySession,
-  refreshGraph
+  refreshGraph,
+  handleMcpWriteRequest,
+  cancelMcpWriteRequest
 } from './store.js'
 import * as api from './lib/api.js'
 import { computeGraphView } from './lib/graph.js'
@@ -84,6 +87,8 @@ const navItems = [
 let unlistenClose = null
 let unlistenResize = null
 let unlistenMove = null
+let unlistenMcp = null
+let unlistenMcpCancel = null
 let geometryTimer = null
 let closeConfirmed = false
 let closeDiscard = false
@@ -1033,6 +1038,14 @@ onMounted(async () => {
     unlistenResize = await appWindow.onResized(scheduleGeometrySave)
     unlistenMove = await appWindow.onMoved(scheduleGeometrySave)
   } catch {}
+  try {
+    unlistenMcp = await listen('mcp-write-request', (event) => {
+      handleMcpWriteRequest(event?.payload).catch(() => {})
+    })
+    unlistenMcpCancel = await listen('mcp-write-cancel', (event) => {
+      cancelMcpWriteRequest(event?.payload?.request_id)
+    })
+  } catch {}
   await restoreWindow()
   refreshMaximized()
   try {
@@ -1046,6 +1059,8 @@ onBeforeUnmount(() => {
   unlistenClose?.()
   unlistenResize?.()
   unlistenMove?.()
+  unlistenMcp?.()
+  unlistenMcpCancel?.()
   clearTimeout(geometryTimer)
   window.removeEventListener('resize', refreshMaximized)
   window.removeEventListener('keydown', onKeydown)
@@ -1183,15 +1198,13 @@ onBeforeUnmount(() => {
             <div v-if="searchError" class="search-empty" :title="searchError">
               <Icon name="search" :size="22" />
               <span>搜索失败</span>
-              <span class="search-empty-hint">请稍后重试</span>
             </div>
             <div v-else-if="searching" class="search-empty">
               <Icon name="search" :size="22" />
               <span>搜索中…</span>
             </div>
             <div v-else-if="searchQ.trim() && !hits.length" class="search-empty">
-              <Icon name="search" :size="22" /><span>没有匹配的笔记</span
-              ><span class="search-empty-hint">试试其他关键词</span>
+              <Icon name="search" :size="22" /><span>没有匹配的笔记</span>
             </div>
             <button v-for="h in hits" :key="h.id" class="search-hit" @click="openNote(h.id, true)">
               <span class="hit-main"
@@ -1468,7 +1481,6 @@ onBeforeUnmount(() => {
           <div v-else class="trash-empty">
             <div class="empty-icon"><Icon name="trash" :size="26" /></div>
             <p>回收站是空的</p>
-            <span class="hint">删除的笔记会在这里保留，直到永久删除。</span>
           </div>
         </template>
         <template v-else-if="state.view === 'graph'">

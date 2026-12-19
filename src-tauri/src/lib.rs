@@ -1,18 +1,21 @@
 // MSVC 链接器会输出“正在创建库 .dll.lib / .exp”，这是 cdylib 的正常产物，不是错误。
 #![allow(linker_messages)]
 mod db;
+mod package;
+mod mcp;
 
 use rusqlite::Connection;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 pub struct AppState {
     pub db: Mutex<Connection>,
+    pub mcp: Arc<mcp::McpState>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -106,7 +109,10 @@ macro_rules! cmd {
 }
 
 cmd!(list_tree() -> Vec<db::NoteMeta> => |conn| db::list_tree(&conn));
+cmd!(list_tree_for_ai() -> Vec<db::NoteMeta> => |conn| db::list_tree_for_ai(&conn));
 cmd!(get_note(id: i64) -> Option<db::Note> => |conn| db::get_note(&conn, id));
+cmd!(get_note_for_ai(id: i64) -> Option<db::Note> => |conn| db::get_note_for_ai(&conn, id));
+cmd!(set_note_ai_hidden(id: i64, hidden: bool) -> () => |conn| db::set_note_ai_hidden(&conn, id, hidden));
 cmd!(create_note(parent_id: Option<i64>, title: String, content: String) -> i64 => |conn|
     db::create_note(&conn, parent_id, &title, &content));
 cmd!(create_board_note(column_id: i64) -> i64 => |conn| db::create_board_note(&conn, column_id));
@@ -119,14 +125,18 @@ cmd!(restore_note(id: i64) -> () => |conn| db::restore_note(&conn, id));
 cmd!(delete_forever(id: i64) -> () => |conn| db::delete_forever(&conn, id));
 cmd!(empty_trash() -> () => |conn| db::empty_trash(&conn));
 cmd!(search_notes(q: String) -> Vec<db::SearchHit> => |conn| db::search(&conn, &q));
+cmd!(search_notes_for_ai(q: String) -> Vec<db::SearchHit> => |conn| db::search_for_ai(&conn, &q));
 cmd!(retrieve_notes(terms: Vec<String>) -> Vec<db::Hit> => |conn| db::retrieve(&conn, &terms, 6));
+cmd!(retrieve_notes_for_ai(terms: Vec<String>) -> Vec<db::Hit> => |conn| db::retrieve_for_ai(&conn, &terms, 6));
 cmd!(backlinks(id: i64) -> Vec<db::NoteMeta> => |conn| db::backlinks(&conn, id));
+cmd!(backlinks_for_ai(id: i64) -> Vec<db::NoteMeta> => |conn| db::backlinks_for_ai(&conn, id));
 
 cmd!(list_boards() -> Vec<db::Board> => |conn| db::list_boards(&conn));
 cmd!(create_board(name: String) -> i64 => |conn| db::create_board(&conn, &name));
 cmd!(rename_board(id: i64, name: String) -> () => |conn| db::rename_board(&conn, id, &name));
 cmd!(delete_board(id: i64) -> () => |conn| db::delete_board(&conn, id));
 cmd!(board_data(board_id: i64) -> db::BoardData => |conn| db::board_data(&conn, board_id));
+cmd!(board_data_for_ai(board_id: i64) -> db::BoardData => |conn| db::board_data_for_ai(&conn, board_id));
 cmd!(create_column(board_id: i64, name: String) -> i64 => |conn| db::create_column(&conn, board_id, &name));
 cmd!(rename_column(id: i64, name: String) -> () => |conn| db::rename_column(&conn, id, &name));
 cmd!(delete_column(id: i64) -> () => |conn| db::delete_column(&conn, id));
@@ -136,6 +146,7 @@ cmd!(move_card(card_id: i64, column_id: i64, before_card_id: Option<i64>) -> () 
 cmd!(delete_card(id: i64) -> () => |conn| db::delete_card(&conn, id));
 
 cmd!(graph_data() -> db::GraphData => |conn| db::graph_data(&conn));
+cmd!(graph_data_for_ai() -> db::GraphData => |conn| db::graph_data_for_ai(&conn));
 cmd!(list_chat_sessions() -> Vec<db::ChatSession> => |conn| db::list_chat_sessions(&conn));
 cmd!(create_chat_session(title: String) -> i64 => |conn| db::create_chat_session(&conn, &title));
 cmd!(rename_chat_session(id: i64, title: String) -> () => |conn| db::rename_chat_session(&conn, id, &title));
@@ -160,7 +171,7 @@ cmd!(add_study_message(session_id: i64, role: String, content: String, sources: 
     let sources = sources.unwrap_or_else(|| serde_json::json!([])).to_string();
     db::add_study_message(&conn, session_id, &role, &content, &sources)
 });
-cmd!(study_notes_context(root_note_id: i64) -> String => |conn| db::study_notes_context(&conn, root_note_id));
+cmd!(study_notes_context(root_note_id: i64) -> db::StudyContext => |conn| db::study_notes_context_info(&conn, root_note_id));
 
 #[derive(serde::Serialize)]
 struct WebSource {
@@ -865,253 +876,6 @@ fn set_data_location(
     Ok(data_location_info(&app_dir, &install, &target_location))
 }
 
-#[derive(serde::Serialize)]
-struct ExportResult {
-    count: usize,
-    tree_count: usize,
-    board_count: usize,
-    directory: String,
-}
-
-fn sanitize_filename_with_fallback(title: &str, fallback: &str) -> String {
-    let cleaned: String = title
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        .collect();
-    let trimmed = cleaned.trim().trim_end_matches('.').trim();
-    let mut base: String = if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.chars().take(80).collect()
-    };
-    while base.ends_with('.') || base.ends_with(' ') {
-        base.pop();
-    }
-    if base.is_empty() {
-        base = fallback.to_string();
-    }
-    let upper = base.to_ascii_uppercase();
-    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.len() == 4
-            && upper.as_bytes()[3].is_ascii_digit());
-    if reserved {
-        base.push('_');
-    }
-    base
-}
-
-fn sanitize_markdown_filename(title: &str) -> String {
-    sanitize_filename_with_fallback(title, "未命名笔记")
-}
-
-fn unique_export_base_with_fallback(
-    dir: &Path,
-    title: &str,
-    fallback: &str,
-    used: &mut HashSet<String>,
-) -> String {
-    let base = sanitize_filename_with_fallback(title, fallback);
-    let mut n = 1;
-    loop {
-        let candidate = if n == 1 {
-            base.clone()
-        } else {
-            format!("{base} ({n})")
-        };
-        let key = candidate.to_lowercase();
-        if !used.contains(&key)
-            && !dir.join(format!("{candidate}.md")).exists()
-            && !dir.join(&candidate).exists()
-        {
-            used.insert(key);
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
-fn unique_export_base(dir: &Path, title: &str, used: &mut HashSet<String>) -> String {
-    unique_export_base_with_fallback(dir, title, "未命名笔记", used)
-}
-
-fn write_export_level(
-    dir: &Path,
-    parent: Option<i64>,
-    notes_by_id: &HashMap<i64, db::ExportNote>,
-    children: &HashMap<Option<i64>, Vec<i64>>,
-    visited: &mut HashSet<i64>,
-    done: &mut usize,
-    total: usize,
-    progress: &mut dyn FnMut(usize, usize),
-) -> Result<usize, String> {
-    let Some(ids) = children.get(&parent) else {
-        return Ok(0);
-    };
-    let mut used = HashSet::new();
-    let mut count = 0;
-    for &id in ids {
-        if !visited.insert(id) {
-            continue;
-        }
-        let Some(note) = notes_by_id.get(&id) else {
-            continue;
-        };
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let base = unique_export_base(dir, &note.title, &mut used);
-        std::fs::write(dir.join(format!("{base}.md")), &note.content)
-            .map_err(|e| format!("写入 {} 失败：{e}", note.title))?;
-        count += 1;
-        *done += 1;
-        progress(*done, total);
-        if children
-            .get(&Some(id))
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-        {
-            let child_dir = dir.join(&base);
-            std::fs::create_dir_all(&child_dir).map_err(|e| e.to_string())?;
-            count += write_export_level(
-                &child_dir,
-                Some(id),
-                notes_by_id,
-                children,
-                visited,
-                done,
-                total,
-                progress,
-            )?;
-        }
-    }
-    Ok(count)
-}
-
-fn export_notes_markdown(
-    conn: &Connection,
-    destination: &Path,
-    progress: &mut dyn FnMut(usize, usize),
-) -> Result<ExportResult, String> {
-    if !destination.is_dir() {
-        return Err("导出目录不存在".into());
-    }
-    let notes = db::list_notes_for_export(conn).map_err(|e| e.to_string())?;
-    let mut notes_by_id = HashMap::new();
-    for note in notes {
-        notes_by_id.insert(note.id, note);
-    }
-    let notes_dir = destination.join("笔记树");
-    let boards_dir = destination.join("看板");
-    std::fs::create_dir_all(&notes_dir).map_err(|e| e.to_string())?;
-
-    let mut children: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
-    for (id, note) in &notes_by_id {
-        if note.board_only {
-            continue;
-        }
-        let parent = match note.parent_id {
-            Some(pid)
-                if pid != *id
-                    && notes_by_id
-                        .get(&pid)
-                        .map(|p| !p.board_only)
-                        .unwrap_or(false) =>
-            {
-                Some(pid)
-            }
-            _ => None,
-        };
-        children.entry(parent).or_default().push(*id);
-    }
-    for list in children.values_mut() {
-        list.sort_by(|a, b| {
-            let ta = notes_by_id.get(a).map(|n| n.title.as_str()).unwrap_or("");
-            let tb = notes_by_id.get(b).map(|n| n.title.as_str()).unwrap_or("");
-            ta.cmp(tb).then_with(|| a.cmp(b))
-        });
-    }
-    let tree_count = notes_by_id.values().filter(|n| !n.board_only).count();
-    let boards = db::list_boards(conn).map_err(|e| e.to_string())?;
-    let mut board_plans = Vec::new();
-    let mut board_count = 0;
-    for board in &boards {
-        let data = db::board_data(conn, board.id).map_err(|e| e.to_string())?;
-        for column in &data.columns {
-            let card_count = data
-                .cards
-                .iter()
-                .filter(|c| c.column_id == column.id && notes_by_id.contains_key(&c.note_id))
-                .count();
-            board_count += card_count;
-        }
-        board_plans.push((board.id, data));
-    }
-    let total = tree_count + board_count;
-    let mut done = 0;
-    progress(0, total);
-
-    let mut visited = HashSet::new();
-    let tree_count = write_export_level(
-        &notes_dir,
-        None,
-        &notes_by_id,
-        &children,
-        &mut visited,
-        &mut done,
-        total,
-        progress,
-    )?;
-
-    let mut board_count = 0;
-    if !boards.is_empty() {
-        std::fs::create_dir_all(&boards_dir).map_err(|e| e.to_string())?;
-        let mut board_used = HashSet::new();
-        for (board_id, data) in board_plans {
-            let board = boards
-                .iter()
-                .find(|b| b.id == board_id)
-                .ok_or_else(|| "看板不存在".to_string())?;
-            let board_base = unique_export_base_with_fallback(
-                &boards_dir,
-                &board.name,
-                "未命名看板",
-                &mut board_used,
-            );
-            let board_dir = boards_dir.join(&board_base);
-            std::fs::create_dir_all(&board_dir).map_err(|e| e.to_string())?;
-            let mut column_used = HashSet::new();
-            for column in &data.columns {
-                let column_base = unique_export_base_with_fallback(
-                    &board_dir,
-                    &column.name,
-                    "未命名列",
-                    &mut column_used,
-                );
-                let column_dir = board_dir.join(&column_base);
-                std::fs::create_dir_all(&column_dir).map_err(|e| e.to_string())?;
-                let mut card_used = HashSet::new();
-                for card in data.cards.iter().filter(|c| c.column_id == column.id) {
-                    let Some(note) = notes_by_id.get(&card.note_id) else {
-                        continue;
-                    };
-                    let base = unique_export_base(&column_dir, &note.title, &mut card_used);
-                    std::fs::write(column_dir.join(format!("{base}.md")), &note.content)
-                        .map_err(|e| format!("写入 {} 失败：{e}", note.title))?;
-                    board_count += 1;
-                    done += 1;
-                    progress(done, total);
-                }
-            }
-        }
-    }
-
-    Ok(ExportResult {
-        count: tree_count + board_count,
-        tree_count,
-        board_count,
-        directory: destination.to_string_lossy().to_string(),
-    })
-}
-
 fn collect_markdown_notes(paths: &[String]) -> Result<Vec<(String, String)>, String> {
     if paths.is_empty() {
         return Err("没有选择 Markdown 文件".into());
@@ -1154,21 +918,68 @@ fn collect_markdown_notes(paths: &[String]) -> Result<Vec<(String, String)>, Str
 }
 
 #[tauri::command]
-fn export_markdown(
+async fn export_markdown(
     app: tauri::AppHandle,
-    state: State<AppState>,
     destination: String,
-) -> Result<ExportResult, String> {
+) -> Result<package::ExportResult, String> {
+    // 数据库快照在锁内快速取完，随后释放数据库锁并在后台线程写文件，避免大库导出卡住界面。
+    let bundle = {
+        let state = app.state::<AppState>();
+        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        package::collect_export_bundle(&conn)?
+    };
+    let emit_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut last_emit = Instant::now();
+        let mut last_percent = u64::MAX;
+        package::export_bundle(
+            &bundle,
+            &PathBuf::from(destination),
+            &mut |done, total| {
+                let percent = if total > 0 {
+                    (done as u64 * 100) / total as u64
+                } else {
+                    0
+                };
+                let force = done == 0 || done == total;
+                if force
+                    || (percent != last_percent
+                        && last_emit.elapsed() >= Duration::from_millis(60))
+                {
+                    last_percent = percent;
+                    last_emit = Instant::now();
+                    let _ = emit_app.emit(
+                        "export-progress",
+                        serde_json::json!({ "done": done, "total": total, "percent": percent }),
+                    );
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn preview_import_package(
+    state: State<AppState>,
+    source: String,
+) -> Result<package::ImportPreview, String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
-    export_notes_markdown(
+    package::preview_import(&conn, &PathBuf::from(source))
+}
+
+#[tauri::command]
+fn apply_import_package(
+    state: State<AppState>,
+    source: String,
+    resolutions: Option<HashMap<String, String>>,
+) -> Result<package::ImportResult, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    package::apply_import(
         &conn,
-        &PathBuf::from(destination),
-        &mut |done, total| {
-            let _ = app.emit(
-                "export-progress",
-                serde_json::json!({ "done": done, "total": total }),
-            );
-        },
+        &PathBuf::from(source),
+        &resolutions.unwrap_or_default(),
     )
 }
 
@@ -1291,6 +1102,35 @@ async fn ai_chat_tools(
     parse_tool_response(&v)
 }
 
+#[tauri::command]
+fn get_mcp_config(app: tauri::AppHandle) -> Result<mcp::McpConfig, String> {
+    mcp::get_config(&app)
+}
+
+#[tauri::command]
+fn set_mcp_enabled(app: tauri::AppHandle, enabled: bool) -> Result<mcp::McpConfig, String> {
+    mcp::set_enabled(&app, enabled)
+}
+
+#[tauri::command]
+fn regenerate_mcp_token(app: tauri::AppHandle) -> Result<mcp::McpConfig, String> {
+    mcp::regenerate_token(&app)
+}
+
+#[tauri::command]
+fn claim_mcp_write(state: State<AppState>, request_id: String) -> bool {
+    mcp::claim_write(&state.mcp, &request_id)
+}
+
+#[tauri::command]
+fn resolve_mcp_write(state: State<AppState>, request_id: String, result: serde_json::Value) {
+    mcp::resolve_write(&state.mcp, &request_id, result);
+}
+
+pub fn run_mcp_bridge() -> i32 {
+    mcp::run_bridge()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1338,12 +1178,19 @@ pub fn run() {
             };
             app.manage(AppState {
                 db: Mutex::new(conn),
+                mcp: mcp::McpState::new(),
             });
+            if let Err(err) = mcp::init_from_settings(app.handle()) {
+                eprintln!("MCP 初始化失败：{err}");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_tree,
+            list_tree_for_ai,
             get_note,
+            get_note_for_ai,
+            set_note_ai_hidden,
             create_note,
             create_board_note,
             update_note,
@@ -1355,13 +1202,17 @@ pub fn run() {
             delete_forever,
             empty_trash,
             search_notes,
+            search_notes_for_ai,
             retrieve_notes,
+            retrieve_notes_for_ai,
             backlinks,
+            backlinks_for_ai,
             list_boards,
             create_board,
             rename_board,
             delete_board,
             board_data,
+            board_data_for_ai,
             create_column,
             rename_column,
             delete_column,
@@ -1377,12 +1228,15 @@ pub fn run() {
             get_data_location,
             set_data_location,
             export_markdown,
+            preview_import_package,
+            apply_import_package,
             import_markdown,
             open_external,
             open_data_dir,
             ai_chat,
             ai_chat_tools,
             graph_data,
+            graph_data_for_ai,
             list_chat_sessions,
             create_chat_session,
             rename_chat_session,
@@ -1400,7 +1254,12 @@ pub fn run() {
             add_study_message,
             study_notes_context,
             web_search,
-            image_search
+            image_search,
+            get_mcp_config,
+            set_mcp_enabled,
+            regenerate_mcp_token,
+            claim_mcp_write,
+            resolve_mcp_write
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1744,71 +1603,23 @@ mod tests {
 
 
     #[test]
-    fn markdown_export_and_import_helpers_preserve_hierarchy_and_content() {
+    fn external_markdown_import_reads_files_and_rejects_bad_extensions() {
         let root = std::env::temp_dir().join(format!(
             "notable_md_test_{}_{}",
             std::process::id(),
             db::now_ms()
         ));
-        let export_dir = root.join("export");
-        std::fs::create_dir_all(&export_dir).unwrap();
-        let conn = db::open(&root.join("source.db")).unwrap();
-        let parent = db::create_note(&conn, None, "父笔记", "父内容").unwrap();
-        db::create_note(&conn, Some(parent), "子笔记", "子内容").unwrap();
-        db::create_note(&conn, None, "同名", "第一篇").unwrap();
-        db::create_note(&conn, None, "同名", "第二篇").unwrap();
-        let mut progress_events = Vec::new();
-        let board = db::create_board(&conn, "看板A").unwrap();
-        let column = db::create_column(&conn, board, "待办").unwrap();
-        let board_note = db::create_board_note(&conn, column).unwrap();
-        db::update_note(&conn, board_note, "看板任务", "任务内容").unwrap();
-        let result = export_notes_markdown(&conn, &export_dir, &mut |done, total| {
-            progress_events.push((done, total));
-        })
-        .unwrap();
-        assert_eq!(result.count, 5);
-        assert_eq!(result.tree_count, 4);
-        assert_eq!(result.board_count, 1);
-        assert_eq!(progress_events.first(), Some(&(0, 5)));
-        assert_eq!(progress_events.last(), Some(&(5, 5)));
-        let notes_dir = export_dir.join("笔记树");
-        let boards_dir = export_dir.join("看板");
-        assert_eq!(std::fs::read_to_string(notes_dir.join("父笔记.md")).unwrap(), "父内容");
-        assert_eq!(
-            std::fs::read_to_string(notes_dir.join("父笔记").join("子笔记.md")).unwrap(),
-            "子内容"
-        );
-        assert_eq!(std::fs::read_to_string(notes_dir.join("同名.md")).unwrap(), "第一篇");
-        assert_eq!(std::fs::read_to_string(notes_dir.join("同名 (2).md")).unwrap(), "第二篇");
-        assert_eq!(
-            std::fs::read_to_string(boards_dir.join("看板A").join("待办").join("看板任务.md")).unwrap(),
-            "任务内容"
-        );
-        assert!(!notes_dir.join("看板任务.md").exists());
-
-        let paths = vec![
-            notes_dir.join("父笔记.md").to_string_lossy().to_string(),
-            notes_dir.join("同名.md").to_string_lossy().to_string(),
-        ];
-        let parsed = collect_markdown_notes(&paths).unwrap();
-        assert_eq!(parsed.len(), 2);
+        std::fs::create_dir_all(&root).unwrap();
+        let md = root.join("父笔记.md");
+        std::fs::write(&md, "父内容").unwrap();
+        let parsed = collect_markdown_notes(&[md.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, "父笔记");
         assert_eq!(parsed[0].1, "父内容");
-        assert_eq!(parsed[1].0, "同名");
-        let target = db::open(&root.join("target.db")).unwrap();
-        let ids = db::import_notes(&target, &parsed).unwrap();
-        assert_eq!(ids.len(), 2);
-        assert_eq!(db::get_note(&target, ids[1]).unwrap().unwrap().title, "同名");
-
-        assert_eq!(sanitize_markdown_filename("a/b:c*?\""), "abc");
-        assert_eq!(sanitize_markdown_filename("  "), "未命名笔记");
-        assert_eq!(sanitize_markdown_filename("CON"), "CON_");
         assert!(collect_markdown_notes(&[]).is_err());
-        assert!(collect_markdown_notes(&[export_dir.join("笔记树").join("父笔记.md").to_string_lossy().to_string()]).is_ok());
         let bad = root.join("bad.txt");
         std::fs::write(&bad, "x").unwrap();
         assert!(collect_markdown_notes(&[bad.to_string_lossy().to_string()]).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
-
 }

@@ -41,6 +41,15 @@ function open(fields) {
   })
 }
 
+export function cancelDialog() {
+  if (!dialog.open || !dialog.resolve) return
+  const resolve = dialog.resolve
+  const value = dialog.choices ? null : dialog.mode === 'alert' ? true : false
+  dialog.open = false
+  dialog.resolve = null
+  resolve(value)
+}
+
 export const confirmDialog = ({ title, message = '', confirmText = '确定', danger = false }) =>
   open({ mode: 'confirm', title, message, confirmText, danger })
 

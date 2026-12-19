@@ -129,6 +129,12 @@ const cancelRename = () => {
       <span v-if="state.boardNoteIds.includes(node.id)" class="tree-board-mark" title="在看板中"
         ><Icon name="board" :size="12"
       /></span>
+      <span
+        v-if="node.ai_hidden_effective"
+        class="tree-board-mark tree-ai-hidden"
+        :title="node.ai_hidden ? '对 AI 隐藏（含子笔记）' : '继承自父笔记：对 AI 隐藏'"
+        ><Icon name="eye-off" :size="12"
+      /></span>
       <span v-if="!state.batchMode" class="row-actions">
         <button title="新建子笔记" aria-label="新建子笔记" @click.stop="emit('add-child', node.id)">
           <Icon name="plus" :size="13" />

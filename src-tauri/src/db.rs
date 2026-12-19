@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
+use std::collections::HashSet;
 
 #[cfg(test)]
 #[path = "db_tests.rs"]
@@ -8,19 +9,25 @@ mod db_tests;
 #[derive(Serialize, Clone)]
 pub struct NoteMeta {
     pub id: i64,
+    pub uid: String,
     pub parent_id: Option<i64>,
     pub title: String,
     pub updated_at: i64,
     pub board_only: bool,
+    pub ai_hidden: bool,
+    pub ai_hidden_effective: bool,
 }
 
 #[derive(Serialize, Clone)]
 pub struct Note {
     pub id: i64,
+    pub uid: String,
     pub parent_id: Option<i64>,
     pub title: String,
     pub content: String,
     pub updated_at: i64,
+    pub ai_hidden: bool,
+    pub ai_hidden_effective: bool,
 }
 
 #[derive(Serialize)]
@@ -31,12 +38,15 @@ pub struct Hit {
     pub updated_at: i64,
 }
 
+#[derive(Clone)]
 pub struct ExportNote {
     pub id: i64,
+    pub uid: String,
     pub parent_id: Option<i64>,
     pub title: String,
     pub content: String,
     pub board_only: bool,
+    pub ai_hidden: bool,
 }
 
 #[derive(Serialize)]
@@ -50,12 +60,14 @@ pub struct SearchHit {
 #[derive(Serialize)]
 pub struct Board {
     pub id: i64,
+    pub uid: String,
     pub name: String,
 }
 
 #[derive(Serialize)]
 pub struct Column {
     pub id: i64,
+    pub uid: String,
     pub board_id: i64,
     pub name: String,
     pub position: i64,
@@ -64,6 +76,7 @@ pub struct Column {
 #[derive(Serialize)]
 pub struct Card {
     pub id: i64,
+    pub uid: String,
     pub column_id: i64,
     pub note_id: i64,
     pub position: i64,
@@ -107,10 +120,13 @@ pub struct StoredMessage {
 #[derive(Serialize, Clone)]
 pub struct GraphNode {
     pub id: i64,
+    pub uid: String,
     pub title: String,
     pub parent_id: Option<i64>,
     pub board_only: bool,
     pub created_at: i64,
+    pub ai_hidden: bool,
+    pub ai_hidden_effective: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -123,6 +139,13 @@ pub struct GraphLink {
 pub struct GraphData {
     pub nodes: Vec<GraphNode>,
     pub links: Vec<GraphLink>,
+}
+
+#[derive(Serialize)]
+pub struct StudyContext {
+    pub content: String,
+    pub hidden_excluded: usize,
+    pub root_hidden: bool,
 }
 
 pub fn now_ms() -> i64 {
@@ -138,7 +161,9 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes(
            updated_at INTEGER NOT NULL,
            deleted_at INTEGER,
            trash_root INTEGER,
-           board_only INTEGER NOT NULL DEFAULT 0
+           board_only INTEGER NOT NULL DEFAULT 0,
+           uid TEXT NOT NULL DEFAULT '',
+           ai_hidden INTEGER NOT NULL DEFAULT 0
          );
          CREATE INDEX IF NOT EXISTS idx_notes_parent ON notes(parent_id);
          CREATE TABLE IF NOT EXISTS links(
@@ -150,19 +175,22 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes(
          CREATE TABLE IF NOT EXISTS boards(
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            name TEXT NOT NULL,
-           position INTEGER NOT NULL DEFAULT 0
+           position INTEGER NOT NULL DEFAULT 0,
+           uid TEXT NOT NULL DEFAULT ''
          );
          CREATE TABLE IF NOT EXISTS columns(
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
            name TEXT NOT NULL,
-           position INTEGER NOT NULL DEFAULT 0
+           position INTEGER NOT NULL DEFAULT 0,
+           uid TEXT NOT NULL DEFAULT ''
          );
          CREATE TABLE IF NOT EXISTS cards(
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            column_id INTEGER NOT NULL REFERENCES columns(id) ON DELETE CASCADE,
            note_id INTEGER NOT NULL,
-           position INTEGER NOT NULL DEFAULT 0
+           position INTEGER NOT NULL DEFAULT 0,
+           uid TEXT NOT NULL DEFAULT ''
          );
          CREATE TABLE IF NOT EXISTS settings(
            key TEXT PRIMARY KEY,
@@ -209,15 +237,149 @@ fn meta(r: &Row) -> rusqlite::Result<NoteMeta> {
         title: r.get(2)?,
         updated_at: r.get(3)?,
         board_only: r.get::<_, i64>(4)? != 0,
+        uid: r.get(5)?,
+        ai_hidden: r.get::<_, i64>(6)? != 0,
+        ai_hidden_effective: false,
     })
+}
+
+pub fn new_uid(conn: &Connection) -> rusqlite::Result<String> {
+    conn.query_row(
+        "SELECT lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))),2) || '-' || substr('89ab',(random() & 3) + 1,1) || substr(lower(hex(randomblob(2))),2) || '-' || lower(hex(randomblob(6)))",
+        [],
+        |r| r.get(0),
+    )
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
+    if !has_column(conn, table, column)? {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+    }
+    Ok(())
+}
+
+fn backfill_uids(conn: &Connection, table: &str) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("SELECT id FROM {table} WHERE uid IS NULL OR uid=''"))?;
+    let ids: Vec<i64> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for id in ids {
+        let uid = new_uid(conn)?;
+        conn.execute(
+            &format!("UPDATE {table} SET uid=?2 WHERE id=?1"),
+            params![id, uid],
+        )?;
+    }
+    conn.execute_batch(&format!(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid);"
+    ))?;
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_column(conn, "notes", "uid", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "notes", "ai_hidden", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "boards", "uid", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "columns", "uid", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "cards", "uid", "TEXT NOT NULL DEFAULT ''")?;
+    for table in ["notes", "boards", "columns", "cards"] {
+        backfill_uids(conn, table)?;
+    }
+    Ok(())
 }
 
 fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     conn.execute_batch(SCHEMA)?;
+    migrate(conn)?;
     promote_orphan_board_notes(conn)?;
     ensure_defaults(conn)?;
     Ok(())
+}
+
+pub fn hidden_note_ids(conn: &Connection) -> rusqlite::Result<HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE hidden(id, depth) AS (
+           SELECT id, 0 FROM notes WHERE ai_hidden=1 AND deleted_at IS NULL
+           UNION ALL
+           SELECT n.id, h.depth + 1 FROM notes n JOIN hidden h ON n.parent_id = h.id
+             WHERE n.deleted_at IS NULL AND h.depth < 64
+         )
+         SELECT id FROM hidden",
+    )?;
+    let ids = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<HashSet<i64>>>()?;
+    Ok(ids)
+}
+
+pub fn is_note_hidden_effective(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "WITH RECURSIVE chain(id, parent_id, ai_hidden, depth) AS (
+           SELECT id, parent_id, ai_hidden, 0 FROM notes WHERE id=?1
+           UNION ALL
+           SELECT n.id, n.parent_id, n.ai_hidden, c.depth + 1
+             FROM notes n JOIN chain c ON n.id = c.parent_id WHERE c.depth < 64
+         )
+         SELECT EXISTS(SELECT 1 FROM chain WHERE ai_hidden=1)",
+        params![id],
+        |r| r.get::<_, i64>(0).map(|v| v != 0),
+    )
+}
+
+fn apply_effective_hidden(conn: &Connection, notes: &mut [NoteMeta]) -> rusqlite::Result<()> {
+    let hidden = hidden_note_ids(conn)?;
+    for note in notes {
+        note.ai_hidden_effective = hidden.contains(&note.id);
+    }
+    Ok(())
+}
+
+pub fn redact_hidden_links_with_set(content: &str, hidden: &HashSet<i64>) -> String {
+    if hidden.is_empty() || !content.contains("](note:") {
+        return content.to_string();
+    }
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(pos) = rest.find("](note:") {
+        let after = &rest[pos + 7..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let target = digits.parse::<i64>().ok();
+        let target_end = pos + 7 + digits.len();
+        if let Some(id) = target {
+            if hidden.contains(&id) {
+                let prefix = &rest[..pos];
+                if let Some(open) = prefix.rfind('[') {
+                    out.push_str(&rest[..open]);
+                    out.push_str("[已隐藏笔记]");
+                    rest = &rest[target_end..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(&rest[..target_end]);
+        rest = &rest[target_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn redact_hidden_links(conn: &Connection, content: &str) -> rusqlite::Result<String> {
+    let hidden = hidden_note_ids(conn)?;
+    Ok(redact_hidden_links_with_set(content, &hidden))
 }
 
 fn promote_orphan_board_notes(conn: &Connection) -> rusqlite::Result<()> {
@@ -239,6 +401,11 @@ fn open_memory() -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+#[cfg(test)]
+pub(crate) fn test_prepare(conn: &Connection) -> rusqlite::Result<()> {
+    prepare(conn)
+}
+
 fn ensure_defaults(conn: &Connection) -> rusqlite::Result<()> {
     let seeded: Option<String> = conn
         .query_row("SELECT value FROM settings WHERE key='seeded'", [], |r| {
@@ -252,15 +419,17 @@ fn ensure_defaults(conn: &Connection) -> rusqlite::Result<()> {
     let board_count: i64 = conn.query_row("SELECT COUNT(*) FROM boards", [], |r| r.get(0))?;
     let note_count: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))?;
     if board_count == 0 && note_count == 0 {
+        let board_uid = new_uid(conn)?;
         conn.execute(
-            "INSERT INTO boards(name, position) VALUES('我的看板', 0)",
-            [],
+            "INSERT INTO boards(name, position, uid) VALUES('我的看板', 0, ?1)",
+            params![board_uid],
         )?;
         let bid = conn.last_insert_rowid();
         for (i, name) in ["待办", "进行中", "完成"].iter().enumerate() {
+            let col_uid = new_uid(conn)?;
             conn.execute(
-                "INSERT INTO columns(board_id, name, position) VALUES(?1, ?2, ?3)",
-                params![bid, name, i as i64],
+                "INSERT INTO columns(board_id, name, position, uid) VALUES(?1, ?2, ?3, ?4)",
+                params![bid, name, i as i64, col_uid],
             )?;
         }
     }
@@ -289,16 +458,59 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Resul
 }
 
 pub fn list_tree(conn: &Connection) -> rusqlite::Result<Vec<NoteMeta>> {
-    let mut stmt = conn.prepare("SELECT id, parent_id, title, updated_at, board_only FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC")?;
+    let mut stmt = conn.prepare("SELECT id, parent_id, title, updated_at, board_only, uid, ai_hidden FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC")?;
     let rows = stmt.query_map([], meta)?;
-    rows.collect()
+    let mut notes = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    apply_effective_hidden(conn, &mut notes)?;
+    Ok(notes)
+}
+
+pub fn list_tree_for_ai(conn: &Connection) -> rusqlite::Result<Vec<NoteMeta>> {
+    let mut notes = list_tree(conn)?;
+    notes.retain(|n| !n.ai_hidden_effective);
+    Ok(notes)
 }
 
 pub fn get_note(conn: &Connection, id: i64) -> rusqlite::Result<Option<Note>> {
-    conn.query_row("SELECT id, parent_id, title, content, updated_at FROM notes WHERE id=?1 AND deleted_at IS NULL",
+    let note = conn.query_row("SELECT id, parent_id, title, content, updated_at, uid, ai_hidden FROM notes WHERE id=?1 AND deleted_at IS NULL",
         params![id], |r| {
-            Ok(Note { id: r.get(0)?, parent_id: r.get(1)?, title: r.get(2)?, content: r.get(3)?, updated_at: r.get(4)? })
-        }).optional()
+            Ok(Note {
+                id: r.get(0)?,
+                parent_id: r.get(1)?,
+                title: r.get(2)?,
+                content: r.get(3)?,
+                updated_at: r.get(4)?,
+                uid: r.get(5)?,
+                ai_hidden: r.get::<_, i64>(6)? != 0,
+                ai_hidden_effective: false,
+            })
+        }).optional()?;
+    if let Some(mut note) = note {
+        note.ai_hidden_effective = is_note_hidden_effective(conn, note.id)?;
+        return Ok(Some(note));
+    }
+    Ok(None)
+}
+
+pub fn get_note_for_ai(conn: &Connection, id: i64) -> rusqlite::Result<Option<Note>> {
+    // 对外部 AI 统一用“未找到”语义，不返回隐藏笔记是否存在。
+    let Some(mut note) = get_note(conn, id)? else { return Ok(None); };
+    if note.ai_hidden_effective {
+        return Ok(None);
+    }
+    note.content = redact_hidden_links(conn, &note.content)?;
+    Ok(Some(note))
+}
+
+pub fn set_note_ai_hidden(conn: &Connection, id: i64, hidden: bool) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "UPDATE notes SET ai_hidden=?2, updated_at=?3 WHERE id=?1 AND deleted_at IS NULL",
+        params![id, if hidden { 1 } else { 0 }, now_ms()],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
 }
 
 fn parent_deleted(conn: &Connection, pid: i64) -> rusqlite::Result<Option<Option<i64>>> {
@@ -333,9 +545,10 @@ pub fn create_note(
     }
     let now = now_ms();
     let tx = conn.unchecked_transaction()?;
+    let uid = new_uid(&tx)?;
     tx.execute(
-        "INSERT INTO notes(parent_id,title,content,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)",
-        params![parent_id, title, content, now],
+        "INSERT INTO notes(parent_id,title,content,created_at,updated_at,uid) VALUES(?1,?2,?3,?4,?4,?5)",
+        params![parent_id, title, content, now, uid],
     )?;
     let id = tx.last_insert_rowid();
     sync_links(&tx, id, content)?;
@@ -345,15 +558,17 @@ pub fn create_note(
 
 pub fn list_notes_for_export(conn: &Connection) -> rusqlite::Result<Vec<ExportNote>> {
     let mut stmt = conn.prepare(
-        "SELECT id, parent_id, title, content, board_only FROM notes WHERE deleted_at IS NULL ORDER BY id",
+        "SELECT id, parent_id, title, content, board_only, uid, ai_hidden FROM notes WHERE deleted_at IS NULL ORDER BY id",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(ExportNote {
             id: r.get(0)?,
+            uid: r.get(5)?,
             parent_id: r.get(1)?,
             title: r.get(2)?,
             content: r.get(3)?,
             board_only: r.get::<_, i64>(4)? != 0,
+            ai_hidden: r.get::<_, i64>(6)? != 0,
         })
     })?;
     rows.collect()
@@ -367,9 +582,10 @@ pub fn import_notes(
     let now = now_ms();
     let mut ids = Vec::with_capacity(notes.len());
     for (title, content) in notes {
+        let uid = new_uid(&tx)?;
         tx.execute(
-            "INSERT INTO notes(parent_id,title,content,created_at,updated_at) VALUES(NULL,?1,?2,?3,?3)",
-            params![title, content, now],
+            "INSERT INTO notes(parent_id,title,content,created_at,updated_at,uid) VALUES(NULL,?1,?2,?3,?3,?4)",
+            params![title, content, now, uid],
         )?;
         let id = tx.last_insert_rowid();
         sync_links(&tx, id, content)?;
@@ -382,11 +598,13 @@ pub fn import_notes(
 pub fn create_board_note(conn: &Connection, column_id: i64) -> rusqlite::Result<i64> {
     let now = now_ms();
     let tx = conn.unchecked_transaction()?;
-    tx.execute("INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only) VALUES(NULL,'新任务','',?1,?1,1)",
-        params![now])?;
+    let note_uid = new_uid(&tx)?;
+    tx.execute("INSERT INTO notes(parent_id,title,content,created_at,updated_at,board_only,uid) VALUES(NULL,'新任务','',?1,?1,1,?2)",
+        params![now, note_uid])?;
     let id = tx.last_insert_rowid();
-    tx.execute("INSERT INTO cards(column_id,note_id,position) VALUES(?1,?2,(SELECT COALESCE(MAX(position),-1)+1 FROM cards WHERE column_id=?1))",
-        params![column_id, id])?;
+    let card_uid = new_uid(&tx)?;
+    tx.execute("INSERT INTO cards(column_id,note_id,position,uid) VALUES(?1,?2,(SELECT COALESCE(MAX(position),-1)+1 FROM cards WHERE column_id=?1),?3)",
+        params![column_id, id, card_uid])?;
     tx.commit()?;
     Ok(id)
 }
@@ -466,7 +684,7 @@ pub fn delete_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 }
 
 pub fn list_trash(conn: &Connection) -> rusqlite::Result<Vec<NoteMeta>> {
-    let mut stmt = conn.prepare("SELECT id, parent_id, title, updated_at, board_only FROM notes WHERE deleted_at IS NOT NULL AND id=trash_root ORDER BY deleted_at DESC")?;
+    let mut stmt = conn.prepare("SELECT id, parent_id, title, updated_at, board_only, uid, ai_hidden FROM notes WHERE deleted_at IS NOT NULL AND id=trash_root ORDER BY deleted_at DESC")?;
     let rows = stmt.query_map([], meta)?;
     rows.collect()
 }
@@ -548,7 +766,77 @@ pub fn search(conn: &Connection, q: &str) -> rusqlite::Result<Vec<SearchHit>> {
     rows.collect()
 }
 
+pub fn search_for_ai(conn: &Connection, q: &str) -> rusqlite::Result<Vec<SearchHit>> {
+    let needle = q.to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hidden = hidden_note_ids(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, title, content, updated_at FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut out = Vec::new();
+    for (id, title, content, updated_at) in rows {
+        if hidden.contains(&id) {
+            continue;
+        }
+        let content = redact_hidden_links_with_set(&content, &hidden);
+        let lower_title = title.to_lowercase();
+        let lower_content = content.to_lowercase();
+        if !lower_title.contains(&needle) && !lower_content.contains(&needle) {
+            continue;
+        }
+        let snippet = if let Some(byte_pos) = lower_content.find(&needle) {
+            let char_pos = lower_content[..byte_pos].chars().count();
+            let chars: Vec<char> = content.chars().collect();
+            let start = char_pos.saturating_sub(30);
+            chars.into_iter().skip(start).take(140).collect()
+        } else {
+            content.chars().take(140).collect()
+        };
+        out.push(SearchHit {
+            id,
+            title,
+            snippet,
+            updated_at,
+        });
+        if out.len() >= 60 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 pub fn retrieve(conn: &Connection, terms: &[String], limit: usize) -> rusqlite::Result<Vec<Hit>> {
+    retrieve_filtered(conn, terms, limit, false)
+}
+
+pub fn retrieve_for_ai(conn: &Connection, terms: &[String], limit: usize) -> rusqlite::Result<Vec<Hit>> {
+    retrieve_filtered(conn, terms, limit, true)
+}
+
+fn retrieve_filtered(
+    conn: &Connection,
+    terms: &[String],
+    limit: usize,
+    hide_hidden: bool,
+) -> rusqlite::Result<Vec<Hit>> {
+    let hidden = if hide_hidden {
+        hidden_note_ids(conn)?
+    } else {
+        HashSet::new()
+    };
     let mut stmt =
         conn.prepare("SELECT id, title, content, updated_at FROM notes WHERE deleted_at IS NULL")?;
     let notes = stmt
@@ -566,7 +854,17 @@ pub fn retrieve(conn: &Connection, terms: &[String], limit: usize) -> rusqlite::
     let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
     let mut df = vec![0usize; terms.len()];
     let mut candidates: Vec<(i64, i64, Vec<bool>, Vec<bool>)> = Vec::new();
+    let mut total = 0usize;
     for (id, title, content, updated_at) in &notes {
+        if hide_hidden && hidden.contains(id) {
+            continue;
+        }
+        total += 1;
+        let content = if hide_hidden {
+            redact_hidden_links_with_set(content, &hidden)
+        } else {
+            content.clone()
+        };
         let lower_title = title.to_lowercase();
         let lower_content = content.to_lowercase();
         let (mut present, mut in_title, mut any) = (
@@ -588,7 +886,7 @@ pub fn retrieve(conn: &Connection, terms: &[String], limit: usize) -> rusqlite::
             candidates.push((*id, *updated_at, present, in_title));
         }
     }
-    let total = notes.len() as f64;
+    let total = total as f64;
     let mut scored: Vec<(f64, i64, i64)> = candidates
         .into_iter()
         .map(|(id, updated_at, present, in_title)| {
@@ -612,7 +910,12 @@ pub fn retrieve(conn: &Connection, terms: &[String], limit: usize) -> rusqlite::
     scored.truncate(limit);
     let mut result = Vec::new();
     for (_, _, id) in scored {
-        if let Some(note) = get_note(conn, id)? {
+        let note = if hide_hidden {
+            get_note_for_ai(conn, id)?
+        } else {
+            get_note(conn, id)?
+        };
+        if let Some(note) = note {
             result.push(Hit {
                 id: note.id,
                 title: note.title,
@@ -625,10 +928,22 @@ pub fn retrieve(conn: &Connection, terms: &[String], limit: usize) -> rusqlite::
 }
 
 pub fn backlinks(conn: &Connection, id: i64) -> rusqlite::Result<Vec<NoteMeta>> {
-    let mut stmt = conn.prepare("SELECT n.id, n.parent_id, n.title, n.updated_at, n.board_only
+    let mut stmt = conn.prepare("SELECT n.id, n.parent_id, n.title, n.updated_at, n.board_only, n.uid, n.ai_hidden
         FROM links l JOIN notes n ON n.id=l.from_id WHERE l.to_id=?1 AND n.deleted_at IS NULL ORDER BY n.updated_at DESC")?;
     let rows = stmt.query_map(params![id], meta)?;
-    rows.collect()
+    let mut notes = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    apply_effective_hidden(conn, &mut notes)?;
+    Ok(notes)
+}
+
+pub fn backlinks_for_ai(conn: &Connection, id: i64) -> rusqlite::Result<Vec<NoteMeta>> {
+    let hidden = hidden_note_ids(conn)?;
+    if hidden.contains(&id) {
+        return Ok(Vec::new());
+    }
+    let mut notes = backlinks(conn, id)?;
+    notes.retain(|n| !n.ai_hidden_effective);
+    Ok(notes)
 }
 
 fn parse_links(content: &str) -> Vec<i64> {
@@ -647,7 +962,7 @@ fn parse_links(content: &str) -> Vec<i64> {
     ids
 }
 
-fn sync_links(conn: &Connection, from_id: i64, content: &str) -> rusqlite::Result<()> {
+pub(crate) fn sync_links(conn: &Connection, from_id: i64, content: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM links WHERE from_id=?1", params![from_id])?;
     for to_id in parse_links(content) {
         conn.execute(
@@ -659,18 +974,20 @@ fn sync_links(conn: &Connection, from_id: i64, content: &str) -> rusqlite::Resul
 }
 
 pub fn list_boards(conn: &Connection) -> rusqlite::Result<Vec<Board>> {
-    let mut stmt = conn.prepare("SELECT id, name FROM boards ORDER BY position, id")?;
+    let mut stmt = conn.prepare("SELECT id, uid, name FROM boards ORDER BY position, id")?;
     let rows = stmt.query_map([], |r| {
         Ok(Board {
             id: r.get(0)?,
-            name: r.get(1)?,
+            uid: r.get(1)?,
+            name: r.get(2)?,
         })
     })?;
     rows.collect()
 }
 
 pub fn create_board(conn: &Connection, name: &str) -> rusqlite::Result<i64> {
-    conn.execute("INSERT INTO boards(name, position) VALUES(?1, (SELECT COALESCE(MAX(position),-1)+1 FROM boards))", params![name])?;
+    let uid = new_uid(conn)?;
+    conn.execute("INSERT INTO boards(name, position, uid) VALUES(?1, (SELECT COALESCE(MAX(position),-1)+1 FROM boards), ?2)", params![name, uid])?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -692,8 +1009,16 @@ pub fn delete_board(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 }
 
 pub fn board_data(conn: &Connection, board_id: i64) -> rusqlite::Result<BoardData> {
+    board_data_filtered(conn, board_id, false)
+}
+
+pub fn board_data_for_ai(conn: &Connection, board_id: i64) -> rusqlite::Result<BoardData> {
+    board_data_filtered(conn, board_id, true)
+}
+
+fn board_data_filtered(conn: &Connection, board_id: i64, hide_hidden: bool) -> rusqlite::Result<BoardData> {
     let mut cstmt = conn.prepare(
-        "SELECT id, board_id, name, position FROM columns WHERE board_id=?1 ORDER BY position, id",
+        "SELECT id, board_id, name, position, uid FROM columns WHERE board_id=?1 ORDER BY position, id",
     )?;
     let columns = cstmt
         .query_map(params![board_id], |r| {
@@ -702,15 +1027,16 @@ pub fn board_data(conn: &Connection, board_id: i64) -> rusqlite::Result<BoardDat
                 board_id: r.get(1)?,
                 name: r.get(2)?,
                 position: r.get(3)?,
+                uid: r.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut kstmt = conn.prepare(
-        "SELECT c.id, c.column_id, c.note_id, c.position, n.title
+        "SELECT c.id, c.column_id, c.note_id, c.position, n.title, c.uid
         FROM cards c JOIN notes n ON n.id=c.note_id AND n.deleted_at IS NULL
         WHERE c.column_id IN (SELECT id FROM columns WHERE board_id=?1) ORDER BY c.position, c.id",
     )?;
-    let cards = kstmt
+    let mut cards = kstmt
         .query_map(params![board_id], |r| {
             Ok(Card {
                 id: r.get(0)?,
@@ -718,15 +1044,21 @@ pub fn board_data(conn: &Connection, board_id: i64) -> rusqlite::Result<BoardDat
                 note_id: r.get(2)?,
                 position: r.get(3)?,
                 title: r.get(4)?,
+                uid: r.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if hide_hidden {
+        let hidden = hidden_note_ids(conn)?;
+        cards.retain(|c| !hidden.contains(&c.note_id));
+    }
     Ok(BoardData { columns, cards })
 }
 
 pub fn create_column(conn: &Connection, board_id: i64, name: &str) -> rusqlite::Result<i64> {
-    conn.execute("INSERT INTO columns(board_id, name, position) VALUES(?1, ?2, (SELECT COALESCE(MAX(position),-1)+1 FROM columns WHERE board_id=?1))",
-        params![board_id, name])?;
+    let uid = new_uid(conn)?;
+    conn.execute("INSERT INTO columns(board_id, name, position, uid) VALUES(?1, ?2, (SELECT COALESCE(MAX(position),-1)+1 FROM columns WHERE board_id=?1), ?3)",
+        params![board_id, name, uid])?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -780,8 +1112,9 @@ pub fn create_card(conn: &Connection, column_id: i64, note_id: i64) -> rusqlite:
             ))
         }
     }
-    conn.execute("INSERT INTO cards(column_id, note_id, position) VALUES(?1, ?2, (SELECT COALESCE(MAX(position),-1)+1 FROM cards WHERE column_id=?1))",
-        params![column_id, note_id])?;
+    let uid = new_uid(conn)?;
+    conn.execute("INSERT INTO cards(column_id, note_id, position, uid) VALUES(?1, ?2, (SELECT COALESCE(MAX(position),-1)+1 FROM cards WHERE column_id=?1), ?3)",
+        params![column_id, note_id, uid])?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -859,27 +1192,43 @@ pub fn delete_card(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 }
 
 pub fn graph_data(conn: &Connection) -> rusqlite::Result<GraphData> {
+    graph_data_filtered(conn, false)
+}
+
+pub fn graph_data_for_ai(conn: &Connection) -> rusqlite::Result<GraphData> {
+    graph_data_filtered(conn, true)
+}
+
+fn graph_data_filtered(conn: &Connection, hide_hidden: bool) -> rusqlite::Result<GraphData> {
+    let hidden = if hide_hidden { hidden_note_ids(conn)? } else { HashSet::new() };
     let mut nstmt = conn.prepare(
-        "SELECT id, title, parent_id, board_only, created_at FROM notes WHERE deleted_at IS NULL ORDER BY id",
+        "SELECT id, title, parent_id, board_only, created_at, uid, ai_hidden FROM notes WHERE deleted_at IS NULL ORDER BY id",
     )?;
-    let nodes = nstmt
+    let mut nodes = nstmt
         .query_map([], |r| {
+            let id: i64 = r.get(0)?;
             Ok(GraphNode {
-                id: r.get(0)?,
+                id,
                 title: r.get(1)?,
                 parent_id: r.get(2)?,
                 board_only: r.get::<_, i64>(3)? != 0,
                 created_at: r.get(4)?,
+                uid: r.get(5)?,
+                ai_hidden: r.get::<_, i64>(6)? != 0,
+                ai_hidden_effective: hidden.contains(&id),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if hide_hidden {
+        nodes.retain(|n| !hidden.contains(&n.id));
+    }
     let mut lstmt = conn.prepare(
         "SELECT l.from_id, l.to_id FROM links l
          JOIN notes a ON a.id = l.from_id AND a.deleted_at IS NULL
          JOIN notes b ON b.id = l.to_id AND b.deleted_at IS NULL
          ORDER BY l.from_id, l.to_id",
     )?;
-    let links = lstmt
+    let mut links = lstmt
         .query_map([], |r| {
             Ok(GraphLink {
                 source: r.get(0)?,
@@ -887,6 +1236,9 @@ pub fn graph_data(conn: &Connection) -> rusqlite::Result<GraphData> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if hide_hidden {
+        links.retain(|l| !hidden.contains(&l.source) && !hidden.contains(&l.target));
+    }
     Ok(GraphData { nodes, links })
 }
 
@@ -1087,9 +1439,10 @@ pub fn create_study_session(
             }
         }
         None => {
+            let uid = new_uid(&tx).map_err(|e| e.to_string())?;
             tx.execute(
-                "INSERT INTO notes(parent_id,title,content,created_at,updated_at) VALUES(NULL,?1,'',?2,?2)",
-                params![title, now],
+                "INSERT INTO notes(parent_id,title,content,created_at,updated_at,uid) VALUES(NULL,?1,'',?2,?2,?3)",
+                params![title, now, uid],
             )
             .map_err(|e| e.to_string())?;
             tx.last_insert_rowid()
@@ -1184,7 +1537,17 @@ pub fn add_study_message(
     Ok(id)
 }
 
+#[cfg(test)]
 pub fn study_notes_context(conn: &Connection, root_note_id: i64) -> rusqlite::Result<String> {
+    Ok(study_notes_context_info(conn, root_note_id)?.content)
+}
+
+pub fn study_notes_context_info(
+    conn: &Connection,
+    root_note_id: i64,
+) -> rusqlite::Result<StudyContext> {
+    let hidden = hidden_note_ids(conn)?;
+    let root_hidden = hidden.contains(&root_note_id);
     let mut stmt = conn.prepare(
         "WITH RECURSIVE sub(id, depth) AS (
            SELECT id, 0 FROM notes WHERE id=?1 AND deleted_at IS NULL
@@ -1203,9 +1566,28 @@ pub fn study_notes_context(conn: &Connection, root_note_id: i64) -> rusqlite::Re
             r.get::<_, String>(3)?,
         ))
     })?;
-    let nodes = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let all_nodes = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let hidden_excluded = all_nodes
+        .iter()
+        .filter(|(id, _, _, _)| hidden.contains(id))
+        .count();
+    if root_hidden {
+        return Ok(StudyContext {
+            content: String::new(),
+            hidden_excluded,
+            root_hidden: true,
+        });
+    }
+    let nodes: Vec<_> = all_nodes
+        .into_iter()
+        .filter(|(id, _, _, _)| !hidden.contains(id))
+        .collect();
     if nodes.is_empty() {
-        return Ok(String::new());
+        return Ok(StudyContext {
+            content: String::new(),
+            hidden_excluded,
+            root_hidden: false,
+        });
     }
     const MAX_TOTAL: usize = 12000;
     const MAX_NOTE: usize = 4000;
@@ -1221,6 +1603,7 @@ pub fn study_notes_context(conn: &Connection, root_note_id: i64) -> rusqlite::Re
         } else {
             out.push_str(&format!("\n## 子笔记：{}\n", title));
         }
+        let content = redact_hidden_links_with_set(content, &hidden);
         let text = content.trim();
         if text.is_empty() {
             continue;
@@ -1238,7 +1621,11 @@ pub fn study_notes_context(conn: &Connection, root_note_id: i64) -> rusqlite::Re
         }
         out.push('\n');
     }
-    Ok(out)
+    Ok(StudyContext {
+        content: out,
+        hidden_excluded,
+        root_hidden: false,
+    })
 }
 
 #[cfg(test)]
@@ -1557,4 +1944,98 @@ mod tests {
         assert!(hits.iter().any(|h| h.id == title));
         assert!(hits.iter().any(|h| h.id == deep));
     }
+    #[test]
+    fn migration_backfills_stable_uids_and_hidden_flag() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER, title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER, trash_root INTEGER, board_only INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE boards(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE columns(id INTEGER PRIMARY KEY AUTOINCREMENT, board_id INTEGER NOT NULL, name TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE cards(id INTEGER PRIMARY KEY AUTOINCREMENT, column_id INTEGER NOT NULL, note_id INTEGER NOT NULL, position INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO notes(parent_id,title,content,created_at,updated_at) VALUES(NULL,'旧笔记','正文',1,1);
+             INSERT INTO boards(name,position) VALUES('旧看板',0);
+             INSERT INTO columns(board_id,name,position) VALUES(1,'旧列',0);
+             INSERT INTO cards(column_id,note_id,position) VALUES(1,1,0);",
+        )
+        .unwrap();
+        prepare(&conn).unwrap();
+        let note = list_tree(&conn).unwrap().pop().unwrap();
+        assert!(!note.uid.is_empty());
+        assert!(!note.ai_hidden);
+        let boards = list_boards(&conn).unwrap();
+        assert!(!boards[0].uid.is_empty());
+        let data = board_data(&conn, boards[0].id).unwrap();
+        assert!(!data.columns[0].uid.is_empty());
+        assert!(!data.cards[0].uid.is_empty());
+        // 再次 prepare 不应改变已有 uid。
+        let old_uid = note.uid.clone();
+        prepare(&conn).unwrap();
+        assert_eq!(list_tree(&conn).unwrap()[0].uid, old_uid);
+    }
+
+    #[test]
+    fn ai_hidden_inherits_filters_and_redacts_links() {
+        let conn = open_memory().unwrap();
+        let visible = mk(&conn, "公开", None);
+        let hidden = mk(&conn, "秘密", None);
+        let inherited = mk(&conn, "继承", Some(hidden));
+        set_note_ai_hidden(&conn, hidden, true).unwrap();
+        let tree = list_tree(&conn).unwrap();
+        let by_id = |id: i64| tree.iter().find(|n| n.id == id).unwrap();
+        assert!(!by_id(visible).ai_hidden_effective);
+        assert!(by_id(hidden).ai_hidden_effective);
+        assert!(by_id(inherited).ai_hidden_effective);
+        assert_eq!(list_tree_for_ai(&conn).unwrap().len(), 1);
+        assert!(get_note_for_ai(&conn, hidden).unwrap().is_none());
+        assert!(get_note_for_ai(&conn, inherited).unwrap().is_none());
+        set_note_ai_hidden(&conn, visible, false).unwrap();
+        let content = format!(
+            "公开内容 [秘密](note:{hidden}) [继承](note:{inherited}) [普通](note:{visible})"
+        );
+        update_note(&conn, visible, "公开", &content).unwrap();
+        let ai_note = get_note_for_ai(&conn, visible).unwrap().unwrap();
+        assert!(!ai_note.content.contains("秘密"));
+        assert!(!ai_note.content.contains("继承"));
+        assert!(ai_note.content.contains("[已隐藏笔记]"));
+        assert!(ai_note.content.contains(&format!("[普通](note:{visible})")));
+        assert!(search_for_ai(&conn, "秘密").unwrap().is_empty());
+        assert!(retrieve_for_ai(&conn, &["秘密".into()], 5).unwrap().is_empty());
+        let hits = retrieve_for_ai(&conn, &["公开".into()], 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].content.contains("秘密"));
+        assert!(backlinks_for_ai(&conn, hidden).unwrap().is_empty());
+        let board = list_boards(&conn).unwrap()[0].id;
+        let col = board_data(&conn, board).unwrap().columns[0].id;
+        create_card(&conn, col, visible).unwrap();
+        create_card(&conn, col, hidden).unwrap();
+        let ai_board = board_data_for_ai(&conn, board).unwrap();
+        assert_eq!(ai_board.cards.len(), 1);
+        assert_eq!(ai_board.cards[0].note_id, visible);
+        assert_eq!(board_data(&conn, board).unwrap().cards.len(), 2);
+        let ctx = study_notes_context_info(&conn, hidden).unwrap();
+        assert!(ctx.root_hidden);
+        let visible_root = mk(&conn, "学习", None);
+        update_note(
+            &conn,
+            visible_root,
+            "学习",
+            &format!("链接 [秘密](note:{hidden})"),
+        )
+        .unwrap();
+        create_note(&conn, Some(visible_root), "公开子", "子内容").unwrap();
+        create_note(&conn, Some(visible_root), "秘密子", "不应出现").unwrap();
+        let secret_child = list_tree(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.title == "秘密子")
+            .unwrap();
+        set_note_ai_hidden(&conn, secret_child.id, true).unwrap();
+        let ctx = study_notes_context_info(&conn, visible_root).unwrap();
+        assert!(!ctx.root_hidden);
+        assert!(ctx.hidden_excluded >= 1);
+        assert!(!ctx.content.contains("不应出现"));
+        assert!(ctx.content.contains("链接 [已隐藏笔记]"));
+    }
+
 }

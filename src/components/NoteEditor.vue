@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Vditor from 'vditor'
 import 'vditor/dist/index.css'
-import { state, persistNote, openNote, newStudyNote, openStudyNote } from '../store.js'
+import { state, persistNote, openNote, newStudyNote, openStudyNote, refreshTree } from '../store.js'
 import * as api from '../lib/api.js'
 import { setFlusher, clearFlusher } from '../lib/saveBridge.js'
 import { alertDialog } from '../dialog.js'
@@ -14,6 +14,7 @@ const props = defineProps({
 })
 const pickerOpen = ref(false)
 const addingChild = ref(false)
+const togglingAiHidden = ref(false)
 const editorEl = ref(null)
 const childNotes = computed(() => {
   if (!state.note) return []
@@ -57,7 +58,6 @@ let autoSaveTimer = null
 let composing = false
 let baseline = state.note?.content || ''
 let baselineTitle = state.note?.title || ''
-const AUTOSAVE_DELAY = 1000
 const snapshot = () => ({ id: state.note.id, title: state.note.title, content: state.note.content })
 const withNewline = (v) => (v && !v.endsWith('\n') ? `${v}\n` : v)
 const editorValue = () => (ready && vditor ? withNewline(vditor.getValue()) : state.note?.content || '')
@@ -81,7 +81,7 @@ function scheduleAutoSave() {
     if (composing || !state.autoSave || !state.note || state.note.id !== renderedId) return
     if (!pending && !isEditorDirty()) return
     saveNow().catch(() => {})
-  }, AUTOSAVE_DELAY)
+  }, Math.max(200, Number(state.autoSaveDelay) || 1000))
 }
 
 function onCompositionStart() {
@@ -236,6 +236,33 @@ function insertLink(n) {
 function exec(name) {
   vditor?.vditor?.toolbar?.elements?.[name]?.children?.[0]?.click()
   setTimeout(syncFromEditor, 0)
+}
+
+const aiHiddenTitle = computed(() => {
+  if (!state.note) return ''
+  if (state.note.ai_hidden_effective && !state.note.ai_hidden) return '继承自父笔记：对 AI 隐藏'
+  return state.note.ai_hidden ? '对 AI 隐藏（仅对 AI/MCP 不可见，不是加密）' : '对 AI 可见'
+})
+
+async function toggleAiHidden() {
+  if (!state.note || togglingAiHidden.value) return
+  if (state.note.ai_hidden_effective && !state.note.ai_hidden) return
+  const next = !state.note.ai_hidden
+  togglingAiHidden.value = true
+  try {
+    await api.setNoteAiHidden(state.note.id, next)
+    state.note.ai_hidden = next
+    await refreshTree()
+    const fresh = state.flat.find((n) => n.id === state.note?.id)
+    if (fresh) {
+      state.note.ai_hidden = fresh.ai_hidden
+      state.note.ai_hidden_effective = fresh.ai_hidden_effective
+    }
+  } catch (e) {
+    await alertDialog({ title: '设置 AI 可见性失败', message: String(e) })
+  } finally {
+    togglingAiHidden.value = false
+  }
 }
 
 function appendContent(text) {
@@ -408,6 +435,13 @@ watch(
   }
 )
 
+watch(
+  () => state.autoSaveDelay,
+  () => {
+    if (state.autoSave && (pending || isEditorDirty())) scheduleAutoSave()
+  }
+)
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   clearAutoSave()
@@ -461,6 +495,23 @@ onBeforeUnmount(() => {
           @click="addChild"
         >
           <Icon name="plus" :size="16" />
+        </button>
+        <button
+          class="icon-btn"
+          :class="{
+            'ai-visibility-active': state.note.ai_hidden_effective,
+            'ai-visibility-inherited': state.note.ai_hidden_effective && !state.note.ai_hidden
+          }"
+          :title="aiHiddenTitle"
+          :aria-label="aiHiddenTitle"
+          :aria-pressed="Boolean(state.note.ai_hidden_effective)"
+          :disabled="togglingAiHidden || (state.note.ai_hidden_effective && !state.note.ai_hidden)"
+          @click="toggleAiHidden"
+        >
+          <Icon
+            :name="state.note.ai_hidden_effective ? 'eye-off' : 'eye'"
+            :size="16"
+          />
         </button>
         <button
           class="icon-btn"

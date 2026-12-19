@@ -10,7 +10,7 @@ export async function retrieve(q, previous = '') {
     terms = extractTerms(`${previous} ${q}`)
   }
   if (!terms.length) return []
-  const hits = await api.retrieveNotes(terms)
+  const hits = await api.retrieveNotesForAi(terms)
   return hits.map((h) => ({ ...h, snippet: matchSnippet(h.content, terms) }))
 }
 
