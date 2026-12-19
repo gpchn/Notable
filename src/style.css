@@ -668,6 +668,9 @@ input, textarea, select,
 }
 .tab:hover { background: var(--panel-2); }
 .tab.active { background: var(--bg); color: var(--ink); }
+.tab.dragging { opacity: 0.45; }
+.tab.drop-before { box-shadow: inset 2px 0 0 var(--accent); }
+.tab.drop-after { box-shadow: inset -2px 0 0 var(--accent); }
 .tab.active::before {
   content: "";
   position: absolute;

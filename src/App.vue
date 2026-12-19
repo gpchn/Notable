@@ -65,6 +65,8 @@ const sidebarWidth = ref(Number.isFinite(savedWidth) && savedWidth >= 200 ? save
 const menu = ref(null)
 const colMenu = ref(null)
 const tabsEl = ref(null)
+const draggingTabId = ref(null)
+const tabDropTarget = ref('')
 const searchQ = ref('')
 const hits = ref([])
 const searchError = ref('')
@@ -252,6 +254,58 @@ function onTabsWheel(e) {
   if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
   e.currentTarget.scrollLeft += e.deltaY
   e.preventDefault()
+}
+
+function clearTabDrag() {
+  draggingTabId.value = null
+  tabDropTarget.value = ''
+}
+
+function onTabDragStart(e, id) {
+  if (e.target.closest?.('.tab-close')) {
+    e.preventDefault()
+    return
+  }
+  draggingTabId.value = id
+  tabDropTarget.value = ''
+  e.dataTransfer.effectAllowed = 'move'
+  e.dataTransfer.setData('text/x-notable-tab', String(id))
+}
+
+function onTabDragOver(e, id) {
+  if (draggingTabId.value == null || draggingTabId.value === id) return
+  e.preventDefault()
+  e.dataTransfer.dropEffect = 'move'
+  const rect = e.currentTarget.getBoundingClientRect()
+  const side = e.clientX > rect.left + rect.width / 2 ? 'after' : 'before'
+  tabDropTarget.value = `${id}:${side}`
+}
+
+function onTabDrop(e, id) {
+  e.preventDefault()
+  e.stopPropagation()
+  const raw = e.dataTransfer.getData('text/x-notable-tab')
+  const sourceId = raw ? Number(raw) : draggingTabId.value
+  const list = [...state.openTabs]
+  if (
+    sourceId == null ||
+    sourceId === id ||
+    !list.includes(sourceId) ||
+    !list.includes(id)
+  ) {
+    clearTabDrag()
+    return
+  }
+  const rect = e.currentTarget.getBoundingClientRect()
+  const after = e.clientX > rect.left + rect.width / 2
+  const from = list.indexOf(sourceId)
+  list.splice(from, 1)
+  let index = list.indexOf(id)
+  if (index < 0) index = list.length
+  if (after) index += 1
+  list.splice(index, 0, sourceId)
+  state.openTabs = list
+  clearTabDrag()
 }
 const toggleBoard = (id) => {
   state.expandedBoards[id] = !state.expandedBoards[id]
@@ -1084,8 +1138,15 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="search-results">
-            <div v-if="searchError" class="side-muted" :title="searchError">搜索失败</div>
-            <div v-else-if="searching" class="side-muted">搜索中…</div>
+            <div v-if="searchError" class="search-empty" :title="searchError">
+              <Icon name="search" :size="22" />
+              <span>搜索失败</span>
+              <span class="search-empty-hint">请稍后重试</span>
+            </div>
+            <div v-else-if="searching" class="search-empty">
+              <Icon name="search" :size="22" />
+              <span>搜索中…</span>
+            </div>
             <div v-else-if="searchQ.trim() && !hits.length" class="search-empty">
               <Icon name="search" :size="22" /><span>没有匹配的笔记</span
               ><span class="search-empty-hint">试试其他关键词</span>
@@ -1560,7 +1621,17 @@ onBeforeUnmount(() => {
               v-for="t in tabs"
               :key="t.id"
               class="tab"
-              :class="{ active: t.id === state.currentId }"
+              :class="{
+                active: t.id === state.currentId,
+                dragging: draggingTabId === t.id,
+                'drop-before': tabDropTarget === `${t.id}:before`,
+                'drop-after': tabDropTarget === `${t.id}:after`
+              }"
+              draggable="true"
+              @dragstart="onTabDragStart($event, t.id)"
+              @dragover="onTabDragOver($event, t.id)"
+              @drop="onTabDrop($event, t.id)"
+              @dragend="clearTabDrag"
               @click="openNote(t.id, true)"
             >
               <span v-if="t.dir.length" class="tab-dir" :title="t.dir.join(' / ')"
@@ -1575,6 +1646,8 @@ onBeforeUnmount(() => {
                 class="tab-close"
                 title="关闭标签页 (Ctrl+W)"
                 aria-label="关闭标签页"
+                draggable="false"
+                @dragstart.stop.prevent
                 @click.stop="closeTab(t.id)"
               >
                 <Icon name="x" :size="12" />
