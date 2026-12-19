@@ -545,3 +545,218 @@ fn move_card_handles_unknown_before_and_cross_column_positions() {
     move_card(&conn, c2, col1, Some(c2)).unwrap();
     assert_eq!(ids(&conn, col1), vec![c2]);
 }
+
+#[test]
+fn writes_reject_trashed_or_missing_notes() {
+    let conn = mem();
+    let a = mk(&conn, "A", None);
+    let other = mk(&conn, "Other", None);
+    delete_note(&conn, a).unwrap();
+    assert!(update_note(&conn, a, "x", "y").is_err());
+    assert!(rename_note(&conn, a, "x").is_err());
+    assert!(update_note(&conn, 999, "x", "y").is_err());
+    assert!(rename_note(&conn, 999, "x").is_err());
+    assert!(move_note(&conn, a, Some(other)).is_err());
+    assert!(move_note(&conn, 999, Some(other)).is_err());
+}
+
+#[test]
+fn delete_note_twice_does_not_split_trash_root() {
+    let conn = mem();
+    let a = mk(&conn, "A", None);
+    let b = mk(&conn, "B", Some(a));
+    delete_note(&conn, a).unwrap();
+    delete_note(&conn, b).unwrap();
+    assert_eq!(list_trash(&conn).unwrap().len(), 1);
+    let roots: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM notes WHERE trash_root=?1",
+            params![a],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(roots, 2);
+}
+
+#[test]
+fn permanent_delete_preserves_other_trash_group_children() {
+    let conn = mem();
+    let a = mk(&conn, "A", None);
+    let x = mk(&conn, "X", Some(a));
+    let y = mk(&conn, "Y", Some(x));
+    delete_note(&conn, x).unwrap();
+    delete_note(&conn, a).unwrap();
+    delete_forever(&conn, a).unwrap();
+
+    let trash: Vec<i64> = list_trash(&conn).unwrap().into_iter().map(|n| n.id).collect();
+    assert_eq!(trash, vec![x]);
+    let y_parent: Option<i64> = conn
+        .query_row("SELECT parent_id FROM notes WHERE id=?1", params![y], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(y_parent, Some(x));
+
+    restore_note(&conn, x).unwrap();
+    assert_eq!(get_note(&conn, x).unwrap().unwrap().parent_id, None);
+    assert_eq!(get_note(&conn, y).unwrap().unwrap().parent_id, Some(x));
+    delete_note(&conn, x).unwrap();
+    delete_forever(&conn, x).unwrap();
+    assert!(get_note(&conn, x).unwrap().is_none());
+    assert_eq!(count(&conn, "notes"), 0);
+}
+
+#[test]
+fn permanent_delete_and_empty_trash_clean_incoming_links() {
+    let conn = mem();
+    let target = mk(&conn, "目标", None);
+    let src = mk(&conn, "来源", None);
+    update_note(&conn, src, "来源", &format!("[目标](note:{target})")).unwrap();
+    assert_eq!(count(&conn, "links"), 1);
+    delete_note(&conn, target).unwrap();
+    delete_forever(&conn, target).unwrap();
+    assert_eq!(count(&conn, "links"), 0);
+    assert!(get_note(&conn, src).unwrap().is_some());
+
+    let target2 = mk(&conn, "目标2", None);
+    let src2 = mk(&conn, "来源2", None);
+    update_note(&conn, src2, "来源2", &format!("[目标2](note:{target2})")).unwrap();
+    delete_note(&conn, target2).unwrap();
+    assert_eq!(count(&conn, "links"), 1);
+    empty_trash(&conn).unwrap();
+    assert_eq!(count(&conn, "links"), 0);
+    assert!(get_note(&conn, src2).unwrap().is_some());
+}
+
+#[test]
+fn truncate_messages_removes_from_target_and_resets_empty_chat_title() {
+    let conn = mem();
+    let sid = create_chat_session(&conn, "新对话").unwrap();
+    let u1 = add_chat_message(&conn, sid, "user", "问题一", "[]").unwrap();
+    add_chat_message(&conn, sid, "assistant", "答一", "[]").unwrap();
+    truncate_chat_messages(&conn, sid, u1).unwrap();
+    assert!(list_chat_messages(&conn, sid).unwrap().is_empty());
+    assert_eq!(list_chat_sessions(&conn).unwrap()[0].title, "新对话");
+
+    let u2 = add_chat_message(&conn, sid, "user", "问题二", "[]").unwrap();
+    add_chat_message(&conn, sid, "assistant", "答二", "[]").unwrap();
+    let u3 = add_chat_message(&conn, sid, "user", "问题三", "[]").unwrap();
+    add_chat_message(&conn, sid, "assistant", "答三", "[]").unwrap();
+    truncate_chat_messages(&conn, sid, u3).unwrap();
+    let msgs = list_chat_messages(&conn, sid).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].id, u2);
+    truncate_chat_messages(&conn, sid, u2).unwrap();
+    assert!(list_chat_messages(&conn, sid).unwrap().is_empty());
+
+    let study = create_study_session(&conn, "主题", "", None, true).unwrap();
+    let s1 = add_study_message(&conn, study, "user", "q1", "[]").unwrap();
+    add_study_message(&conn, study, "assistant", "a1", "[]").unwrap();
+    let s2 = add_study_message(&conn, study, "user", "q2", "[]").unwrap();
+    add_study_message(&conn, study, "assistant", "a2", "[]").unwrap();
+    truncate_study_messages(&conn, study, s2).unwrap();
+    let smsgs = list_study_messages(&conn, study).unwrap();
+    assert_eq!(smsgs.len(), 2);
+    assert_eq!(smsgs[0].id, s1);
+    truncate_study_messages(&conn, study, s1).unwrap();
+    assert!(list_study_messages(&conn, study).unwrap().is_empty());
+}
+
+#[test]
+fn graph_data_includes_active_nodes_and_links_only() {
+    let conn = mem();
+    let root = mk(&conn, "根", None);
+    let child = mk(&conn, "子", Some(root));
+    let target = mk(&conn, "目标", None);
+    let deleted = mk(&conn, "已删", None);
+    update_note(&conn, child, "子", &format!("[目标](note:{target})")).unwrap();
+    update_note(&conn, target, "目标", &format!("[根](note:{root})")).unwrap();
+    update_note(&conn, deleted, "已删", &format!("[根](note:{root})")).unwrap();
+    delete_note(&conn, deleted).unwrap();
+    let graph = graph_data(&conn).unwrap();
+    let ids: Vec<i64> = graph.nodes.iter().map(|n| n.id).collect();
+    assert!(ids.contains(&root) && ids.contains(&child) && ids.contains(&target));
+    assert!(!ids.contains(&deleted));
+    let child_node = graph.nodes.iter().find(|n| n.id == child).unwrap();
+    assert_eq!(child_node.parent_id, Some(root));
+    assert!(child_node.created_at > 0);
+    assert_eq!(graph.links.len(), 2);
+    assert!(graph
+        .links
+        .iter()
+        .any(|l| l.source == child && l.target == target));
+    assert!(graph
+        .links
+        .iter()
+        .any(|l| l.source == target && l.target == root));
+}
+
+#[test]
+fn chat_sessions_and_messages_roundtrip() {
+    let conn = mem();
+    let sid = create_chat_session(&conn, "新对话").unwrap();
+    add_chat_message(&conn, sid, "user", "帮我总结项目复盘", r#"[{"id":1,"title":"复盘"}]"#)
+        .unwrap();
+    assert_eq!(list_chat_sessions(&conn).unwrap()[0].title, "帮我总结项目复盘");
+    add_chat_message(&conn, sid, "assistant", "总结如下", "[]").unwrap();
+    let msgs = list_chat_messages(&conn, sid).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].role, "user");
+    assert_eq!(msgs[0].sources[0]["title"], "复盘");
+    assert_eq!(msgs[1].content, "总结如下");
+    rename_chat_session(&conn, sid, "新标题").unwrap();
+    assert_eq!(list_chat_sessions(&conn).unwrap()[0].title, "新标题");
+    delete_chat_session(&conn, sid).unwrap();
+    assert!(list_chat_sessions(&conn).unwrap().is_empty());
+    assert!(list_chat_messages(&conn, sid).unwrap().is_empty());
+    assert!(add_chat_message(&conn, sid, "user", "x", "[]").is_err());
+}
+
+#[test]
+fn study_session_creates_note_and_collects_subtree_notes() {
+    let conn = mem();
+    let sid = create_study_session(&conn, "Rust 所有权", "能解释借用检查", None, true).unwrap();
+    let sessions = list_study_sessions(&conn).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].web_search);
+    let root = sessions[0].root_note_id;
+    assert_eq!(get_note(&conn, root).unwrap().unwrap().title, "Rust 所有权");
+    update_note(&conn, root, "Rust 所有权", "值是唯一所有者").unwrap();
+    let child = create_note(&conn, Some(root), "借用", "不可变借用可以有多个").unwrap();
+    create_note(&conn, Some(child), "生命周期", "标注引用存活范围").unwrap();
+    let deleted = create_note(&conn, Some(root), "废稿", "不应出现").unwrap();
+    delete_note(&conn, deleted).unwrap();
+    let ctx = study_notes_context(&conn, root).unwrap();
+    assert!(ctx.contains("值是唯一所有者"));
+    assert!(ctx.contains("不可变借用可以有多个"));
+    assert!(ctx.contains("标注引用存活范围"));
+    assert!(!ctx.contains("不应出现"));
+
+    add_study_message(&conn, sid, "user", "讲讲借用", "[]").unwrap();
+    add_study_message(
+        &conn,
+        sid,
+        "assistant",
+        "借用分两种",
+        r#"[{"title":"Rust Book","url":"https://doc.rust-lang.org"}]"#,
+    )
+    .unwrap();
+    let msgs = list_study_messages(&conn, sid).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1].sources[0]["url"], "https://doc.rust-lang.org");
+    assert!(study_notes_context(&conn, 999_999).unwrap().is_empty());
+
+    let existing = mk(&conn, "已有笔记", None);
+    let sid2 = create_study_session(&conn, "进阶", "", Some(existing), false).unwrap();
+    let sessions = list_study_sessions(&conn).unwrap();
+    let s2 = sessions.iter().find(|s| s.id == sid2).unwrap();
+    assert_eq!(s2.root_note_id, existing);
+    assert!(!s2.web_search);
+    delete_note(&conn, existing).unwrap();
+    assert!(create_study_session(&conn, "失败", "", Some(existing), true).is_err());
+    assert!(set_study_root_note(&conn, sid2, existing).is_err());
+    let new_root = mk(&conn, "新根", None);
+    set_study_root_note(&conn, sid2, new_root).unwrap();
+    delete_study_session(&conn, sid2).unwrap();
+    assert!(get_note(&conn, new_root).unwrap().is_some());
+}

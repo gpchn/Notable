@@ -22,7 +22,27 @@ struct AiConfig {
 #[derive(serde::Deserialize, serde::Serialize, Clone)]
 struct ChatMessage {
     role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct AiToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(serde::Serialize)]
+struct AiToolResponse {
     content: String,
+    tool_calls: Vec<AiToolCall>,
 }
 
 const KEY_SERVICE: &str = "notable";
@@ -95,6 +115,357 @@ cmd!(move_card(card_id: i64, column_id: i64, before_card_id: Option<i64>) -> () 
     db::move_card(&conn, card_id, column_id, before_card_id));
 cmd!(delete_card(id: i64) -> () => |conn| db::delete_card(&conn, id));
 
+cmd!(graph_data() -> db::GraphData => |conn| db::graph_data(&conn));
+cmd!(list_chat_sessions() -> Vec<db::ChatSession> => |conn| db::list_chat_sessions(&conn));
+cmd!(create_chat_session(title: String) -> i64 => |conn| db::create_chat_session(&conn, &title));
+cmd!(rename_chat_session(id: i64, title: String) -> () => |conn| db::rename_chat_session(&conn, id, &title));
+cmd!(delete_chat_session(id: i64) -> () => |conn| db::delete_chat_session(&conn, id));
+cmd!(list_chat_messages(session_id: i64) -> Vec<db::StoredMessage> => |conn| db::list_chat_messages(&conn, session_id));
+cmd!(add_chat_message(session_id: i64, role: String, content: String, sources: Option<serde_json::Value>) -> i64 => |conn| {
+    let sources = sources.unwrap_or_else(|| serde_json::json!([])).to_string();
+    db::add_chat_message(&conn, session_id, &role, &content, &sources)
+});
+
+cmd!(truncate_chat_messages(session_id: i64, from_message_id: i64) -> () => |conn| db::truncate_chat_messages(&conn, session_id, from_message_id));
+cmd!(truncate_study_messages(session_id: i64, from_message_id: i64) -> () => |conn| db::truncate_study_messages(&conn, session_id, from_message_id));
+
+cmd!(list_study_sessions() -> Vec<db::StudySession> => |conn| db::list_study_sessions(&conn));
+cmd!(create_study_session(title: String, goal: String, root_note_id: Option<i64>, web_search: bool) -> i64 => |conn|
+    db::create_study_session(&conn, &title, &goal, root_note_id, web_search));
+cmd!(rename_study_session(id: i64, title: String) -> () => |conn| db::rename_study_session(&conn, id, &title));
+cmd!(delete_study_session(id: i64) -> () => |conn| db::delete_study_session(&conn, id));
+cmd!(set_study_root_note(id: i64, root_note_id: i64) -> () => |conn| db::set_study_root_note(&conn, id, root_note_id));
+cmd!(list_study_messages(session_id: i64) -> Vec<db::StoredMessage> => |conn| db::list_study_messages(&conn, session_id));
+cmd!(add_study_message(session_id: i64, role: String, content: String, sources: Option<serde_json::Value>) -> i64 => |conn| {
+    let sources = sources.unwrap_or_else(|| serde_json::json!([])).to_string();
+    db::add_study_message(&conn, session_id, &role, &content, &sources)
+});
+cmd!(study_notes_context(root_note_id: i64) -> String => |conn| db::study_notes_context(&conn, root_note_id));
+
+#[derive(serde::Serialize)]
+struct WebSource {
+    title: String,
+    url: String,
+    snippet: String,
+    content: String,
+}
+
+#[derive(serde::Serialize)]
+struct ImageResult {
+    url: String,
+    thumbnail: String,
+    title: String,
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect::<String>() + "…"
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::new();
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < s.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel) = s[i..].find(';') {
+                let semi = i + rel;
+                let entity = &s[i + 1..semi];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => {
+                        if let Some(rest) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                            u32::from_str_radix(rest, 16).ok().and_then(char::from_u32)
+                        } else if let Some(rest) = entity.strip_prefix('#') {
+                            rest.parse::<u32>().ok().and_then(char::from_u32)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_tag_start(lower: &str, tag: &str) -> Option<usize> {
+    let needle = format!("<{}", tag);
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let idx = from + rel;
+        let after = lower[idx + needle.len()..].chars().next();
+        if after.is_none() || matches!(after, Some(c) if c == '>' || c == '/' || c.is_whitespace()) {
+            return Some(idx);
+        }
+        from = idx + needle.len();
+    }
+    None
+}
+
+fn find_tag_end(lower: &str, tag: &str, from: usize) -> Option<usize> {
+    let needle = format!("</{}", tag);
+    let mut start = from;
+    while let Some(rel) = lower[start..].find(&needle) {
+        let idx = start + rel;
+        let after = lower[idx + needle.len()..].chars().next();
+        if matches!(after, Some(c) if c == '>' || c.is_whitespace()) {
+            if let Some(gt) = lower[idx..].find('>') {
+                return Some(idx + gt + 1);
+            }
+        }
+        start = idx + needle.len();
+    }
+    None
+}
+
+fn strip_tag_blocks(mut html: String, tag: &str) -> String {
+    loop {
+        let lower = html.to_ascii_lowercase();
+        let Some(start) = find_tag_start(&lower, tag) else {
+            break;
+        };
+        let Some(end) = find_tag_end(&lower, tag, start) else {
+            html.truncate(start);
+            break;
+        };
+        html.replace_range(start..end, " ");
+    }
+    html
+}
+
+fn clean_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = decode_entities(&out);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn html_to_text(html: &str) -> String {
+    let mut cleaned = html.to_string();
+    for tag in ["script", "style", "noscript", "svg", "head"] {
+        cleaned = strip_tag_blocks(cleaned, tag);
+    }
+    clean_text(&cleaned)
+}
+
+fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
+    let lower = block.to_ascii_lowercase();
+    let open = format!("<{}", tag);
+    let start = lower.find(&open)?;
+    let after = &block[start + open.len()..];
+    let gt = after.find('>')?;
+    let inner_start = start + open.len() + gt + 1;
+    let close = format!("</{}", tag);
+    let rel = lower[inner_start..].find(&close)?;
+    let raw = block[inner_start..inner_start + rel].trim();
+    let raw = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw);
+    Some(raw.to_string())
+}
+
+fn parse_bing_rss(xml: &str) -> Vec<(String, String, String)> {
+    let mut items = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel_start) = xml[pos..].find("<item>") {
+        let start = pos + rel_start + 6;
+        let Some(rel_end) = xml[start..].find("</item>") else {
+            break;
+        };
+        let block = &xml[start..start + rel_end];
+        pos = start + rel_end + 7;
+        let title = extract_xml_tag(block, "title")
+            .map(|s| clean_text(&s))
+            .unwrap_or_default();
+        let link = extract_xml_tag(block, "link")
+            .map(|s| decode_entities(s.trim()))
+            .unwrap_or_default();
+        let desc = extract_xml_tag(block, "description")
+            .map(|s| clean_text(&decode_entities(&s)))
+            .unwrap_or_default();
+        if link.starts_with("http://") || link.starts_with("https://") {
+            items.push((title, link, desc));
+        }
+        if items.len() >= 5 {
+            break;
+        }
+    }
+    items
+}
+
+fn parse_bing_images(html: &str, limit: usize) -> Vec<ImageResult> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while out.len() < limit {
+        let Some(rel) = html[pos..].find("m=\"{&quot;") else {
+            break;
+        };
+        let start = pos + rel + 3;
+        let Some(end_rel) = html[start..].find('"') else {
+            break;
+        };
+        let raw = &html[start..start + end_rel];
+        pos = start + end_rel + 1;
+        let decoded = decode_entities(raw);
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&decoded) else {
+            continue;
+        };
+        let url = v["murl"].as_str().unwrap_or("").trim().to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let thumb = v["turl"].as_str().unwrap_or("").trim().to_string();
+        let title = v["t"].as_str().unwrap_or("").trim().to_string();
+        out.push(ImageResult {
+            url,
+            thumbnail: if thumb.starts_with("http") {
+                thumb
+            } else {
+                String::new()
+            },
+            title,
+        });
+    }
+    out
+}
+
+#[tauri::command]
+async fn image_search(query: String) -> Result<Vec<ImageResult>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = truncate_chars(query, 120);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let encoded = url_encode(&query);
+    let urls = [
+        format!("https://www.bing.com/images/search?q={}", encoded),
+        format!("https://cn.bing.com/images/search?q={}", encoded),
+    ];
+    let mut last_err = String::from("没有返回图片结果");
+    for url in urls {
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let bytes = resp.bytes().await.unwrap_or_default();
+                let limit = bytes.len().min(1_500_000);
+                let html = String::from_utf8_lossy(&bytes[..limit]);
+                let images = parse_bing_images(&html, 8);
+                if !images.is_empty() {
+                    return Ok(images);
+                }
+            }
+            Ok(resp) => last_err = format!("图片搜索返回 {}", resp.status()),
+            Err(e) => last_err = format!("图片搜索请求失败：{e}"),
+        }
+    }
+    Err(last_err)
+}
+
+#[tauri::command]
+async fn web_search(query: String) -> Result<Vec<WebSource>, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = truncate_chars(query, 200);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let encoded = url_encode(&query);
+    let search_urls = [
+        format!("https://www.bing.com/search?format=rss&q={}", encoded),
+        format!("https://cn.bing.com/search?format=rss&q={}", encoded),
+    ];
+    let mut results = Vec::new();
+    let mut last_err = String::from("联网搜索没有返回结果");
+    for url in search_urls {
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let text = resp.text().await.unwrap_or_default();
+                let parsed = parse_bing_rss(&text);
+                if !parsed.is_empty() {
+                    results = parsed;
+                    break;
+                }
+            }
+            Ok(resp) => last_err = format!("搜索服务返回 {}", resp.status()),
+            Err(e) => last_err = format!("搜索请求失败：{e}"),
+        }
+    }
+    if results.is_empty() {
+        return Err(last_err);
+    }
+    let mut sources = Vec::new();
+    for (title, url, snippet) in results.into_iter().take(4) {
+        let mut content = String::new();
+        if sources.len() < 2 {
+            if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(6)).send().await {
+                if resp.status().is_success() {
+                    let bytes = resp.bytes().await.unwrap_or_default();
+                    let limit = bytes.len().min(400_000);
+                    let html = String::from_utf8_lossy(&bytes[..limit]);
+                    content = truncate_chars(&html_to_text(&html), 1800);
+                }
+            }
+        }
+        sources.push(WebSource {
+            title,
+            url,
+            snippet: truncate_chars(&snippet, 300),
+            content,
+        });
+    }
+    Ok(sources)
+}
+
 #[tauri::command]
 fn get_ai_config(state: State<AppState>) -> Result<AiConfig, String> {
     let (base_url, model) = ai_defaults(&*state.db.lock().map_err(|e| e.to_string())?);
@@ -156,8 +527,11 @@ fn open_data_dir(app: tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-async fn ai_chat(state: State<'_, AppState>, messages: Vec<ChatMessage>) -> Result<String, String> {
+async fn chat_completion(
+    state: &State<'_, AppState>,
+    messages: Vec<ChatMessage>,
+    tools: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
     let (base_url, model) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         ai_defaults(&conn)
@@ -165,7 +539,13 @@ async fn ai_chat(state: State<'_, AppState>, messages: Vec<ChatMessage>) -> Resu
     let key = key_entry()?
         .get_password()
         .map_err(|_| "未配置 AI API Key，请点左下角「AI 设置」填写。".to_string())?;
-    let body = serde_json::json!({ "model": model, "messages": messages, "temperature": 0.3 });
+    let mut body = serde_json::json!({ "model": model, "messages": messages, "temperature": 0.3 });
+    if let Some(tools) = tools {
+        if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+            body["tools"] = tools;
+            body["tool_choice"] = serde_json::json!("auto");
+        }
+    }
     let resp = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
@@ -182,11 +562,56 @@ async fn ai_chat(state: State<'_, AppState>, messages: Vec<ChatMessage>) -> Resu
     if !status.is_success() {
         return Err(format!("AI 接口错误 {status}：{text}"));
     }
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn ai_chat(state: State<'_, AppState>, messages: Vec<ChatMessage>) -> Result<String, String> {
+    let v = chat_completion(&state, messages, None).await?;
     v["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.to_string())
         .ok_or_else(|| "AI 返回格式异常".to_string())
+}
+
+#[tauri::command]
+async fn ai_chat_tools(
+    state: State<'_, AppState>,
+    messages: Vec<ChatMessage>,
+    tools: Option<serde_json::Value>,
+) -> Result<AiToolResponse, String> {
+    let v = chat_completion(&state, messages, tools).await?;
+    let message = &v["choices"][0]["message"];
+    if !message.is_object() {
+        return Err("AI 返回格式异常".to_string());
+    }
+    let content = message["content"].as_str().unwrap_or("").to_string();
+    let mut tool_calls = Vec::new();
+    if let Some(items) = message["tool_calls"].as_array() {
+        for (i, item) in items.iter().enumerate() {
+            let name = item["function"]["name"].as_str().unwrap_or("").to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let id = item["id"]
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("call_{i}"));
+            let arguments = item["function"]["arguments"]
+                .as_str()
+                .unwrap_or("{}")
+                .to_string();
+            tool_calls.push(AiToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+    }
+    Ok(AiToolResponse {
+        content,
+        tool_calls,
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -240,7 +665,27 @@ pub fn run() {
             save_api_key,
             open_external,
             open_data_dir,
-            ai_chat
+            ai_chat,
+            ai_chat_tools,
+            graph_data,
+            list_chat_sessions,
+            create_chat_session,
+            rename_chat_session,
+            delete_chat_session,
+            list_chat_messages,
+            add_chat_message,
+            truncate_chat_messages,
+            truncate_study_messages,
+            list_study_sessions,
+            create_study_session,
+            rename_study_session,
+            delete_study_session,
+            set_study_root_note,
+            list_study_messages,
+            add_study_message,
+            study_notes_context,
+            web_search,
+            image_search
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -307,5 +752,48 @@ mod tests {
         assert_eq!(model, DEFAULT_AI_MODEL);
         db::set_setting(&conn, "ai_model", "  ").unwrap();
         assert_eq!(ai_defaults(&conn).1, DEFAULT_AI_MODEL);
+    }
+
+    #[test]
+    fn url_encode_encodes_spaces_and_unicode() {
+        assert_eq!(url_encode("a b"), "a%20b");
+        assert_eq!(url_encode("Rust+所有权"), "Rust%2B%E6%89%80%E6%9C%89%E6%9D%83");
+    }
+
+    #[test]
+    fn parse_bing_rss_extracts_cleaned_items() {
+        let xml = r#"<rss><channel><item>
+          <title><![CDATA[Rust 所有权 &amp; 借用]]></title>
+          <link>https://example.com/rust?x=1&amp;y=2</link>
+          <description>&lt;p&gt;Rust &amp; 内存安全&lt;/p&gt;</description>
+        </item><item>
+          <title>Second</title>
+          <link>https://example.com/2</link>
+          <description>desc</description>
+        </item></channel></rss>"#;
+        let items = parse_bing_rss(xml);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].0, "Rust 所有权 & 借用");
+        assert_eq!(items[0].1, "https://example.com/rust?x=1&y=2");
+        assert_eq!(items[0].2, "Rust & 内存安全");
+        assert_eq!(items[1].0, "Second");
+    }
+
+    #[test]
+    fn parse_bing_images_extracts_iusc_json() {
+        let html = r#"<a class="iusc" m="{&quot;murl&quot;:&quot;https://img.example.com/a.jpg&quot;,&quot;turl&quot;:&quot;https://ts4.mm.bing.net/a?x=1&amp;y=2&quot;,&quot;t&quot;:&quot;示例图片&quot;}"></a><a class="iusc" m="{&quot;murl&quot;:&quot;https://img.example.com/b.png&quot;,&quot;turl&quot;:&quot;&quot;,&quot;t&quot;:&quot;第二张&quot;}"></a>"#;
+        let images = parse_bing_images(html, 8);
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].url, "https://img.example.com/a.jpg");
+        assert_eq!(images[0].thumbnail, "https://ts4.mm.bing.net/a?x=1&y=2");
+        assert_eq!(images[0].title, "示例图片");
+        assert_eq!(images[1].url, "https://img.example.com/b.png");
+    }
+
+    #[test]
+    fn html_to_text_drops_scripts_styles_and_head() {
+        let html = "<html><head><title>t</title></head><body><style>x{}</style><script>bad()</script><h1>标题</h1><p>Hello &amp; 世界</p></body></html>";
+        assert_eq!(html_to_text(html), "标题 Hello & 世界");
+        assert_eq!(html_to_text("<header>保留</header>"), "保留");
     }
 }

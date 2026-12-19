@@ -2,13 +2,17 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Vditor from 'vditor'
 import 'vditor/dist/index.css'
-import { state, persistNote, openNote } from '../store.js'
+import { state, persistNote, openNote, newStudyNote, openStudyNote } from '../store.js'
 import * as api from '../lib/api.js'
 import { setFlusher, clearFlusher } from '../lib/saveBridge.js'
 import { alertDialog } from '../dialog.js'
+import { sanitizeNoteHtml } from '../lib/noteHtml.js'
 import LinkPicker from './LinkPicker.vue'
 import Icon from './Icon.vue'
 
+const props = defineProps({
+  embedded: { type: Boolean, default: false }
+})
 const pickerOpen = ref(false)
 const editorEl = ref(null)
 const childNotes = computed(() => {
@@ -16,6 +20,17 @@ const childNotes = computed(() => {
   return state.flat
     .filter((n) => n.parent_id === state.note.id && !n.board_only)
     .sort((a, b) => (a.title || '').localeCompare(b.title || '', 'zh-Hans-CN'))
+})
+const crumbs = computed(() => {
+  if (!props.embedded || !state.note) return []
+  const map = new Map(state.flat.map((n) => [n.id, n]))
+  const out = []
+  let cur = state.note
+  while (cur) {
+    out.unshift(cur)
+    cur = cur.parent_id != null ? map.get(cur.parent_id) : null
+  }
+  return out
 })
 const tools = [
   ['undo', 'undo', '撤销'],
@@ -36,11 +51,23 @@ let ready = false
 let renderedId = null
 let pending = null
 let saving = null
+let baseline = state.note?.content || ''
+let baselineTitle = state.note?.title || ''
 const snapshot = () => ({ id: state.note.id, title: state.note.title, content: state.note.content })
 const withNewline = (v) => (v && !v.endsWith('\n') ? `${v}\n` : v)
+const editorValue = () => (ready && vditor ? withNewline(vditor.getValue()) : state.note?.content || '')
+const isEditorDirty = () => {
+  if (!state.note) return false
+  return state.note.title !== baselineTitle || editorValue() !== baseline
+}
 
 function markDirty() {
   if (!state.note) return
+  if (!isEditorDirty()) {
+    pending = null
+    if (!saving) state.saveState = '已保存'
+    return
+  }
   pending = snapshot()
   state.saveState = '未保存'
 }
@@ -54,7 +81,7 @@ async function saveNow() {
     if (saving === current) saving = null
     if (!ok) return
   }
-  if (!pending) pending = snapshot()
+  if (!pending) return
   await flush()
 }
 
@@ -70,6 +97,8 @@ async function flush() {
       if (!pending && p.id === state.note?.id) {
         state.note.content = saved
         if (ready && vditor && vditor.getValue() !== saved) vditor.setValue(saved)
+        baseline = ready && vditor ? withNewline(vditor.getValue()) : saved
+        baselineTitle = state.note.title
       }
     } catch (e) {
       if (!pending) pending = p
@@ -110,7 +139,10 @@ async function flushForClose() {
 function syncFromEditor() {
   if (!ready || !vditor || !state.note || state.note.id !== renderedId) return
   const value = withNewline(vditor.getValue())
-  if (value === state.note.content) return
+  if (value === state.note.content) {
+    if (pending && !isEditorDirty()) markDirty()
+    return
+  }
   state.note.content = value
   markDirty()
 }
@@ -118,9 +150,10 @@ function syncFromEditor() {
 function hasPendingChanges() {
   if (ready && vditor && state.note) {
     try {
-      if (withNewline(vditor.getValue()) !== state.note.content) return true
+      if (withNewline(vditor.getValue()) !== baseline) return true
     } catch {}
   }
+  if (state.note && state.note.title !== baselineTitle) return true
   return !!pending || !!saving
 }
 
@@ -128,6 +161,8 @@ function discardPending() {
   if (ready && vditor && state.note) {
     // 让编辑器内容和内存状态对齐，随后的卸载/切换就不会再把这份内容写回。
     state.note.content = withNewline(vditor.getValue())
+    baseline = withNewline(vditor.getValue())
+    baselineTitle = state.note.title
   }
   pending = null
   if (!saving) state.saveState = '已保存'
@@ -135,8 +170,10 @@ function discardPending() {
 
 function loadValue() {
   if (!ready || !vditor) return
-  vditor.setValue(state.note?.content || '', true)
+  vditor.setValue(sanitizeNoteHtml(state.note?.content || ''), true)
   renderedId = state.note?.id ?? null
+  baseline = state.note ? withNewline(vditor.getValue()) : ''
+  baselineTitle = state.note?.title ?? ''
   if (!pending && !saving) state.saveState = '已保存'
 }
 
@@ -157,6 +194,30 @@ function exec(name) {
   vditor?.vditor?.toolbar?.elements?.[name]?.children?.[0]?.click()
   setTimeout(syncFromEditor, 0)
 }
+
+function appendContent(text) {
+  if (!state.note) return false
+  const chunk = String(text ?? '').trim()
+  if (!chunk) return false
+  const current = ready && vditor ? vditor.getValue() : state.note.content || ''
+  const base = current.replace(/\s+$/, '')
+  const next = sanitizeNoteHtml(base ? `${base}\n\n${chunk}\n` : `${chunk}\n`)
+  if (ready && vditor) vditor.setValue(next, false)
+  state.note.content = next
+  markDirty()
+  return true
+}
+
+function openInCurrent(id) {
+  return props.embedded ? openStudyNote(id) : openNote(id)
+}
+
+async function addChild() {
+  if (!state.note || !props.embedded) return
+  await newStudyNote(state.note.id)
+}
+
+defineExpose({ appendContent })
 
 function onKey(e) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
@@ -189,7 +250,7 @@ async function openExternalLink(href) {
 function openHref(href) {
   const m = href.match(/note:(\d+)/)
   if (m) {
-    openNote(Number(m[1]))
+    openInCurrent(Number(m[1]))
     return true
   }
   if (/^https?:\/\//i.test(href)) {
@@ -214,7 +275,7 @@ function onEditorClick(e) {
     if (m) {
       e.preventDefault()
       e.stopPropagation()
-      openNote(Number(m[1]))
+      openInCurrent(Number(m[1]))
     }
   }
 }
@@ -238,13 +299,14 @@ onMounted(() => {
       'inline-code'
     ],
     cache: { enable: false },
+    preview: { markdown: { sanitize: false } },
     link: {
       isOpen: false,
       click: (marker) => {
         openHref((marker?.textContent || '').trim())
       }
     },
-    value: state.note?.content || '',
+    value: sanitizeNoteHtml(state.note?.content || ''),
     input: syncFromEditor,
     after: () => {
       ready = true
@@ -282,7 +344,16 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <div class="editor" v-if="state.note">
+  <div class="editor" :class="{ embedded: props.embedded }" v-if="state.note">
+    <div v-if="props.embedded && crumbs.length > 1" class="embedded-crumbs">
+      <template v-for="(c, i) in crumbs" :key="c.id">
+        <button v-if="i < crumbs.length - 1" class="crumb" @click="openInCurrent(c.id)">
+          {{ c.title || '未命名笔记' }}
+        </button>
+        <span v-else class="crumb current">{{ c.title || '未命名笔记' }}</span>
+        <Icon v-if="i < crumbs.length - 1" name="chevron-right" :size="11" />
+      </template>
+    </div>
     <div class="editor-head">
       <input
         class="title-input"
@@ -305,6 +376,15 @@ onBeforeUnmount(() => {
             <Icon :name="t[1]" :size="16" />
           </button>
         </template>
+        <button
+          v-if="props.embedded"
+          class="icon-btn"
+          title="新建子笔记"
+          aria-label="新建子笔记"
+          @click="addChild"
+        >
+          <Icon name="plus" :size="16" />
+        </button>
         <button
           class="icon-btn"
           title="插入笔记链接"
@@ -334,7 +414,7 @@ onBeforeUnmount(() => {
         @click.capture="onEditorClick"
       ></div>
       <div v-if="childNotes.length" class="child-notes">
-        <button v-for="n in childNotes" :key="n.id" class="child-note" @click="openNote(n.id)">
+        <button v-for="n in childNotes" :key="n.id" class="child-note" @click="openInCurrent(n.id)">
           <Icon name="note" :size="14" class="child-note-icon" />
           <span class="child-note-title">{{ n.title || '未命名笔记' }}</span>
           <Icon name="chevron-right" :size="13" class="child-note-arrow" />
@@ -343,7 +423,7 @@ onBeforeUnmount(() => {
     </div>
     <div class="backlinks" v-if="state.backlinks.length">
       <span>反向链接</span>
-      <a v-for="b in state.backlinks" :key="b.id" href="#" @click.prevent="openNote(b.id)">{{
+      <a v-for="b in state.backlinks" :key="b.id" href="#" @click.prevent="openInCurrent(b.id)">{{
         b.title || '未命名笔记'
       }}</a>
     </div>

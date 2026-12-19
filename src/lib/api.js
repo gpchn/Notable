@@ -33,5 +33,39 @@ export const getAiConfig = () => invoke('get_ai_config')
 export const saveAiConfig = (baseUrl, model) => invoke('save_ai_config', { baseUrl, model })
 export const saveApiKey = (key) => invoke('save_api_key', { key })
 export const aiChat = (messages) => invoke('ai_chat', { messages })
+export const aiChatTools = (messages, tools = []) => invoke('ai_chat_tools', { messages, tools })
 export const openExternal = (url) => invoke('open_external', { url })
 export const openDataDir = () => invoke('open_data_dir')
+
+export const graphData = () => invoke('graph_data')
+export const listChatSessions = () => invoke('list_chat_sessions')
+export const createChatSession = (title) => invoke('create_chat_session', { title })
+export const renameChatSession = (id, title) => invoke('rename_chat_session', { id, title })
+export const deleteChatSession = (id) => invoke('delete_chat_session', { id })
+export const listChatMessages = (sessionId) => invoke('list_chat_messages', { sessionId })
+export const addChatMessage = (sessionId, role, content, sources = []) =>
+  invoke('add_chat_message', { sessionId, role, content, sources })
+export const truncateChatMessages = (sessionId, fromMessageId) =>
+  invoke('truncate_chat_messages', { sessionId, fromMessageId })
+
+export const listStudySessions = () => invoke('list_study_sessions')
+export const createStudySession = (title, goal, rootNoteId, webSearch) =>
+  invoke('create_study_session', {
+    title,
+    goal,
+    rootNoteId: rootNoteId ?? null,
+    webSearch
+  })
+export const renameStudySession = (id, title) => invoke('rename_study_session', { id, title })
+export const deleteStudySession = (id) => invoke('delete_study_session', { id })
+export const setStudyRootNote = (id, rootNoteId) =>
+  invoke('set_study_root_note', { id, rootNoteId })
+export const listStudyMessages = (sessionId) => invoke('list_study_messages', { sessionId })
+export const addStudyMessage = (sessionId, role, content, sources = []) =>
+  invoke('add_study_message', { sessionId, role, content, sources })
+export const truncateStudyMessages = (sessionId, fromMessageId) =>
+  invoke('truncate_study_messages', { sessionId, fromMessageId })
+export const studyNotesContext = (rootNoteId) =>
+  invoke('study_notes_context', { rootNoteId })
+export const webSearch = (query) => invoke('web_search', { query })
+export const imageSearch = (query) => invoke('image_search', { query })

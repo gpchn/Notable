@@ -81,3 +81,15 @@ test('choiceDialog and saveChoiceDialog: choices and result', async () => {
   dialog.resolve('discard')
   assert.equal(await save, 'discard')
 })
+
+test('opening a new dialog settles the previous one instead of hanging', async () => {
+  const alert = alertDialog({ title: '保存失败', message: 'boom' })
+  const choice = saveChoiceDialog()
+  assert.equal(await alert, true)
+  assert.equal(dialog.title, '未保存的修改')
+  const next = confirmDialog({ title: '确认' })
+  assert.equal(await choice, null)
+  assert.equal(dialog.title, '确认')
+  dialog.resolve(true)
+  assert.equal(await next, true)
+})

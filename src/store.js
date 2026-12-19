@@ -2,7 +2,28 @@ import { reactive, watch } from 'vue'
 import * as api from './lib/api.js'
 import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge.js'
 import { topLevelIds } from './lib/selection.js'
+import { retrieve, SYSTEM_PROMPT, STUDY_SYSTEM_PROMPT, cleanNoteTitle } from './lib/ai.js'
+import {
+  ASSISTANT_TOOLS,
+  MUTATING_TOOLS,
+  parseToolArgs,
+  previewText,
+  isWritingRequest,
+  isImageRequest,
+  hasInvalidImageMarkdown
+} from './lib/aiTools.js'
 import { alertDialog, confirmDialog, saveChoiceDialog } from './dialog.js'
+
+function loadGraphPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem('notable.graphSettings') || 'null')
+    return raw && typeof raw === 'object' ? raw : {}
+  } catch {
+    return {}
+  }
+}
+
+const savedGraphPrefs = loadGraphPrefs()
 
 export const state = reactive({
   flat: [],
@@ -36,10 +57,31 @@ export const state = reactive({
   selectedSidebarColumnIds: [],
   selectedSidebarCardIds: [],
   trash: [],
-  aiConfig: { base_url: '', model: '', has_key: false }
+  aiConfig: { base_url: '', model: '', has_key: false },
+  chatSessions: [],
+  chatCurrentId: null,
+  chatMessages: [],
+  chatLoading: false,
+  studySessions: [],
+  studyCurrentId: null,
+  studySession: null,
+  studyMessages: [],
+  studyLoading: false,
+  graphNodes: [],
+  graphLinks: [],
+  graphSelectedId: null,
+  graphSearch: '',
+  graphShowParents: savedGraphPrefs.showParents !== false,
+  graphShowIsolated: savedGraphPrefs.showIsolated !== false,
+  graphAnimate: savedGraphPrefs.animate !== false,
+  graphSettingsOpen: false,
+  graphLoading: false,
+  graphLoaded: false
 })
 let openSeq = 0
 let boardSeq = 0
+let chatSeq = 0
+let studySeq = 0
 
 const findNote = (id) => state.flat.find((n) => n.id === id)
 const noteExists = (id) => state.flat.some((n) => n.id === id)
@@ -87,29 +129,41 @@ function syncCardTitle(id, title) {
 }
 
 export async function refreshTree() {
-  state.flat = await api.listTree()
+  let flat, trash
+  try {
+    flat = await api.listTree()
+    trash = await api.listTrash()
+  } catch (e) {
+    await alertDialog({ title: '加载笔记失败', message: String(e) })
+    return false
+  }
+  state.flat = flat
+  state.trash = trash
   setTree()
-  state.trash = await api.listTrash()
   state.openTabs = state.openTabs.filter(noteExists)
   state.selectedIds = state.selectedIds.filter(noteExists)
   if (state.currentId && !noteExists(state.currentId)) {
     openSeq++
     state.note = null
     state.currentId = null
+    if (state.view === 'boards') state.mode = 'boards'
   }
+  return true
 }
 
 export async function refreshBoards() {
-  state.boards = await api.listBoards()
+  try {
+    const boards = await api.listBoards()
+    const details = await Promise.all(boards.map(async (b) => [b.id, await api.boardData(b.id)]))
+    state.boards = boards
+    state.boardDetails = Object.fromEntries(details)
+  } catch (e) {
+    await alertDialog({ title: '加载看板失败', message: String(e) })
+    return false
+  }
   if (state.boardId && !state.boards.some((b) => b.id === state.boardId)) state.boardId = null
   if (!state.boardId && state.boards.length) state.boardId = state.boards[0].id
-  if (!state.boards.length) state.boardData = null
-  const details = await Promise.allSettled(
-    state.boards.map(async (b) => [b.id, await api.boardData(b.id)])
-  )
-  state.boardDetails = Object.fromEntries(
-    details.filter((d) => d.status === 'fulfilled').map((d) => d.value)
-  )
+  state.boardData = state.boardId ? state.boardDetails[state.boardId] || null : null
   const vals = Object.values(state.boardDetails)
   const boardIds = new Set(state.boards.map((b) => b.id))
   const columnIds = new Set(vals.flatMap((d) => d.columns.map((c) => c.id)))
@@ -118,20 +172,28 @@ export async function refreshBoards() {
   state.selectedSidebarColumnIds = state.selectedSidebarColumnIds.filter((id) => columnIds.has(id))
   state.selectedSidebarCardIds = state.selectedSidebarCardIds.filter((id) => cardIds.has(id))
   rebuildBoardNoteIds()
+  return true
 }
 
 export async function loadBoard(id) {
-  if (state.boardId !== id) setBoardBatchMode(false)
   const seq = ++boardSeq
+  let data
+  try {
+    data = await api.boardData(id)
+  } catch (e) {
+    if (seq === boardSeq) await alertDialog({ title: '加载看板失败', message: String(e) })
+    return false
+  }
+  if (seq !== boardSeq) return false
+  if (state.boardId !== id) setBoardBatchMode(false)
   state.boardId = id
-  const data = await api.boardData(id)
-  if (seq !== boardSeq) return
   state.boardData = data
   state.boardDetails[id] = data
   state.selectedCardIds = state.selectedCardIds.filter((cardId) =>
     data.cards.some((c) => c.id === cardId)
   )
   rebuildBoardNoteIds()
+  return true
 }
 
 export async function openNote(id, keepView = false) {
@@ -144,7 +206,13 @@ export async function openNote(id, keepView = false) {
   // 先保存当前笔记，再替换 state.note；失败就不切，避免 pending 被下一次输入覆盖。
   if (!(await flushPending())) return
   const seq = ++openSeq
-  const note = await api.getNote(id)
+  let note
+  try {
+    note = await api.getNote(id)
+  } catch (e) {
+    if (seq === openSeq) await alertDialog({ title: '打开笔记失败', message: String(e) })
+    return
+  }
   if (seq !== openSeq) return
   if (!note) {
     if (state.currentId === id) {
@@ -164,8 +232,10 @@ export async function openNote(id, keepView = false) {
     state.expanded[p] = true
     p = findNote(p)?.parent_id ?? null
   }
-  const backlinks = await api.backlinks(id)
-  if (seq === openSeq) state.backlinks = backlinks
+  try {
+    const backlinks = await api.backlinks(id)
+    if (seq === openSeq) state.backlinks = backlinks
+  } catch {}
 }
 
 export async function closeTab(id) {
@@ -191,7 +261,13 @@ export async function closeTab(id) {
 }
 
 export async function newNote(parentId = null) {
-  const id = await api.createNote(parentId, '未命名笔记', '')
+  let id
+  try {
+    id = await api.createNote(parentId, '未命名笔记', '')
+  } catch (e) {
+    await alertDialog({ title: '新建笔记失败', message: String(e) })
+    return null
+  }
   if (parentId != null) state.expanded[parentId] = true
   await refreshTree()
   await openNote(id)
@@ -211,18 +287,29 @@ export async function persistNote(p) {
 }
 
 export async function renameNote(id, title) {
-  await api.renameNote(id, title)
+  try {
+    await api.renameNote(id, title)
+  } catch (e) {
+    await alertDialog({ title: '重命名失败', message: String(e) })
+    return false
+  }
   const meta = findNote(id)
   if (meta) meta.title = title
   if (state.note?.id === id) state.note.title = title
   syncCardTitle(id, title)
   setTree()
+  return true
 }
 
 export async function removeNote(id) {
-  // 删当前笔记前先落盘，保证回收站里是最新内容；失败则不删。
-  if (state.currentId === id && !(await flushPending())) return
-  await api.deleteNote(id)
+  // 当前笔记可能是被删笔记的子孙，删除前统一落盘；失败则不删。
+  if (!(await flushPending())) return false
+  try {
+    await api.deleteNote(id)
+  } catch (e) {
+    await alertDialog({ title: '删除失败', message: String(e) })
+    return false
+  }
   if (state.currentId === id) {
     openSeq++
     state.note = null
@@ -233,6 +320,7 @@ export async function removeNote(id) {
     state.note = null
     state.currentId = null
   }
+  return true
 }
 
 export async function removeNotes(ids) {
@@ -260,7 +348,13 @@ async function deleteNotesOfCards(cards) {
 }
 
 export async function createBoardNote(columnId) {
-  const id = await api.createBoardNote(columnId)
+  let id
+  try {
+    id = await api.createBoardNote(columnId)
+  } catch (e) {
+    await alertDialog({ title: '新建笔记失败', message: String(e) })
+    return null
+  }
   await refreshBoards()
   if (state.boardId) await loadBoard(state.boardId)
   await refreshTree()
@@ -298,10 +392,16 @@ export async function removeBoardColumn(id) {
 
 export async function saveColumnName(col, name) {
   const trimmed = name.trim()
-  if (!trimmed || trimmed === col.name) return
-  await api.renameColumn(col.id, trimmed)
+  if (!trimmed || trimmed === col.name) return true
+  try {
+    await api.renameColumn(col.id, trimmed)
+  } catch (e) {
+    await alertDialog({ title: '重命名列失败', message: String(e) })
+    return false
+  }
   await refreshBoards()
   if (state.boardId) await loadBoard(state.boardId)
+  return true
 }
 
 export function startColumnRename(col, surface) {
@@ -426,18 +526,1310 @@ export async function moveNote(id, parentId) {
 }
 
 export async function restoreTrash(id) {
-  await api.restoreNote(id)
+  try {
+    await api.restoreNote(id)
+  } catch (e) {
+    await alertDialog({ title: '还原失败', message: String(e) })
+    return false
+  }
   await refreshTree()
+  return true
 }
 
 export async function deleteForever(id) {
-  await api.deleteForever(id)
+  try {
+    await api.deleteForever(id)
+  } catch (e) {
+    await alertDialog({ title: '永久删除失败', message: String(e) })
+    return false
+  }
   await refreshTree()
+  return true
 }
 
 export async function emptyTrash() {
-  await api.emptyTrash()
+  try {
+    await api.emptyTrash()
+  } catch (e) {
+    await alertDialog({ title: '清空回收站失败', message: String(e) })
+    return false
+  }
   await refreshTree()
+  return true
+}
+
+export async function refreshGraph() {
+  state.graphLoading = true
+  try {
+    const data = await api.graphData()
+    state.graphNodes = data?.nodes || []
+    state.graphLinks = data?.links || []
+    if (
+      state.graphSelectedId != null &&
+      !state.graphNodes.some((n) => n.id === state.graphSelectedId)
+    ) {
+      state.graphSelectedId = null
+    }
+    state.graphLoaded = true
+    return true
+  } catch (e) {
+    await alertDialog({ title: '加载关系图谱失败', message: String(e) })
+    return false
+  } finally {
+    state.graphLoading = false
+  }
+}
+
+export function selectGraphNode(id) {
+  state.graphSelectedId = id
+}
+
+export async function refreshChatSessions(silent = false) {
+  try {
+    state.chatSessions = await api.listChatSessions()
+  } catch (e) {
+    if (!silent) await alertDialog({ title: '加载对话历史失败', message: String(e) })
+    return false
+  }
+  if (state.chatCurrentId != null && !state.chatSessions.some((s) => s.id === state.chatCurrentId)) {
+    state.chatCurrentId = null
+    state.chatMessages = []
+  }
+  return true
+}
+
+function fallbackChatTitle(question) {
+  const cleaned = String(question || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned.slice(0, 24) || '新对话'
+}
+
+async function generateChatTitle(question) {
+  try {
+    const answer = await api.aiChat([
+      {
+        role: 'system',
+        content: '你负责为 AI 对话生成简短标题。只输出标题，不要解释、不要引号、不要编号，不超过 15 个字。'
+      },
+      {
+        role: 'user',
+        content: `请为下面这段对话生成一个简短标题：\n${String(question || '').slice(0, 500)}`
+      }
+    ])
+    return cleanNoteTitle(answer, fallbackChatTitle(question)).slice(0, 24)
+  } catch {
+    return fallbackChatTitle(question)
+  }
+}
+
+const chatTitleJobs = new Set()
+
+async function nameChatSession(sessionId, seedText, force = false) {
+  if (sessionId == null || chatTitleJobs.has(sessionId)) return
+  const session = state.chatSessions.find((s) => s.id === sessionId)
+  if (!session) return
+  const beforeTitle = (session.title || '').trim()
+  if (!force && beforeTitle && beforeTitle !== '新对话') return
+  const fallback = fallbackChatTitle(seedText)
+  if (!beforeTitle || beforeTitle === '新对话') session.title = fallback
+  chatTitleJobs.add(sessionId)
+  try {
+    const title = await generateChatTitle(seedText)
+    const current = state.chatSessions.find((s) => s.id === sessionId)
+    if (!current) return
+    const nowTitle = (current.title || '').trim()
+    // 用户已手动改名则不要被后台生成的标题覆盖
+    if (nowTitle && nowTitle !== '新对话' && nowTitle !== beforeTitle && nowTitle !== fallback) return
+    await api.renameChatSession(sessionId, title)
+    await refreshChatSessions(true)
+  } catch {
+  } finally {
+    chatTitleJobs.delete(sessionId)
+  }
+}
+
+export async function selectChatSession(id) {
+  if (state.chatLoading) return false
+  const seq = ++chatSeq
+  state.chatCurrentId = id
+  state.chatMessages = []
+  try {
+    const msgs = await api.listChatMessages(id)
+    if (seq === chatSeq) {
+      state.chatMessages = msgs
+      const session = state.chatSessions.find((s) => s.id === id)
+      const firstUser = msgs.find((m) => m.role === 'user')
+      if (
+        session &&
+        firstUser &&
+        (!(session.title || '').trim() || session.title === '新对话')
+      ) {
+        nameChatSession(id, firstUser.content, true).catch(() => {})
+      }
+    }
+  } catch (e) {
+    if (seq === chatSeq) await alertDialog({ title: '加载对话失败', message: String(e) })
+    return false
+  }
+  return true
+}
+
+export async function newChatSession() {
+  if (state.chatLoading) return null
+  let id
+  try {
+    id = await api.createChatSession('新对话')
+  } catch (e) {
+    await alertDialog({ title: '新建对话失败', message: String(e) })
+    return null
+  }
+  await refreshChatSessions()
+  await selectChatSession(id)
+  return id
+}
+
+export async function renameChatSession(id, title) {
+  const trimmed = (title || '').trim()
+  if (!trimmed) return false
+  try {
+    await api.renameChatSession(id, trimmed)
+  } catch (e) {
+    await alertDialog({ title: '重命名失败', message: String(e) })
+    return false
+  }
+  await refreshChatSessions()
+  return true
+}
+
+export async function deleteChatSession(id) {
+  if (state.chatLoading) return false
+  try {
+    await api.deleteChatSession(id)
+  } catch (e) {
+    await alertDialog({ title: '删除对话失败', message: String(e) })
+    return false
+  }
+  const wasCurrent = state.chatCurrentId === id
+  await refreshChatSessions()
+  if (wasCurrent) {
+    state.chatCurrentId = null
+    state.chatMessages = []
+    const next = state.chatSessions[0]
+    if (next) await selectChatSession(next.id)
+  }
+  return true
+}
+
+const toolResult = (value) => JSON.stringify(value)
+
+async function runReadTool(name, args, toolSources) {
+  switch (name) {
+    case 'list_notes': {
+      const notes = await api.listTree()
+      return {
+        total: notes.length,
+        notes: notes.slice(0, 300).map((n) => ({
+          id: n.id,
+          title: n.title || '未命名笔记',
+          parent_id: n.parent_id,
+          board_only: n.board_only || undefined
+        }))
+      }
+    }
+    case 'search_notes': {
+      const query = String(args.query ?? '').trim()
+      if (!query) return { error: 'query 不能为空' }
+      const hits = await api.searchNotes(query)
+      return {
+        query,
+        total: hits.length,
+        hits: hits.slice(0, 12).map((h) => ({
+          id: h.id,
+          title: h.title || '未命名笔记',
+          snippet: h.snippet
+        }))
+      }
+    }
+    case 'read_note': {
+      const id = Number(args.note_id)
+      if (!Number.isInteger(id)) return { error: 'note_id 必须是整数' }
+      const note = await api.getNote(id)
+      if (!note) return { error: '笔记不存在或在回收站中' }
+      const flat = await api.listTree()
+      const children = flat
+        .filter((n) => n.parent_id === id)
+        .map((n) => ({ id: n.id, title: n.title || '未命名笔记' }))
+      return {
+        id: note.id,
+        title: note.title,
+        parent_id: note.parent_id,
+        content: previewText(note.content || '', 12000),
+        children
+      }
+    }
+    case 'web_search': {
+      const query = String(args.query ?? '').trim()
+      if (!query) return { error: 'query 不能为空' }
+      const results = await api.webSearch(query)
+      const list = []
+      for (const r of results.slice(0, 4)) {
+        if (!r.url) continue
+        let entry = toolSources.find((s) => s.url === r.url)
+        if (!entry) {
+          entry = { title: r.title || r.url, url: r.url }
+          toolSources.push(entry)
+        }
+        list.push({
+          citation: toolSources.indexOf(entry) + 1,
+          title: entry.title,
+          url: r.url,
+          snippet: r.snippet || '',
+          content: previewText(r.content || '', 1500)
+        })
+      }
+      return { query, results: list }
+    }
+    case 'image_search': {
+      const query = String(args.query ?? '').trim()
+      if (!query) return { error: 'query 不能为空' }
+      const results = await api.imageSearch(query)
+      return {
+        query,
+        images: results.slice(0, 8).map((r) => ({
+          url: r.url,
+          thumbnail: r.thumbnail || '',
+          title: r.title || ''
+        }))
+      }
+    }
+    case 'list_boards': {
+      const boards = await api.listBoards()
+      return { boards }
+    }
+    case 'get_board': {
+      const boards = await api.listBoards()
+      const targetId = args.board_id != null ? Number(args.board_id) : null
+      if (targetId != null && !Number.isInteger(targetId)) return { error: 'board_id 必须是整数' }
+      const wanted = targetId != null ? boards.filter((b) => b.id === targetId) : boards
+      if (!wanted.length) return { error: '看板不存在' }
+      const out = []
+      for (const b of wanted) {
+        const data = await api.boardData(b.id)
+        out.push({
+          id: b.id,
+          name: b.name,
+          columns: data.columns.map((c) => ({ id: c.id, name: c.name })),
+          cards: data.cards.map((c) => ({
+            id: c.id,
+            column_id: c.column_id,
+            note_id: c.note_id,
+            title: c.title || '未命名笔记'
+          }))
+        })
+      }
+      return { boards: out }
+    }
+    default:
+      return null
+  }
+}
+
+async function loadBoardRecords() {
+  const boards = await api.listBoards()
+  const map = new Map()
+  for (const board of boards) {
+    map.set(board.id, await api.boardData(board.id))
+  }
+  return { boards, map }
+}
+
+function findColumnInfo(boards, dataMap, columnId) {
+  for (const board of boards) {
+    const data = dataMap.get(board.id)
+    if (!data) continue
+    const column = data.columns.find((c) => c.id === columnId)
+    if (column) return { board, data, column }
+  }
+  return null
+}
+
+function findCardInfo(boards, dataMap, cardId) {
+  for (const board of boards) {
+    const data = dataMap.get(board.id)
+    if (!data) continue
+    const card = data.cards.find((c) => c.id === cardId)
+    if (card) {
+      const column = data.columns.find((c) => c.id === card.column_id) || null
+      return { board, data, card, column }
+    }
+  }
+  return null
+}
+
+function summaryNoteTitles(flat, ids, max = 6) {
+  const map = new Map(flat.map((n) => [n.id, n.title || '未命名笔记']))
+  const names = ids.map((id) => map.get(id)).filter(Boolean)
+  if (!names.length) return ''
+  const shown = names.slice(0, max).join('、')
+  return names.length > max ? `${shown} 等 ${names.length} 篇` : shown
+}
+
+async function prepareMutation(name, args) {
+  if (name === 'create_board') {
+    const boardName = String(args.name ?? '').trim()
+    if (!boardName) return { error: '看板名称不能为空' }
+    return {
+      title: '新建看板',
+      confirmText: '新建看板',
+      danger: false,
+      message: `将新建看板《${boardName}》。`,
+      execute: async () => {
+        const id = await api.createBoard(boardName)
+        await refreshBoards()
+        return { ok: true, board_id: id, name: boardName }
+      }
+    }
+  }
+  if (name === 'rename_board') {
+    const boardId = Number(args.board_id)
+    const newName = String(args.name ?? '').trim()
+    if (!Number.isInteger(boardId)) return { error: 'board_id 必须是整数' }
+    if (!newName) return { error: '看板名称不能为空' }
+    const boards = await api.listBoards()
+    const board = boards.find((b) => b.id === boardId)
+    if (!board) return { error: '看板不存在' }
+    if (newName === board.name) return { error: '看板名称未变化' }
+    return {
+      title: '重命名看板',
+      confirmText: '重命名',
+      danger: false,
+      message: `将看板《${board.name}》改名为《${newName}》。`,
+      execute: async () => {
+        await api.renameBoard(boardId, newName)
+        await refreshBoards()
+        return { ok: true, board_id: boardId, name: newName }
+      }
+    }
+  }
+  if (name === 'delete_board') {
+    const boardId = Number(args.board_id)
+    if (!Number.isInteger(boardId)) return { error: 'board_id 必须是整数' }
+    const boards = await api.listBoards()
+    const board = boards.find((b) => b.id === boardId)
+    if (!board) return { error: '看板不存在' }
+    const data = await api.boardData(boardId)
+    const flat = await api.listTree()
+    const noteIds = [...new Set(data.cards.map((c) => c.note_id))]
+    const top = topLevelIds(flat, noteIds)
+    const titles = summaryNoteTitles(flat, top)
+    return {
+      title: '删除看板',
+      confirmText: '删除看板',
+      danger: true,
+      message: `将删除看板《${board.name}》及其所有列和卡片。${
+        top.length
+          ? `\n其中 ${top.length} 篇笔记会一起移入回收站${titles ? `：${titles}` : ''}。`
+          : '\n看板中没有卡片笔记。'
+      }`,
+      execute: async () => {
+        for (const id of top) await api.deleteNote(id)
+        await api.deleteBoard(boardId)
+        if (state.boardId === boardId) setBoardBatchMode(false)
+        await refreshBoards()
+        await refreshTree()
+        if (state.boardId) await loadBoard(state.boardId)
+        return { ok: true, board_id: boardId, trashed_notes: top.length }
+      }
+    }
+  }
+  if (name === 'create_column') {
+    const boardId = Number(args.board_id)
+    const colName = String(args.name ?? '').trim()
+    if (!Number.isInteger(boardId)) return { error: 'board_id 必须是整数' }
+    if (!colName) return { error: '列名称不能为空' }
+    const boards = await api.listBoards()
+    const board = boards.find((b) => b.id === boardId)
+    if (!board) return { error: '看板不存在' }
+    return {
+      title: '新建列',
+      confirmText: '新建列',
+      danger: false,
+      message: `将在看板《${board.name}》中新建列《${colName}》。`,
+      execute: async () => {
+        const id = await api.createColumn(boardId, colName)
+        await refreshBoards()
+        if (state.boardId === boardId) await loadBoard(boardId)
+        return { ok: true, board_id: boardId, column_id: id, name: colName }
+      }
+    }
+  }
+  if (name === 'rename_column') {
+    const columnId = Number(args.column_id)
+    const newName = String(args.name ?? '').trim()
+    if (!Number.isInteger(columnId)) return { error: 'column_id 必须是整数' }
+    if (!newName) return { error: '列名称不能为空' }
+    const { boards, map } = await loadBoardRecords()
+    const info = findColumnInfo(boards, map, columnId)
+    if (!info) return { error: '列不存在' }
+    if (info.column.name === newName) return { error: '列名称未变化' }
+    return {
+      title: '重命名列',
+      confirmText: '重命名',
+      danger: false,
+      message: `将看板《${info.board.name}》的列《${info.column.name}》改名为《${newName}》。`,
+      execute: async () => {
+        await api.renameColumn(columnId, newName)
+        await refreshBoards()
+        if (state.boardId === info.board.id) await loadBoard(info.board.id)
+        return { ok: true, column_id: columnId, name: newName }
+      }
+    }
+  }
+  if (name === 'delete_column') {
+    const columnId = Number(args.column_id)
+    if (!Number.isInteger(columnId)) return { error: 'column_id 必须是整数' }
+    const { boards, map } = await loadBoardRecords()
+    const info = findColumnInfo(boards, map, columnId)
+    if (!info) return { error: '列不存在' }
+    const flat = await api.listTree()
+    const noteIds = [...new Set(info.data.cards.filter((c) => c.column_id === columnId).map((c) => c.note_id))]
+    const top = topLevelIds(flat, noteIds)
+    const titles = summaryNoteTitles(flat, top)
+    return {
+      title: '删除列',
+      confirmText: '删除列',
+      danger: true,
+      message: `将删除看板《${info.board.name}》的列《${info.column.name}》及其卡片。${
+        top.length
+          ? `\n其中 ${top.length} 篇笔记会一起移入回收站${titles ? `：${titles}` : ''}。`
+          : '\n列中没有卡片笔记。'
+      }`,
+      execute: async () => {
+        for (const id of top) await api.deleteNote(id)
+        await api.deleteColumn(columnId)
+        await refreshBoards()
+        if (state.boardId) await loadBoard(state.boardId)
+        await refreshTree()
+        return { ok: true, column_id: columnId, trashed_notes: top.length }
+      }
+    }
+  }
+  if (name === 'create_card') {
+    const columnId = Number(args.column_id)
+    const noteId = Number(args.note_id)
+    if (!Number.isInteger(columnId) || !Number.isInteger(noteId)) {
+      return { error: 'column_id 和 note_id 必须是整数' }
+    }
+    const { boards, map } = await loadBoardRecords()
+    const info = findColumnInfo(boards, map, columnId)
+    if (!info) return { error: '列不存在' }
+    const note = await api.getNote(noteId)
+    if (!note) return { error: '笔记不存在或在回收站中' }
+    const noteTitle = note.title || '未命名笔记'
+    return {
+      title: '添加卡片',
+      confirmText: '添加卡片',
+      danger: false,
+      message: `将笔记《${noteTitle}》添加到看板《${info.board.name}》的列《${info.column.name}》中。`,
+      execute: async () => {
+        const id = await api.createCard(columnId, noteId)
+        await refreshBoards()
+        if (state.boardId === info.board.id) await loadBoard(info.board.id)
+        return { ok: true, card_id: id, column_id: columnId, note_id: noteId }
+      }
+    }
+  }
+  if (name === 'delete_card') {
+    const cardId = Number(args.card_id)
+    if (!Number.isInteger(cardId)) return { error: 'card_id 必须是整数' }
+    const { boards, map } = await loadBoardRecords()
+    const info = findCardInfo(boards, map, cardId)
+    if (!info) return { error: '卡片不存在或对应笔记在回收站中' }
+    const flat = await api.listTree()
+    const noteMeta = flat.find((n) => n.id === info.card.note_id)
+    const boardOnly = Boolean(noteMeta?.board_only)
+    return {
+      title: '移除卡片',
+      confirmText: '移除卡片',
+      danger: true,
+      message: `将从看板《${info.board.name}》的列《${info.column?.name || '未知'}》移除卡片《${info.card.title || '未命名笔记'}》。${
+        boardOnly ? '\n该看板专属笔记会回到普通笔记树，不会删除笔记。' : '\n不会删除笔记本身。'
+      }`,
+      execute: async () => {
+        await api.deleteCard(cardId)
+        await refreshBoards()
+        if (state.boardId) await loadBoard(state.boardId)
+        await refreshTree()
+        return { ok: true, card_id: cardId, note_id: info.card.note_id }
+      }
+    }
+  }
+  if (name === 'create_note') {
+    const title = String(args.title ?? '').trim() || '未命名笔记'
+    const content = String(args.content ?? '')
+    if (hasInvalidImageMarkdown(content)) {
+      return {
+        error:
+          '内容包含空白或占位图片链接；请先调用 image_search 获取真实图片 URL，再用 ![说明](URL) 写入，不能留空占位符。'
+      }
+    }
+    let parentId = null
+    let parentTitle = ''
+    if (args.parent_id != null) {
+      parentId = Number(args.parent_id)
+      if (!Number.isInteger(parentId)) return { error: 'parent_id 必须是整数' }
+      const parent = await api.getNote(parentId)
+      if (!parent) return { error: '父笔记不存在或在回收站中' }
+      parentTitle = parent.title || '未命名笔记'
+    }
+    return {
+      title: '新建笔记',
+      confirmText: '新建笔记',
+      danger: false,
+      message: `将新建笔记《${title}》${parentId != null ? `（作为《${parentTitle}》的子笔记）` : '（根级笔记）'}：\n\n${previewText(content) || '（空内容）'}`,
+      execute: async () => {
+        const id = await api.createNote(parentId, title, content)
+        await refreshTree()
+        return { ok: true, note_id: id, title, parent_id: parentId }
+      }
+    }
+  }
+  if (name === 'append_note') {
+    const noteId = Number(args.note_id)
+    if (!Number.isInteger(noteId)) return { error: 'note_id 必须是整数' }
+    const content = String(args.content ?? '')
+    if (!content.trim()) return { error: '追加内容不能为空' }
+    if (hasInvalidImageMarkdown(content)) {
+      return {
+        error:
+          '追加内容包含空白或占位图片链接；请先调用 image_search 获取真实图片 URL，再用 ![说明](URL) 写入，不能留空占位符。'
+      }
+    }
+    const note = await api.getNote(noteId)
+    if (!note) return { error: '笔记不存在或在回收站中' }
+    const noteTitle = note.title || '未命名笔记'
+    return {
+      title: '追加到笔记',
+      confirmText: '追加内容',
+      danger: false,
+      message: `将向笔记《${noteTitle}》（ID ${noteId}）末尾追加：\n\n${previewText(content)}`,
+      execute: async () => {
+        const base = (note.content || '').replace(/\s+$/, '')
+        const next = base ? `${base}\n\n${content}\n` : `${content}\n`
+        const saved = await persistNote({ id: noteId, title: note.title, content: next })
+        if (state.note?.id === noteId) {
+          state.note.title = note.title
+          state.note.content = saved
+        }
+        return { ok: true, note_id: noteId, title: noteTitle }
+      }
+    }
+  }
+  if (name === 'overwrite_note') {
+    const noteId = Number(args.note_id)
+    if (!Number.isInteger(noteId)) return { error: 'note_id 必须是整数' }
+    if (args.content === undefined && args.title === undefined) {
+      return { error: 'content 和 title 至少提供一个' }
+    }
+    const note = await api.getNote(noteId)
+    if (!note) return { error: '笔记不存在或在回收站中' }
+    const newTitle = args.title !== undefined ? String(args.title).trim() : note.title
+    const newContent = args.content !== undefined ? String(args.content) : note.content
+    if (args.content !== undefined && hasInvalidImageMarkdown(newContent)) {
+      return {
+        error:
+          '新内容包含空白或占位图片链接；请先调用 image_search 获取真实图片 URL，再用 ![说明](URL) 写入，不能留空占位符。'
+      }
+    }
+    const noteTitle = note.title || '未命名笔记'
+    const titleChanged = newTitle !== note.title
+    return {
+      title: '覆盖笔记',
+      confirmText: '确认覆盖',
+      danger: true,
+      message: `将覆盖笔记《${noteTitle}》（ID ${noteId}）${titleChanged ? `，并改名为《${newTitle || '未命名笔记'}》` : ''}：\n\n${previewText(newContent) || '（空内容）'}`,
+      execute: async () => {
+        const saved = await persistNote({ id: noteId, title: newTitle, content: newContent })
+        if (state.note?.id === noteId) {
+          state.note.title = newTitle
+          state.note.content = saved
+        }
+        return { ok: true, note_id: noteId, title: newTitle || '未命名笔记' }
+      }
+    }
+  }
+  if (name === 'move_card') {
+    const cardId = Number(args.card_id)
+    const columnId = Number(args.column_id)
+    const beforeId = args.before_card_id != null ? Number(args.before_card_id) : null
+    if (!Number.isInteger(cardId) || !Number.isInteger(columnId)) {
+      return { error: 'card_id 和 column_id 必须是整数' }
+    }
+    if (beforeId != null && !Number.isInteger(beforeId)) {
+      return { error: 'before_card_id 必须是整数' }
+    }
+    const boards = await api.listBoards()
+    let card = null
+    let fromColumn = null
+    let toColumn = null
+    let beforeCard = null
+    for (const b of boards) {
+      const data = await api.boardData(b.id)
+      const colMap = new Map(data.columns.map((c) => [c.id, c]))
+      const found = data.cards.find((c) => c.id === cardId)
+      if (found) {
+        card = found
+        fromColumn = colMap.get(found.column_id) || null
+        toColumn = colMap.get(columnId) || null
+        if (beforeId != null) beforeCard = data.cards.find((c) => c.id === beforeId) || null
+        break
+      }
+    }
+    if (!card) return { error: '卡片不存在或对应笔记在回收站中' }
+    if (!toColumn) return { error: '目标列不存在' }
+    return {
+      title: '移动卡片',
+      confirmText: '移动卡片',
+      danger: false,
+      message: `将卡片《${card.title || '未命名笔记'}》从列《${fromColumn?.name || '未知'}》移动到列《${toColumn.name}》${beforeCard ? `，置于卡片《${beforeCard.title || '未命名笔记'}》之前` : '末尾'}。`,
+      execute: async () => {
+        await api.moveCard(cardId, columnId, beforeId)
+        await refreshBoards()
+        if (state.boardId) await loadBoard(state.boardId)
+        return { ok: true, card_id: cardId, column_id: columnId }
+      }
+    }
+  }
+  return { error: `未知工具：${name}` }
+}
+
+const pendingToolConfirms = new Map()
+let toolConfirmSeq = 0
+
+function requestToolConfirm(prepared) {
+  return new Promise((resolve) => {
+    const id = `confirm-${Date.now()}-${++toolConfirmSeq}`
+    state.chatMessages.push({
+      id,
+      role: 'confirm',
+      pending: true,
+      status: 'pending',
+      title: prepared.title,
+      message: prepared.message,
+      confirmText: prepared.confirmText,
+      danger: Boolean(prepared.danger)
+    })
+    const msg = state.chatMessages[state.chatMessages.length - 1]
+    pendingToolConfirms.set(id, { resolve, message: msg })
+  })
+}
+
+export function resolveToolConfirm(id, approved) {
+  const pending = pendingToolConfirms.get(id)
+  if (!pending) return
+  pendingToolConfirms.delete(id)
+  pending.message.pending = false
+  pending.message.status = approved ? 'running' : 'cancelled'
+  pending.resolve({ approved, message: pending.message })
+}
+
+function mutationDoneText(name, result) {
+  if (name === 'create_note') return `已新建笔记《${result.title || '未命名笔记'}》`
+  if (name === 'append_note' || name === 'overwrite_note') {
+    return `已更新笔记《${result.title || '未命名笔记'}》`
+  }
+  if (name === 'move_card') return '已移动卡片'
+  return '已完成'
+}
+
+async function executeToolCall(call, toolSources, toolState) {
+  const args = parseToolArgs(call.arguments)
+  if (!args) return toolResult({ error: '工具参数不是有效的 JSON 对象' })
+  if (call.name === 'image_search') toolState.imageSearched = true
+  if (MUTATING_TOOLS.has(call.name)) {
+    let prepared
+    try {
+      prepared = await prepareMutation(call.name, args)
+    } catch (e) {
+      return toolResult({ error: String(e) })
+    }
+    if (prepared.error) return toolResult({ error: prepared.error })
+    if (['create_note', 'append_note', 'overwrite_note'].includes(call.name)) {
+      toolState.saveAttempted = true
+    }
+    const { approved, message: confirmMsg } = await requestToolConfirm(prepared)
+    if (!approved) return toolResult({ error: '用户拒绝执行该操作', cancelled: true })
+    try {
+      const result = await prepared.execute()
+      if (confirmMsg) {
+        confirmMsg.status = 'done'
+        confirmMsg.resultText = mutationDoneText(call.name, result)
+      }
+      if (
+        ['create_note', 'append_note', 'overwrite_note'].includes(call.name) &&
+        result?.ok &&
+        result.note_id != null
+      ) {
+        toolState.noteSaved = true
+        if (!toolSources.some((s) => s.id === result.note_id)) {
+          toolSources.push({ id: result.note_id, title: result.title || '未命名笔记' })
+        }
+      }
+      return toolResult(result)
+    } catch (e) {
+      if (confirmMsg) {
+        confirmMsg.status = 'error'
+        confirmMsg.resultText = String(e)
+      }
+      return toolResult({ error: String(e) })
+    }
+  }
+  try {
+    const result = await runReadTool(call.name, args, toolSources)
+    if (result == null) return toolResult({ error: `未知工具：${call.name}` })
+    return toolResult(result)
+  } catch (e) {
+    return toolResult({ error: String(e) })
+  }
+}
+
+export async function recallChatMessage(messageId) {
+  if (state.chatLoading || state.chatCurrentId == null) return false
+  const index = state.chatMessages.findIndex((m) => m.id === messageId)
+  if (index < 0 || state.chatMessages[index].role !== 'user') return false
+  if (state.chatMessages.slice(index + 1).some((m) => m.role === 'user')) return false
+  const sid = state.chatCurrentId
+  try {
+    await api.truncateChatMessages(sid, messageId)
+  } catch (e) {
+    await alertDialog({ title: '撤回失败', message: String(e) })
+    return false
+  }
+  state.chatMessages = state.chatMessages.slice(0, index)
+  await refreshChatSessions(true)
+  return true
+}
+
+export async function editChatMessage(messageId, rawContent) {
+  const content = (rawContent || '').trim()
+  if (!content || state.chatLoading || state.chatCurrentId == null) return false
+  const index = state.chatMessages.findIndex((m) => m.id === messageId)
+  if (index < 0 || state.chatMessages[index].role !== 'user') return false
+  const sid = state.chatCurrentId
+  try {
+    await api.truncateChatMessages(sid, messageId)
+  } catch (e) {
+    await alertDialog({ title: '修改失败', message: String(e) })
+    return false
+  }
+  state.chatMessages = state.chatMessages.slice(0, index)
+  await refreshChatSessions(true)
+  return await sendChatMessage(content)
+}
+
+export async function sendChatMessage(rawQuestion) {
+  const question = (rawQuestion || '').trim()
+  if (!question || state.chatLoading) return false
+  state.chatLoading = true
+  let sid = state.chatCurrentId
+  try {
+    if (sid == null) {
+      try {
+        sid = await api.createChatSession('新对话')
+      } catch (e) {
+        await alertDialog({ title: '新建对话失败', message: String(e) })
+        return false
+      }
+      await refreshChatSessions()
+      state.chatCurrentId = sid
+      state.chatMessages = []
+    }
+    state.chatMessages = state.chatMessages.filter((m) => !m.error)
+    const previous = state.chatMessages
+      .filter((m) => m.role === 'user')
+      .slice(-2)
+      .map((m) => m.content)
+      .join(' ')
+    const history = state.chatMessages
+      .filter((m) => (m.role === 'user' || m.role === 'assistant') && !m.error)
+      .slice(-8)
+      .map(({ role, content }) => ({ role, content }))
+    const sessionBefore = state.chatSessions.find((s) => s.id === sid)
+    const needsAiTitle =
+      !sessionBefore || !(sessionBefore.title || '').trim() || sessionBefore.title === '新对话'
+    const userId = await api.addChatMessage(sid, 'user', question, [])
+    if (sid === state.chatCurrentId) {
+      state.chatMessages.push({ id: userId, role: 'user', content: question, sources: [] })
+    }
+    await refreshChatSessions()
+    if (needsAiTitle) {
+      nameChatSession(sid, question, true).catch(() => {})
+    }
+
+    const hits = await retrieve(question, previous)
+    const noteSources = hits.map((h) => ({ id: h.id, title: h.title }))
+    let userContent = question
+    if (hits.length) {
+      const ctx = hits
+        .map(
+          (h, i) =>
+            `【${i + 1}】${h.title || '未命名笔记'}\n${h.snippet || (h.content || '').slice(0, 1800)}`
+        )
+        .join('\n\n')
+      userContent = `以下是自动检索到的相关笔记片段（编号【1】…，来源会在回答下方展示）：\n\n${ctx}\n\n用户问题/任务：${question}`
+    }
+    const baseMessages = [
+      { role: 'system', content: SYSTEM_PROMPT },
+      ...history,
+      { role: 'user', content: userContent }
+    ]
+    const working = baseMessages.map((m) => ({ ...m }))
+    const sources = [...noteSources]
+    const toolState = { noteSaved: false, saveAttempted: false, imageSearched: false }
+    const writingIntent = isWritingRequest(question)
+    const imageIntent = isImageRequest(question)
+    let nudged = false
+    let answer = ''
+    let degraded = false
+    const maxRounds = 6
+    for (let round = 0; round < maxRounds; round++) {
+      let res
+      try {
+        res = await api.aiChatTools(working, ASSISTANT_TOOLS)
+      } catch (err) {
+        if (round === 0) {
+          answer = await api.aiChat(baseMessages)
+          degraded = true
+          break
+        }
+        throw err
+      }
+      const calls = Array.isArray(res?.tool_calls) ? res.tool_calls : []
+      if (!calls.length) {
+        if (
+          (writingIntent || imageIntent) &&
+          !toolState.noteSaved &&
+          !toolState.saveAttempted &&
+          !nudged
+        ) {
+          if (res?.content) working.push({ role: 'assistant', content: res.content })
+          let nudge =
+            '请将你上面的内容写入应用内笔记：新建笔记用 create_note，若用户指定了已有笔记则用 append_note 或 overwrite_note。写入前会由用户确认；写入成功后简要说明保存到哪篇笔记，不要只在对话里输出全文。'
+          if (imageIntent) {
+            nudge += toolState.imageSearched
+              ? ' 配图必须使用 image_search 返回的真实图片 URL，写成 ![说明](URL)；禁止空图片链接 ![]() 或占位符。'
+              : ' 请先调用 image_search 搜索真实可用的图片 URL，再写入 Markdown 图片 ![说明](URL)；禁止空图片链接 ![]() 或占位符，找不到就明确说明。'
+          }
+          working.push({ role: 'user', content: nudge })
+          nudged = true
+          continue
+        }
+        answer = res?.content || ''
+        break
+      }
+      const assistantMsg = {
+        role: 'assistant',
+        tool_calls: calls.map((c) => ({
+          id: c.id,
+          type: 'function',
+          function: { name: c.name, arguments: c.arguments || '{}' }
+        }))
+      }
+      if (res.content) assistantMsg.content = res.content
+      working.push(assistantMsg)
+      for (const call of calls) {
+        const result = await executeToolCall(call, sources, toolState)
+        working.push({ role: 'tool', tool_call_id: call.id, content: result })
+      }
+    }
+    if (!answer && !degraded) {
+      try {
+        const finalRes = await api.aiChatTools(working, [])
+        answer = finalRes?.content || ''
+      } catch {}
+    }
+    if (degraded) {
+      answer += '\n\n（当前 AI 接口不支持工具调用，本次已降级为普通回答。）'
+    }
+    if (!answer) answer = '操作已完成。'
+    const assistantId = await api.addChatMessage(sid, 'assistant', answer, sources)
+    if (sid === state.chatCurrentId) {
+      state.chatMessages.push({ id: assistantId, role: 'assistant', content: answer, sources })
+    }
+    await refreshChatSessions()
+    return true
+  } catch (e) {
+    if (sid === state.chatCurrentId) {
+      state.chatMessages.push({
+        id: `err-${Date.now()}`,
+        role: 'assistant',
+        content: '出错了：' + String(e),
+        error: true,
+        sources: []
+      })
+    }
+    await refreshChatSessions()
+    return true
+  } finally {
+    state.chatLoading = false
+  }
+}
+
+export async function refreshStudySessions() {
+  try {
+    state.studySessions = await api.listStudySessions()
+  } catch (e) {
+    await alertDialog({ title: '加载学习记录失败', message: String(e) })
+    return false
+  }
+  if (state.studyCurrentId != null && !state.studySessions.some((s) => s.id === state.studyCurrentId)) {
+    state.studyCurrentId = null
+    state.studySession = null
+    state.studyMessages = []
+  }
+  const current = state.studySessions.find((s) => s.id === state.studyCurrentId)
+  if (current) state.studySession = current
+  return true
+}
+
+export async function openStudyNote(id) {
+  if (!(await flushPending())) return false
+  let note
+  try {
+    note = await api.getNote(id)
+  } catch (e) {
+    await alertDialog({ title: '打开笔记失败', message: String(e) })
+    return false
+  }
+  if (!note) {
+    state.note = null
+    state.currentId = null
+    state.backlinks = []
+    return false
+  }
+  if (!findNote(id)) await refreshTree()
+  state.note = note
+  state.currentId = id
+  if (!state.openTabs.includes(id)) state.openTabs.push(id)
+  let p = note.parent_id
+  while (p != null) {
+    state.expanded[p] = true
+    p = findNote(p)?.parent_id ?? null
+  }
+  try {
+    state.backlinks = await api.backlinks(id)
+  } catch {
+    state.backlinks = []
+  }
+  return true
+}
+
+export async function newStudyNote(parentId = null) {
+  let id
+  try {
+    id = await api.createNote(parentId, '未命名笔记', '')
+  } catch (e) {
+    await alertDialog({ title: '新建笔记失败', message: String(e) })
+    return null
+  }
+  if (parentId != null) state.expanded[parentId] = true
+  await refreshTree()
+  const ok = await openStudyNote(id)
+  return ok ? id : null
+}
+
+export async function selectStudySession(id) {
+  if (state.studyLoading) return false
+  const session = state.studySessions.find((s) => s.id === id)
+  if (!session) return false
+  if (!(await flushPending())) return false
+  const seq = ++studySeq
+  let msgs
+  try {
+    msgs = await api.listStudyMessages(id)
+  } catch (e) {
+    if (seq === studySeq) await alertDialog({ title: '加载学习记录失败', message: String(e) })
+    return false
+  }
+  if (seq !== studySeq) return false
+  state.studyCurrentId = id
+  state.studySession = session
+  state.studyMessages = msgs
+  await openStudyNote(session.root_note_id)
+  return true
+}
+
+async function generateStudyNoteTitle(topic, goal) {
+  try {
+    const answer = await api.aiChat([
+      {
+        role: 'system',
+        content: '你负责为学习笔记生成简洁文件名。只输出文件名，不要解释、不要引号、不要编号。'
+      },
+      {
+        role: 'user',
+        content: `学习内容：${topic}${goal ? `\n学习目标：${goal}` : ''}\n请生成一个不超过 20 字的学习笔记文件名。`
+      }
+    ])
+    return cleanNoteTitle(answer, topic)
+  } catch {
+    return cleanNoteTitle(topic, '学习笔记')
+  }
+}
+
+export async function createStudySession({ title, goal = '', rootNoteId = null }) {
+  const trimmed = (title || '').trim()
+  const trimmedGoal = (goal || '').trim()
+  if (!trimmed) return null
+  let rootId = rootNoteId
+  if (rootId == null) {
+    const noteTitle = await generateStudyNoteTitle(trimmed, trimmedGoal)
+    try {
+      rootId = await api.createNote(null, noteTitle, '')
+    } catch (e) {
+      await alertDialog({ title: '新建学习笔记失败', message: String(e) })
+      return null
+    }
+  }
+  let id
+  try {
+    id = await api.createStudySession(trimmed, trimmedGoal, rootId, true)
+  } catch (e) {
+    await alertDialog({ title: '新建学习失败', message: String(e) })
+    return null
+  }
+  await refreshTree()
+  await refreshStudySessions()
+  await selectStudySession(id)
+  startStudy().catch(() => {})
+  return id
+}
+
+export async function renameStudySession(id, title) {
+  const trimmed = (title || '').trim()
+  if (!trimmed) return false
+  try {
+    await api.renameStudySession(id, trimmed)
+  } catch (e) {
+    await alertDialog({ title: '重命名失败', message: String(e) })
+    return false
+  }
+  await refreshStudySessions()
+  return true
+}
+
+export async function deleteStudySession(id) {
+  if (state.studyLoading) return false
+  const wasCurrent = state.studyCurrentId === id
+  if (wasCurrent && !(await flushPending())) return false
+  try {
+    await api.deleteStudySession(id)
+  } catch (e) {
+    await alertDialog({ title: '删除学习记录失败', message: String(e) })
+    return false
+  }
+  await refreshStudySessions()
+  if (wasCurrent) {
+    state.studyCurrentId = null
+    state.studySession = null
+    state.studyMessages = []
+    const next = state.studySessions[0]
+    if (next) await selectStudySession(next.id)
+  }
+  return true
+}
+
+export async function repairStudyNote(sessionId) {
+  const session = state.studySessions.find((s) => s.id === sessionId) || state.studySession
+  if (!session) return false
+  let noteId
+  try {
+    noteId = await api.createNote(null, session.title || '学习笔记', '')
+  } catch (e) {
+    await alertDialog({ title: '新建学习笔记失败', message: String(e) })
+    return false
+  }
+  try {
+    await api.setStudyRootNote(sessionId, noteId)
+  } catch (e) {
+    await alertDialog({ title: '关联笔记失败', message: String(e) })
+    return false
+  }
+  await refreshTree()
+  await refreshStudySessions()
+  return await openStudyNote(noteId)
+}
+
+function buildStudyRequest({ session, notesContext, webResults, history, userContent }) {
+  let ctx = `\n\n【本次学习】\n主题：${session.title}\n学习目标：${session.goal || '未指定'}`
+  ctx += `\n\n【用户的学习笔记（根笔记及所有子笔记，只读，不能修改）】\n${notesContext || '（暂无笔记内容）'}`
+  if (webResults?.length) {
+    ctx +=
+      '\n\n【联网搜索结果（按编号引用，仅作可靠依据）】\n' +
+      webResults
+        .map(
+          (r, i) =>
+            `[${i + 1}] ${r.title || r.url}\n${r.url}\n${r.snippet || ''}\n${(r.content || '').slice(0, 1200)}`
+        )
+        .join('\n\n')
+  }
+  return [
+    { role: 'system', content: STUDY_SYSTEM_PROMPT + ctx },
+    ...history,
+    { role: 'user', content: userContent }
+  ]
+}
+
+async function studyAiReply({ session, sid, history, userContent, searchQuery }) {
+  let notesContext = ''
+  try {
+    notesContext = await api.studyNotesContext(session.root_note_id)
+  } catch {}
+  // 导学始终联网搜索，不受旧会话 web_search 标记影响；搜索失败时静默降级。
+  let webResults = []
+  try {
+    webResults = await api.webSearch(searchQuery)
+  } catch {}
+  const messages = buildStudyRequest({
+    session,
+    notesContext,
+    webResults,
+    history,
+    userContent
+  })
+  const answer = await api.aiChat(messages)
+  const sources = (webResults || [])
+    .slice(0, 4)
+    .filter((r) => r.url)
+    .map((r) => ({ title: r.title || r.url, url: r.url }))
+  const assistantId = await api.addStudyMessage(sid, 'assistant', answer, sources)
+  return { assistantId, answer, sources }
+}
+
+export async function startStudy() {
+  const session = state.studySession
+  if (!session || state.studyLoading) return false
+  if (state.studyMessages.some((m) => !m.error)) return false
+  state.studyLoading = true
+  if (!(await flushPending())) {
+    state.studyLoading = false
+    return false
+  }
+  const sid = session.id
+  state.studyMessages = state.studyMessages.filter((m) => !m.error)
+  try {
+    const userContent = `请开始本次学习。主题：${session.title}。${
+      session.goal ? `我的目标：${session.goal}。` : ''
+    }请先用简洁的框架和第一个核心概念开始讲解，不要一次讲太多。`
+    const { assistantId, answer, sources } = await studyAiReply({
+      session,
+      sid,
+      history: [],
+      userContent,
+      searchQuery: `${session.title} ${session.goal || ''}`.trim()
+    })
+    if (state.studyCurrentId === sid) {
+      state.studyMessages.push({ id: assistantId, role: 'assistant', content: answer, sources })
+    }
+    await refreshStudySessions()
+    return true
+  } catch (e) {
+    if (state.studyCurrentId === sid) {
+      state.studyMessages.push({
+        id: `err-${Date.now()}`,
+        role: 'assistant',
+        content: '出错了：' + String(e),
+        error: true,
+        sources: []
+      })
+    }
+    await refreshStudySessions()
+    return true
+  } finally {
+    state.studyLoading = false
+  }
+}
+
+export async function recallStudyMessage(messageId) {
+  if (state.studyLoading || state.studyCurrentId == null) return false
+  const index = state.studyMessages.findIndex((m) => m.id === messageId)
+  if (index < 0 || state.studyMessages[index].role !== 'user') return false
+  if (state.studyMessages.slice(index + 1).some((m) => m.role === 'user')) return false
+  const sid = state.studyCurrentId
+  try {
+    await api.truncateStudyMessages(sid, messageId)
+  } catch (e) {
+    await alertDialog({ title: '撤回失败', message: String(e) })
+    return false
+  }
+  state.studyMessages = state.studyMessages.slice(0, index)
+  await refreshStudySessions()
+  return true
+}
+
+export async function editStudyMessage(messageId, rawContent) {
+  const content = (rawContent || '').trim()
+  if (!content || state.studyLoading || state.studyCurrentId == null) return false
+  const index = state.studyMessages.findIndex((m) => m.id === messageId)
+  if (index < 0 || state.studyMessages[index].role !== 'user') return false
+  const sid = state.studyCurrentId
+  try {
+    await api.truncateStudyMessages(sid, messageId)
+  } catch (e) {
+    await alertDialog({ title: '修改失败', message: String(e) })
+    return false
+  }
+  state.studyMessages = state.studyMessages.slice(0, index)
+  await refreshStudySessions()
+  return await sendStudyMessage(content)
+}
+
+export async function sendStudyMessage(rawText) {
+  const content = (rawText || '').trim()
+  if (!content || state.studyLoading || !state.studySession) return false
+  state.studyLoading = true
+  if (!(await flushPending())) {
+    state.studyLoading = false
+    return false
+  }
+  const session = state.studySession
+  const sid = state.studyCurrentId
+  state.studyMessages = state.studyMessages.filter((m) => !m.error)
+  const history = state.studyMessages.slice(-16).map(({ role, content }) => ({ role, content }))
+  try {
+    const userId = await api.addStudyMessage(sid, 'user', content, [])
+    if (state.studyCurrentId === sid) {
+      state.studyMessages.push({ id: userId, role: 'user', content, sources: [] })
+    }
+    const searchQuery = `${session.title} ${content}`.trim()
+    const { assistantId, answer, sources } = await studyAiReply({
+      session,
+      sid,
+      history,
+      userContent: content,
+      searchQuery
+    })
+    if (state.studyCurrentId === sid) {
+      state.studyMessages.push({ id: assistantId, role: 'assistant', content: answer, sources })
+    }
+    await refreshStudySessions()
+    return true
+  } catch (e) {
+    if (state.studyCurrentId === sid) {
+      state.studyMessages.push({
+        id: `err-${Date.now()}`,
+        role: 'assistant',
+        content: '出错了：' + String(e),
+        error: true,
+        sources: []
+      })
+    }
+    await refreshStudySessions()
+    return true
+  } finally {
+    state.studyLoading = false
+  }
 }
 
 export async function init() {
@@ -470,6 +1862,22 @@ watch(
       localStorage.setItem(
         'notable.session',
         JSON.stringify({ tabs: state.openTabs, currentId: state.currentId })
+      )
+    } catch {}
+  }
+)
+
+watch(
+  () => [state.graphShowParents, state.graphShowIsolated, state.graphAnimate],
+  () => {
+    try {
+      localStorage.setItem(
+        'notable.graphSettings',
+        JSON.stringify({
+          showParents: state.graphShowParents,
+          showIsolated: state.graphShowIsolated,
+          animate: state.graphAnimate
+        })
       )
     } catch {}
   }

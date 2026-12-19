@@ -68,6 +68,55 @@ pub struct BoardData {
     pub cards: Vec<Card>,
 }
 
+#[derive(Serialize, Clone)]
+pub struct ChatSession {
+    pub id: i64,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct StudySession {
+    pub id: i64,
+    pub title: String,
+    pub goal: String,
+    pub root_note_id: i64,
+    pub web_search: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct StoredMessage {
+    pub id: i64,
+    pub role: String,
+    pub content: String,
+    pub sources: serde_json::Value,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct GraphNode {
+    pub id: i64,
+    pub title: String,
+    pub parent_id: Option<i64>,
+    pub board_only: bool,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct GraphLink {
+    pub source: i64,
+    pub target: i64,
+}
+
+#[derive(Serialize)]
+pub struct GraphData {
+    pub nodes: Vec<GraphNode>,
+    pub links: Vec<GraphLink>,
+}
+
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -110,7 +159,40 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes(
          CREATE TABLE IF NOT EXISTS settings(
            key TEXT PRIMARY KEY,
            value TEXT NOT NULL
-         );";
+         );
+         CREATE TABLE IF NOT EXISTS chat_sessions(
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           title TEXT NOT NULL DEFAULT '',
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS chat_messages(
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           session_id INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+           role TEXT NOT NULL,
+           content TEXT NOT NULL,
+           sources TEXT NOT NULL DEFAULT '[]',
+           created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id);
+         CREATE TABLE IF NOT EXISTS study_sessions(
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           title TEXT NOT NULL,
+           goal TEXT NOT NULL DEFAULT '',
+           root_note_id INTEGER NOT NULL,
+           web_search INTEGER NOT NULL DEFAULT 1,
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS study_messages(
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           session_id INTEGER NOT NULL REFERENCES study_sessions(id) ON DELETE CASCADE,
+           role TEXT NOT NULL,
+           content TEXT NOT NULL,
+           sources TEXT NOT NULL DEFAULT '[]',
+           created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_study_messages_session ON study_messages(session_id);";
 
 fn meta(r: &Row) -> rusqlite::Result<NoteMeta> {
     Ok(NoteMeta {
@@ -267,24 +349,35 @@ pub fn create_board_note(conn: &Connection, column_id: i64) -> rusqlite::Result<
 
 pub fn update_note(conn: &Connection, id: i64, title: &str, content: &str) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE notes SET title=?2, content=?3, updated_at=?4 WHERE id=?1",
+    let changed = tx.execute(
+        "UPDATE notes SET title=?2, content=?3, updated_at=?4 WHERE id=?1 AND deleted_at IS NULL",
         params![id, title, content, now_ms()],
     )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     sync_links(&tx, id, content)?;
     tx.commit()?;
     Ok(())
 }
 
 pub fn rename_note(conn: &Connection, id: i64, title: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE notes SET title=?2, updated_at=?3 WHERE id=?1",
+    let changed = conn.execute(
+        "UPDATE notes SET title=?2, updated_at=?3 WHERE id=?1 AND deleted_at IS NULL",
         params![id, title, now_ms()],
     )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     Ok(())
 }
 
 pub fn move_note(conn: &Connection, id: i64, new_parent: Option<i64>) -> Result<(), String> {
+    match parent_deleted(conn, id).map_err(|e| e.to_string())? {
+        Some(None) => {}
+        Some(Some(_)) => return Err("不能移动回收站里的笔记".into()),
+        None => return Err("笔记不存在".into()),
+    }
     if new_parent == Some(id) {
         return Err("不能移动到自身下".into());
     }
@@ -319,7 +412,7 @@ pub fn move_note(conn: &Connection, id: i64, new_parent: Option<i64>) -> Result<
 pub fn delete_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute(
         "WITH RECURSIVE sub(id) AS (
-        SELECT id FROM notes WHERE id=?1
+        SELECT id FROM notes WHERE id=?1 AND deleted_at IS NULL
         UNION ALL
         SELECT n.id FROM notes n JOIN sub s ON n.parent_id = s.id WHERE n.deleted_at IS NULL)
       UPDATE notes SET deleted_at=?2, trash_root=?1 WHERE id IN (SELECT id FROM sub)",
@@ -364,11 +457,12 @@ pub fn delete_forever(conn: &Connection, id: i64) -> rusqlite::Result<()> {
         UNION ALL
         SELECT n.id FROM notes n JOIN sub s ON n.parent_id=s.id)
       UPDATE notes SET parent_id=NULL WHERE id IN (SELECT id FROM sub)
-        AND (deleted_at IS NULL OR trash_root IS NULL OR trash_root<>?1)",
+        AND (deleted_at IS NULL OR (id = trash_root AND trash_root <> ?1))",
         params![id],
     )?;
     tx.execute("DELETE FROM notes WHERE id=?1", params![id])?;
     purge_orphan_cards(&tx)?;
+    tx.execute("DELETE FROM links WHERE to_id NOT IN (SELECT id FROM notes)", [])?;
     tx.commit()
 }
 
@@ -379,6 +473,7 @@ pub fn empty_trash(conn: &Connection) -> rusqlite::Result<()> {
         [],
     )?;
     purge_orphan_cards(&tx)?;
+    tx.execute("DELETE FROM links WHERE to_id NOT IN (SELECT id FROM notes)", [])?;
     tx.commit()
 }
 
@@ -660,6 +755,387 @@ pub fn delete_card(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM cards WHERE id=?1", params![id])?;
     promote_orphan_board_notes(&tx)?;
     tx.commit()
+}
+
+pub fn graph_data(conn: &Connection) -> rusqlite::Result<GraphData> {
+    let mut nstmt = conn.prepare(
+        "SELECT id, title, parent_id, board_only, created_at FROM notes WHERE deleted_at IS NULL ORDER BY id",
+    )?;
+    let nodes = nstmt
+        .query_map([], |r| {
+            Ok(GraphNode {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                parent_id: r.get(2)?,
+                board_only: r.get::<_, i64>(3)? != 0,
+                created_at: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut lstmt = conn.prepare(
+        "SELECT l.from_id, l.to_id FROM links l
+         JOIN notes a ON a.id = l.from_id AND a.deleted_at IS NULL
+         JOIN notes b ON b.id = l.to_id AND b.deleted_at IS NULL
+         ORDER BY l.from_id, l.to_id",
+    )?;
+    let links = lstmt
+        .query_map([], |r| {
+            Ok(GraphLink {
+                source: r.get(0)?,
+                target: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(GraphData { nodes, links })
+}
+
+pub fn list_chat_sessions(conn: &Connection) -> rusqlite::Result<Vec<ChatSession>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, created_at, updated_at FROM chat_sessions ORDER BY updated_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ChatSession {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            created_at: r.get(2)?,
+            updated_at: r.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn create_chat_session(conn: &Connection, title: &str) -> rusqlite::Result<i64> {
+    let now = now_ms();
+    conn.execute(
+        "INSERT INTO chat_sessions(title, created_at, updated_at) VALUES(?1,?2,?2)",
+        params![title, now],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn rename_chat_session(conn: &Connection, id: i64, title: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET title=?2 WHERE id=?1",
+        params![id, title],
+    )?;
+    Ok(())
+}
+
+pub fn delete_chat_session(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM chat_sessions WHERE id=?1", params![id])?;
+    Ok(())
+}
+
+fn message_rows(
+    conn: &Connection,
+    sql: &str,
+    session_id: i64,
+) -> rusqlite::Result<Vec<StoredMessage>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![session_id], |r| {
+        let raw: String = r.get(3)?;
+        let sources = serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!([]));
+        Ok(StoredMessage {
+            id: r.get(0)?,
+            role: r.get(1)?,
+            content: r.get(2)?,
+            sources,
+            created_at: r.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn list_chat_messages(conn: &Connection, session_id: i64) -> rusqlite::Result<Vec<StoredMessage>> {
+    message_rows(
+        conn,
+        "SELECT id, role, content, sources, created_at FROM chat_messages WHERE session_id=?1 ORDER BY id",
+        session_id,
+    )
+}
+
+pub fn add_chat_message(
+    conn: &Connection,
+    session_id: i64,
+    role: &str,
+    content: &str,
+    sources: &str,
+) -> rusqlite::Result<i64> {
+    let tx = conn.unchecked_transaction()?;
+    let title: Option<String> = tx
+        .query_row(
+            "SELECT title FROM chat_sessions WHERE id=?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(title) = title else {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    };
+    let now = now_ms();
+    tx.execute(
+        "INSERT INTO chat_messages(session_id, role, content, sources, created_at) VALUES(?1,?2,?3,?4,?5)",
+        params![session_id, role, content, sources, now],
+    )?;
+    let id = tx.last_insert_rowid();
+    if role == "user" && (title.trim().is_empty() || title == "新对话") {
+        let new_title: String = content.trim().chars().take(30).collect();
+        if !new_title.is_empty() {
+            tx.execute(
+                "UPDATE chat_sessions SET title=?2 WHERE id=?1",
+                params![session_id, new_title],
+            )?;
+        }
+    }
+    tx.execute(
+        "UPDATE chat_sessions SET updated_at=?2 WHERE id=?1",
+        params![session_id, now],
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub fn truncate_chat_messages(
+    conn: &Connection,
+    session_id: i64,
+    from_message_id: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM chat_messages WHERE session_id=?1 AND id>=?2",
+        params![session_id, from_message_id],
+    )?;
+    let remaining: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM chat_messages WHERE session_id=?1",
+        params![session_id],
+        |r| r.get(0),
+    )?;
+    let now = now_ms();
+    if remaining == 0 {
+        tx.execute(
+            "UPDATE chat_sessions SET title='新对话', updated_at=?2 WHERE id=?1",
+            params![session_id, now],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE chat_sessions SET updated_at=?2 WHERE id=?1",
+            params![session_id, now],
+        )?;
+    }
+    tx.commit()
+}
+
+pub fn truncate_study_messages(
+    conn: &Connection,
+    session_id: i64,
+    from_message_id: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM study_messages WHERE session_id=?1 AND id>=?2",
+        params![session_id, from_message_id],
+    )?;
+    tx.execute(
+        "UPDATE study_sessions SET updated_at=?2 WHERE id=?1",
+        params![session_id, now_ms()],
+    )?;
+    tx.commit()
+}
+
+pub fn list_study_sessions(conn: &Connection) -> rusqlite::Result<Vec<StudySession>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, goal, root_note_id, web_search, created_at, updated_at FROM study_sessions ORDER BY updated_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(StudySession {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            goal: r.get(2)?,
+            root_note_id: r.get(3)?,
+            web_search: r.get::<_, i64>(4)? != 0,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn create_study_session(
+    conn: &Connection,
+    title: &str,
+    goal: &str,
+    root_note_id: Option<i64>,
+    web_search: bool,
+) -> Result<i64, String> {
+    let now = now_ms();
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let root_id = match root_note_id {
+        Some(id) => {
+            let state: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT deleted_at FROM notes WHERE id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match state {
+                Some(None) => id,
+                Some(Some(_)) => return Err("关联的笔记在回收站中".into()),
+                None => return Err("关联的笔记不存在".into()),
+            }
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO notes(parent_id,title,content,created_at,updated_at) VALUES(NULL,?1,'',?2,?2)",
+                params![title, now],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.last_insert_rowid()
+        }
+    };
+    tx.execute(
+        "INSERT INTO study_sessions(title, goal, root_note_id, web_search, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?5)",
+        params![title, goal, root_id, if web_search { 1 } else { 0 }, now],
+    )
+    .map_err(|e| e.to_string())?;
+    let id = tx.last_insert_rowid();
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+pub fn rename_study_session(conn: &Connection, id: i64, title: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE study_sessions SET title=?2, updated_at=?3 WHERE id=?1",
+        params![id, title, now_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn delete_study_session(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM study_sessions WHERE id=?1", params![id])?;
+    Ok(())
+}
+
+pub fn set_study_root_note(conn: &Connection, id: i64, root_note_id: i64) -> Result<(), String> {
+    let state: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT deleted_at FROM notes WHERE id=?1",
+            params![root_note_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match state {
+        Some(None) => {}
+        Some(Some(_)) => return Err("关联的笔记在回收站中".into()),
+        None => return Err("关联的笔记不存在".into()),
+    }
+    conn.execute(
+        "UPDATE study_sessions SET root_note_id=?2, updated_at=?3 WHERE id=?1",
+        params![id, root_note_id, now_ms()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn list_study_messages(conn: &Connection, session_id: i64) -> rusqlite::Result<Vec<StoredMessage>> {
+    message_rows(
+        conn,
+        "SELECT id, role, content, sources, created_at FROM study_messages WHERE session_id=?1 ORDER BY id",
+        session_id,
+    )
+}
+
+pub fn add_study_message(
+    conn: &Connection,
+    session_id: i64,
+    role: &str,
+    content: &str,
+    sources: &str,
+) -> rusqlite::Result<i64> {
+    let tx = conn.unchecked_transaction()?;
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM study_sessions WHERE id=?1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    let now = now_ms();
+    tx.execute(
+        "INSERT INTO study_messages(session_id, role, content, sources, created_at) VALUES(?1,?2,?3,?4,?5)",
+        params![session_id, role, content, sources, now],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "UPDATE study_sessions SET updated_at=?2 WHERE id=?1",
+        params![session_id, now],
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub fn study_notes_context(conn: &Connection, root_note_id: i64) -> rusqlite::Result<String> {
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE sub(id, depth) AS (
+           SELECT id, 0 FROM notes WHERE id=?1 AND deleted_at IS NULL
+           UNION ALL
+           SELECT n.id, s.depth + 1 FROM notes n JOIN sub s ON n.parent_id = s.id
+             WHERE n.deleted_at IS NULL AND s.depth < 8
+         )
+         SELECT n.id, n.parent_id, n.title, n.content FROM sub JOIN notes n ON n.id=sub.id
+         ORDER BY sub.depth, n.id",
+    )?;
+    let rows = stmt.query_map(params![root_note_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let nodes = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if nodes.is_empty() {
+        return Ok(String::new());
+    }
+    const MAX_TOTAL: usize = 12000;
+    const MAX_NOTE: usize = 4000;
+    let mut out = String::new();
+    for (idx, (_, parent, title, content)) in nodes.iter().enumerate() {
+        let title = if title.trim().is_empty() {
+            "未命名笔记"
+        } else {
+            title.trim()
+        };
+        if idx == 0 {
+            out.push_str(&format!("# 根笔记：{}\n", title));
+        } else if *parent == Some(root_note_id) {
+            out.push_str(&format!("\n## 子笔记：{}\n", title));
+        } else {
+            out.push_str(&format!("\n## 子笔记：{}\n", title));
+        }
+        let text = content.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let remaining = MAX_TOTAL.saturating_sub(out.chars().count());
+        if remaining == 0 {
+            out.push_str("\n…（笔记内容过长，已截断）\n");
+            break;
+        }
+        let total_chars = text.chars().count();
+        let take = total_chars.min(MAX_NOTE).min(remaining);
+        out.extend(text.chars().take(take));
+        if take < total_chars {
+            out.push('…');
+        }
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

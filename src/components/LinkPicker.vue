@@ -1,10 +1,41 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { state } from '../store.js'
 import Icon from './Icon.vue'
 
 const emit = defineEmits(['close', 'pick'])
 const q = ref('')
+const inputEl = ref(null)
+const boxEl = ref(null)
+const onKey = (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    emit('close')
+    return
+  }
+  if (e.key !== 'Tab' || !boxEl.value) return
+  const nodes = [...boxEl.value.querySelectorAll('button, input')].filter(
+    (el) => !el.disabled && el.tabIndex !== -1
+  )
+  if (!nodes.length) return
+  const first = nodes[0]
+  const last = nodes[nodes.length - 1]
+  if (!boxEl.value.contains(document.activeElement)) {
+    e.preventDefault()
+    first.focus()
+  } else if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault()
+    last.focus()
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault()
+    first.focus()
+  }
+}
+onMounted(() => {
+  window.addEventListener('keydown', onKey)
+  inputEl.value?.focus()
+})
+onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 const items = computed(() => {
   const s = q.value.trim().toLowerCase()
   return state.flat
@@ -17,6 +48,7 @@ const items = computed(() => {
 <template>
   <div class="modal-mask" @click.self="emit('close')">
     <div
+      ref="boxEl"
       class="modal link-picker"
       role="dialog"
       aria-modal="true"
@@ -26,11 +58,11 @@ const items = computed(() => {
       <div class="input-icon">
         <Icon name="search" :size="15" class="icon" />
         <input
+          ref="inputEl"
           class="picker-search"
           v-model="q"
           placeholder="搜索标题…"
           aria-label="搜索标题"
-          autofocus
         />
       </div>
       <div class="picker-list">

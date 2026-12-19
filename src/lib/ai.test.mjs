@@ -1,6 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { retrieve, SYSTEM_PROMPT } from './ai.js'
+import { retrieve, SYSTEM_PROMPT, STUDY_SYSTEM_PROMPT, cleanNoteTitle } from './ai.js'
+import {
+  isWritingRequest,
+  isImageRequest,
+  hasInvalidImageMarkdown,
+  parseToolArgs,
+  previewText
+} from './aiTools.js'
 import { extractTerms } from './terms.js'
 
 let calls = []
@@ -22,8 +29,42 @@ test.beforeEach(() => {
 
 test('ai: prompt keeps citation and grounding rules', () => {
   assert.ok(SYSTEM_PROMPT.includes('Notable'))
-  assert.ok(SYSTEM_PROMPT.includes('你的笔记里没有写到这个。'))
+  assert.ok(SYSTEM_PROMPT.includes('tools'))
   assert.ok(SYSTEM_PROMPT.includes('[1][2]'))
+  assert.ok(SYSTEM_PROMPT.includes('不要编造'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('费曼'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('不能修改用户笔记'))
+})
+
+test('ai: cleanNoteTitle sanitizes model output and falls back', () => {
+  assert.equal(cleanNoteTitle('"Rust 所有权学习笔记"\n说明', '主题'), 'Rust 所有权学习笔记')
+  assert.equal(cleanNoteTitle('文件名：借用检查？', '主题'), '借用检查')
+  assert.equal(cleanNoteTitle('   ', '学习主题'), '学习主题')
+  assert.equal(cleanNoteTitle('a/b:c', 'fallback'), 'abc')
+})
+
+
+test('aiTools: writing intent detection and argument parsing', () => {
+  assert.equal(isWritingRequest('帮我写一篇纪念鲁迅先生的文章'), true)
+  assert.equal(isWritingRequest('帮我写个周报'), true)
+  assert.equal(isWritingRequest('润色一下这段话'), true)
+  assert.equal(isWritingRequest('帮我翻译这段话'), true)
+  assert.equal(isWritingRequest('只给我看，不要保存'), false)
+  assert.equal(isWritingRequest('这个概念是什么意思'), false)
+  assert.equal(isWritingRequest(''), false)
+  assert.equal(isWritingRequest('总结是什么意思'), false)
+  assert.equal(isWritingRequest('翻译是什么意思'), false)
+  assert.equal(isImageRequest('添加一些配图'), true)
+  assert.equal(isImageRequest('从网上找一些图片填入'), true)
+  assert.equal(isImageRequest('不要配图了'), false)
+  assert.equal(isImageRequest('什么是图像识别'), false)
+  assert.equal(isImageRequest('解释一下图片内容'), false)
+  assert.equal(hasInvalidImageMarkdown('![图]()'), true)
+  assert.equal(hasInvalidImageMarkdown('![图](待填)'), true)
+  assert.equal(hasInvalidImageMarkdown('![图](https://example.com/a.jpg)'), false)
+  assert.deepEqual(parseToolArgs('{"a":1}'), { a: 1 })
+  assert.equal(parseToolArgs('not json'), null)
+  assert.equal(previewText('abcdef', 3), 'abc…')
 })
 
 test('ai retrieve: returns nothing for empty query without invoking backend', async () => {

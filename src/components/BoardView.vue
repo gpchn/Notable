@@ -13,6 +13,7 @@ import {
   cancelColumnRename
 } from '../store.js'
 import * as api from '../lib/api.js'
+import { alertDialog } from '../dialog.js'
 import Icon from './Icon.vue'
 
 const emit = defineEmits(['column-context'])
@@ -82,7 +83,7 @@ const reload = async () => {
 const cardsOf = (colId) => (state.boardData?.cards || []).filter((c) => c.column_id === colId)
 
 function onColumnKey(e, col) {
-  if (e.key !== 'F2') return
+  if (e.key !== 'F2' || state.boardBatchMode) return
   e.preventDefault()
   startColumnRename(col, 'main')
 }
@@ -103,20 +104,35 @@ function onCardClick(card) {
 async function dropOnColumn(e, colId) {
   const id = Number(e.dataTransfer.getData('text/x-notable-card'))
   if (!id) return
-  await api.moveCard(id, colId, null)
+  try {
+    await api.moveCard(id, colId, null)
+  } catch (err) {
+    await alertDialog({ title: '移动卡片失败', message: String(err) })
+    return
+  }
   await reload()
 }
 
 async function dropOnCard(e, card) {
   const id = Number(e.dataTransfer.getData('text/x-notable-card'))
   if (!id || id === card.id) return
-  await api.moveCard(id, card.column_id, card.id)
+  try {
+    await api.moveCard(id, card.column_id, card.id)
+  } catch (err) {
+    await alertDialog({ title: '移动卡片失败', message: String(err) })
+    return
+  }
   await reload()
 }
 
 async function removeCard(id) {
   hidePreview()
-  await api.deleteCard(id)
+  try {
+    await api.deleteCard(id)
+  } catch (err) {
+    await alertDialog({ title: '移除卡片失败', message: String(err) })
+    return
+  }
   await reload()
   await refreshTree()
 }

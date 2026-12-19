@@ -1,0 +1,179 @@
+<script setup>
+import { computed, nextTick, ref, watch } from 'vue'
+import Vditor from 'vditor'
+import { openNote } from '../store.js'
+import * as api from '../lib/api.js'
+import { alertDialog } from '../dialog.js'
+import Icon from './Icon.vue'
+
+const props = defineProps({
+  message: { type: Object, required: true },
+  appendable: { type: Boolean, default: false },
+  editable: { type: Boolean, default: false },
+  recallable: { type: Boolean, default: false }
+})
+const emit = defineEmits(['append', 'edit', 'recall'])
+const html = ref('')
+const bubbleEl = ref(null)
+const editing = ref(false)
+const draft = ref('')
+let seq = 0
+
+function startEdit() {
+  draft.value = props.message.content || ''
+  editing.value = true
+}
+
+function cancelEdit() {
+  editing.value = false
+  draft.value = ''
+}
+
+function saveEdit() {
+  const text = draft.value.trim()
+  if (!text) return
+  editing.value = false
+  emit('edit', props.message.id, text)
+}
+
+async function renderMarkdown(md) {
+  const current = ++seq
+  try {
+    const out = await Vditor.md2html(md || '', {
+      cdn: '/vditor',
+      mode: 'dark',
+      markdown: { sanitize: true }
+    })
+    if (current !== seq) return
+    html.value = out
+    await nextTick()
+    if (current === seq && bubbleEl.value) {
+      Vditor.mathRender(bubbleEl.value, { cdn: '/vditor' })
+    }
+  } catch {
+    if (current === seq) html.value = ''
+  }
+}
+
+watch(
+  () => [props.message.content, props.message.role, props.message.error],
+  () => {
+    if (props.message.role === 'assistant' && !props.message.error) {
+      renderMarkdown(props.message.content)
+    } else {
+      seq++
+      html.value = ''
+    }
+  },
+  { immediate: true }
+)
+
+const showAppend = computed(
+  () => props.appendable && props.message.role === 'assistant' && !props.message.error
+)
+const showUserActions = computed(
+  () =>
+    props.message.role === 'user' &&
+    !editing.value &&
+    (props.editable || props.recallable)
+)
+const showFoot = computed(
+  () => Boolean(props.message.sources?.length) || showAppend.value || showUserActions.value
+)
+
+function openExternal(url) {
+  api
+    .openExternal(url)
+    .catch((e) => alertDialog({ title: '无法打开链接', message: String(e) }))
+}
+
+function openSource(source) {
+  if (source?.url) {
+    openExternal(source.url)
+    return
+  }
+  const id = source?.id ?? source?.note_id
+  if (id != null) openNote(id)
+}
+
+function onHtmlClick(e) {
+  const a = e.target.closest?.('a')
+  if (!a) return
+  e.preventDefault()
+  const href = a.getAttribute('href') || ''
+  const note = href.match(/note:(\d+)/)
+  if (note) {
+    openNote(Number(note[1]))
+    return
+  }
+  if (/^https?:\/\//i.test(href)) openExternal(href)
+}
+</script>
+
+<template>
+  <div class="msg" :class="[message.role, { error: message.error }]">
+    <template v-if="message.role === 'user' && editing">
+      <textarea
+        v-model="draft"
+        class="msg-edit"
+        rows="3"
+        aria-label="修改消息"
+        @keydown.esc.stop.prevent="cancelEdit"
+        @keydown.ctrl.enter.prevent="saveEdit"
+      ></textarea>
+      <div class="msg-edit-actions">
+        <button class="ghost" @click="cancelEdit">取消</button>
+        <button class="primary" :disabled="!draft.trim()" @click="saveEdit">保存并重发</button>
+      </div>
+    </template>
+    <div
+      v-else-if="message.role === 'assistant' && !message.error && html"
+      ref="bubbleEl"
+      class="bubble md"
+      v-html="html"
+      @click="onHtmlClick"
+    ></div>
+    <div v-else class="bubble">{{ message.content }}</div>
+    <div v-if="!editing && showFoot" class="msg-foot">
+      <div v-if="message.sources?.length" class="sources">
+        <span>参考</span>
+        <a
+          v-for="(s, i) in message.sources"
+          :key="i"
+          href="#"
+          @click.prevent="openSource(s)"
+          >[{{ i + 1 }}] {{ s.title || s.url || '未命名笔记' }}</a
+        >
+      </div>
+      <button
+        v-if="showAppend"
+        class="icon-btn msg-action"
+        title="记入笔记"
+        aria-label="记入笔记"
+        @click="emit('append', message.content)"
+      >
+        <Icon name="note" :size="14" />
+      </button>
+      <template v-if="showUserActions">
+        <button
+          v-if="editable"
+          class="icon-btn msg-action"
+          title="修改并重发"
+          aria-label="修改并重发"
+          @click="startEdit"
+        >
+          <Icon name="edit" :size="14" />
+        </button>
+        <button
+          v-if="recallable"
+          class="icon-btn msg-action"
+          title="撤回"
+          aria-label="撤回"
+          @click="emit('recall', message.id)"
+        >
+          <Icon name="undo" :size="14" />
+        </button>
+      </template>
+    </div>
+  </div>
+</template>

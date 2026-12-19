@@ -59,8 +59,57 @@ const cases = [
     'ai_chat',
     { messages: [{ role: 'user', content: 'hi' }] }
   ],
+  [
+    () => api.aiChatTools([{ role: 'user', content: 'hi' }], []),
+    'ai_chat_tools',
+    { messages: [{ role: 'user', content: 'hi' }], tools: [] }
+  ],
   [() => api.openExternal('https://example.com'), 'open_external', { url: 'https://example.com' }],
-  [() => api.openDataDir(), 'open_data_dir', {}]
+  [() => api.openDataDir(), 'open_data_dir', {}],
+  [() => api.graphData(), 'graph_data', {}],
+  [() => api.listChatSessions(), 'list_chat_sessions', {}],
+  [() => api.createChatSession('新对话'), 'create_chat_session', { title: '新对话' }],
+  [() => api.renameChatSession(1, '标题'), 'rename_chat_session', { id: 1, title: '标题' }],
+  [() => api.deleteChatSession(1), 'delete_chat_session', { id: 1 }],
+  [() => api.listChatMessages(2), 'list_chat_messages', { sessionId: 2 }],
+  [
+    () => api.addChatMessage(2, 'user', 'hi'),
+    'add_chat_message',
+    { sessionId: 2, role: 'user', content: 'hi', sources: [] }
+  ],
+  [
+    () => api.truncateChatMessages(2, 9),
+    'truncate_chat_messages',
+    { sessionId: 2, fromMessageId: 9 }
+  ],
+  [() => api.listStudySessions(), 'list_study_sessions', {}],
+  [
+    () => api.createStudySession('主题', '目标', null, true),
+    'create_study_session',
+    { title: '主题', goal: '目标', rootNoteId: null, webSearch: true }
+  ],
+  [
+    () => api.createStudySession('主题', '', 5, false),
+    'create_study_session',
+    { title: '主题', goal: '', rootNoteId: 5, webSearch: false }
+  ],
+  [() => api.renameStudySession(1, '新'), 'rename_study_session', { id: 1, title: '新' }],
+  [() => api.deleteStudySession(1), 'delete_study_session', { id: 1 }],
+  [() => api.setStudyRootNote(1, 5), 'set_study_root_note', { id: 1, rootNoteId: 5 }],
+  [() => api.listStudyMessages(2), 'list_study_messages', { sessionId: 2 }],
+  [
+    () => api.addStudyMessage(2, 'assistant', 'answer', [{ title: 't', url: 'u' }]),
+    'add_study_message',
+    { sessionId: 2, role: 'assistant', content: 'answer', sources: [{ title: 't', url: 'u' }] }
+  ],
+  [
+    () => api.truncateStudyMessages(2, 9),
+    'truncate_study_messages',
+    { sessionId: 2, fromMessageId: 9 }
+  ],
+  [() => api.studyNotesContext(5), 'study_notes_context', { rootNoteId: 5 }],
+  [() => api.webSearch('rust'), 'web_search', { query: 'rust' }],
+  [() => api.imageSearch('故宫 太和殿'), 'image_search', { query: '故宫 太和殿' }]
 ]
 
 test('api wrappers invoke the exact Tauri command and arguments', async () => {

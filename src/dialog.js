@@ -15,6 +15,13 @@ export const dialog = reactive({
 
 function open(fields) {
   return new Promise((resolve) => {
+    if (dialog.open && dialog.resolve) {
+      const prev = dialog.resolve
+      dialog.open = false
+      dialog.resolve = null
+      // 后开的弹窗先结束旧弹窗，避免旧 Promise 永远挂起。
+      prev(dialog.choices ? null : dialog.mode === 'alert' ? true : false)
+    }
     Object.assign(
       dialog,
       {

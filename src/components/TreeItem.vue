@@ -37,6 +37,12 @@ function onDrop(e) {
 }
 
 function onRowKey(e) {
+  if (e.target !== e.currentTarget) return
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault()
+    emit('select', props.node.id)
+    return
+  }
   if (state.batchMode) return
   if (e.key === 'F2') {
     e.preventDefault()
@@ -83,8 +89,6 @@ const cancelRename = () => {
       tabindex="0"
       :draggable="!state.batchMode"
       @click="emit('select', node.id)"
-      @keydown.enter.prevent="emit('select', node.id)"
-      @keydown.space.prevent="emit('select', node.id)"
       @keydown="onRowKey"
       @contextmenu.prevent.stop="emit('context', $event, node.id)"
       @dragstart="onDragStart"

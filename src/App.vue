@@ -1,6 +1,6 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { getCurrentWindow } from '@tauri-apps/api/window'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { availableMonitors, getCurrentWindow } from '@tauri-apps/api/window'
 import { PhysicalPosition, PhysicalSize } from '@tauri-apps/api/dpi'
 import {
   state,
@@ -28,14 +28,28 @@ import {
   loadBoard,
   emptyTrash,
   restoreTrash,
-  deleteForever
+  deleteForever,
+  refreshChatSessions,
+  selectChatSession,
+  newChatSession,
+  renameChatSession,
+  deleteChatSession,
+  refreshStudySessions,
+  selectStudySession,
+  renameStudySession,
+  deleteStudySession,
+  refreshGraph
 } from './store.js'
 import * as api from './lib/api.js'
+import { computeGraphView } from './lib/graph.js'
 import Icon from './components/Icon.vue'
 import TreeItem from './components/TreeItem.vue'
 import NoteEditor from './components/NoteEditor.vue'
 import BoardView from './components/BoardView.vue'
 import AiPanel from './components/AiPanel.vue'
+import StudyView from './components/StudyView.vue'
+import GraphView from './components/GraphView.vue'
+import NewStudyModal from './components/NewStudyModal.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import AppDialog from './components/AppDialog.vue'
 import { confirmDialog, promptDialog, alertDialog, saveChoiceDialog } from './dialog.js'
@@ -44,6 +58,7 @@ import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridg
 const appWindow = getCurrentWindow()
 const isMaximized = ref(false)
 const settingsOpen = ref(false)
+const studyModalOpen = ref(false)
 const sidebarOpen = ref(true)
 const savedWidth = Number(localStorage.getItem('notable.sidebarWidth'))
 const sidebarWidth = ref(Number.isFinite(savedWidth) && savedWidth >= 200 ? savedWidth : 300)
@@ -53,13 +68,16 @@ const tabsEl = ref(null)
 const searchQ = ref('')
 const hits = ref([])
 const searchError = ref('')
+const searching = ref(false)
 const trashQuery = ref('')
 const navItems = [
   ['notes', 'note', '笔记'],
   ['boards', 'board', '看板'],
+  ['graph', 'graph', '知识图谱'],
   ['search', 'search', '搜索'],
   ['trash', 'trash', '回收站'],
-  ['ai', 'sparkles', 'AI 助手']
+  ['ai', 'sparkles', 'AI 助手'],
+  ['study', 'study', 'AI 导学']
 ]
 
 let unlistenClose = null
@@ -120,6 +138,91 @@ const tabs = computed(() => {
   return list
 })
 const activeNoteIds = computed(() => new Set(state.flat.map((n) => n.id)))
+const graphViewData = computed(() =>
+  computeGraphView({
+    nodes: state.graphNodes,
+    links: state.graphLinks,
+    showParents: state.graphShowParents,
+    showIsolated: state.graphShowIsolated
+  })
+)
+const graphSelected = computed(
+  () => state.graphNodes.find((n) => n.id === state.graphSelectedId) || null
+)
+const graphNeighbors = computed(() => {
+  const id = state.graphSelectedId
+  if (id == null) return []
+  const ids = new Set()
+  for (const link of state.graphLinks) {
+    if (link.source === id) ids.add(link.target)
+    else if (link.target === id) ids.add(link.source)
+  }
+  if (state.graphShowParents) {
+    if (graphSelected.value?.parent_id != null) ids.add(graphSelected.value.parent_id)
+    for (const node of state.graphNodes) {
+      if (node.parent_id === id) ids.add(node.id)
+    }
+  }
+  ids.delete(id)
+  const visibleIds = new Set(graphViewData.value.nodes.map((n) => n.id))
+  return [...ids]
+    .filter((nid) => visibleIds.has(nid))
+    .map((nid) => state.graphNodes.find((n) => n.id === nid))
+    .filter(Boolean)
+    .map((n) => ({ id: n.id, title: n.title || '未命名笔记' }))
+})
+function graphYearOf(node) {
+  const ts = node?.created_at ?? node?.updated_at
+  if (!ts) return '未知'
+  const year = new Date(ts).getFullYear()
+  return Number.isFinite(year) && year > 0 ? String(year) : '未知'
+}
+
+const graphCollapsedYears = reactive({})
+const graphVisibleNotes = computed(() => {
+  const query = state.graphSearch.trim().toLowerCase()
+  return graphViewData.value.nodes
+    .filter((node) => {
+      if (!query) return true
+      return (node.title || '未命名笔记').toLowerCase().includes(query)
+    })
+    .sort((a, b) =>
+      (a.title || '未命名笔记').localeCompare(b.title || '未命名笔记', 'zh-Hans-CN')
+    )
+})
+const graphYearGroups = computed(() => {
+  const groups = new Map()
+  for (const note of graphVisibleNotes.value) {
+    const year = graphYearOf(note)
+    if (!groups.has(year)) groups.set(year, [])
+    groups.get(year).push(note)
+  }
+  return [...groups.entries()]
+    .map(([year, notes]) => ({ year, notes }))
+    .sort((a, b) => {
+      if (a.year === '未知') return 1
+      if (b.year === '未知') return -1
+      return Number(b.year) - Number(a.year)
+    })
+})
+
+function toggleGraphYear(year) {
+  graphCollapsedYears[year] = !graphCollapsedYears[year]
+}
+
+watch(
+  () => state.graphSelectedId,
+  (id) => {
+    if (id == null) return
+    const node = state.graphNodes.find((n) => n.id === id)
+    if (node) graphCollapsedYears[graphYearOf(node)] = false
+  }
+)
+
+function onGraphRowClick(note) {
+  if (state.graphSelectedId === note.id) openNote(note.id)
+  else state.graphSelectedId = note.id
+}
 const filteredTrash = computed(() => {
   const q = trashQuery.value.trim().toLowerCase()
   return q ? state.trash.filter((t) => (t.title || '').toLowerCase().includes(q)) : state.trash
@@ -191,15 +294,20 @@ async function dropCardOnColumn(e, boardId, columnId) {
     .flatMap((d) => d.cards)
     .find((c) => c.id === id)
   if (card?.column_id === columnId) return
-  await api.moveCard(id, columnId, null)
+  try {
+    await api.moveCard(id, columnId, null)
+  } catch (e) {
+    await alertDialog({ title: '移动卡片失败', message: String(e) })
+    return
+  }
   await refreshBoards()
   if (state.boardId) await loadBoard(state.boardId)
 }
 
 async function openBoardNote(boardId, id) {
+  if (!(await flushPending())) return
   setBoardBatchMode(false)
-  state.boardId = boardId
-  await loadBoard(boardId)
+  if (!(await loadBoard(boardId))) return
   await openNote(id, true)
 }
 
@@ -207,12 +315,14 @@ function onSearch() {
   clearTimeout(searchTimer)
   const q = searchQ.value.trim()
   searchError.value = ''
+  hits.value = []
   if (!q) {
     searchSeq++
-    hits.value = []
+    searching.value = false
     return
   }
   const seq = ++searchSeq
+  searching.value = true
   searchTimer = setTimeout(async () => {
     try {
       const res = await api.searchNotes(q)
@@ -222,6 +332,8 @@ function onSearch() {
         hits.value = []
         searchError.value = String(e)
       }
+    } finally {
+      if (seq === searchSeq) searching.value = false
     }
   }, 200)
 }
@@ -305,6 +417,51 @@ async function batchRemoveSidebarCards() {
     setSidebarBoardBatchMode(false)
 }
 
+async function pickChat(id) {
+  if (state.chatLoading) return
+  await selectChatSession(id)
+}
+
+async function newChat() {
+  if (state.chatLoading) return
+  await newChatSession()
+}
+
+async function renameChat(s) {
+  if (state.chatLoading) return
+  const name = await promptDialog({ title: '重命名对话', value: s.title || '新对话', placeholder: '对话名称' })
+  if (!name || name === s.title) return
+  await renameChatSession(s.id, name)
+}
+
+async function removeChat(s) {
+  if (state.chatLoading) return
+  const ok = await confirmDanger('删除对话', '这条对话记录将被永久删除。', '删除')
+  if (ok) await deleteChatSession(s.id)
+}
+
+async function pickStudy(id) {
+  if (state.studyLoading) return
+  await selectStudySession(id)
+}
+
+async function renameStudy(s) {
+  if (state.studyLoading) return
+  const name = await promptDialog({ title: '重命名学习', value: s.title || '', placeholder: '学习主题' })
+  if (!name || name === s.title) return
+  await renameStudySession(s.id, name)
+}
+
+async function removeStudy(s) {
+  if (state.studyLoading) return
+  const ok = await confirmDanger(
+    '删除学习记录',
+    '学习记录和对话会被删除，关联的笔记不会被删除。',
+    '删除'
+  )
+  if (ok) await deleteStudySession(s.id)
+}
+
 async function clearTrash() {
   if (await confirmDanger('清空回收站', '回收站里的所有笔记将被永久删除，无法恢复。', '清空'))
     await emptyTrash()
@@ -328,9 +485,35 @@ async function restoreWindow() {
   } catch {}
   if (!saved) return
   try {
-    if (saved.w && saved.h) await appWindow.setSize(new PhysicalSize(saved.w, saved.h))
-    if (saved.x != null && saved.y != null)
-      await appWindow.setPosition(new PhysicalPosition(saved.x, saved.y))
+    let { w, h, x, y } = saved
+    const monitors = await availableMonitors().catch(() => [])
+    if (w && h && monitors.length) {
+      const hit =
+        x != null && y != null
+          ? monitors.find((m) => {
+              const a = m.workArea || m
+              return (
+                x + w > a.position.x &&
+                x < a.position.x + a.size.width &&
+                y + h > a.position.y &&
+                y < a.position.y + a.size.height
+              )
+            })
+          : null
+      const target = hit || monitors[0]
+      const a = target.workArea || target
+      w = Math.min(w, a.size.width)
+      h = Math.min(h, a.size.height)
+      if (hit) {
+        x = Math.max(a.position.x, Math.min(x, a.position.x + a.size.width - w))
+        y = Math.max(a.position.y, Math.min(y, a.position.y + a.size.height - h))
+      } else {
+        x = a.position.x + Math.floor((a.size.width - w) / 2)
+        y = a.position.y + Math.floor((a.size.height - h) / 2)
+      }
+    }
+    if (w && h) await appWindow.setSize(new PhysicalSize(w, h))
+    if (x != null && y != null) await appWindow.setPosition(new PhysicalPosition(x, y))
   } catch {}
 }
 
@@ -417,8 +600,12 @@ function nudge(step) {
 }
 
 async function setView(v) {
-  // 切到看板会卸载编辑器，先把当前笔记写盘；失败就留在原处。
-  if (v === 'boards' && state.mode !== 'boards' && !(await flushPending())) return
+  const leavesStudy = state.mode === 'study' && v !== 'study'
+  const unmountsEditor =
+    state.mode === 'notes' &&
+    (v === 'boards' || v === 'ai' || v === 'study' || v === 'graph')
+  // 切换会导致编辑器卸载/替换时先落盘；失败就留在原处。
+  if ((leavesStudy || unmountsEditor) && !(await flushPending())) return
   // 在“看板里的笔记”编辑状态下，再点看板应回到看板，而不是折叠侧栏。
   if (state.view === v) {
     if (v === 'boards' && state.mode !== 'boards') {
@@ -429,6 +616,19 @@ async function setView(v) {
       }
       return
     }
+    if (v === 'study' && state.mode !== 'study') {
+      state.mode = 'study'
+      return
+    }
+    if (v === 'ai' && state.mode !== 'ai') {
+      state.mode = 'ai'
+      return
+    }
+    if (v === 'graph' && state.mode !== 'graph') {
+      state.mode = 'graph'
+      await refreshGraph()
+      return
+    }
     sidebarOpen.value = !sidebarOpen.value
     return
   }
@@ -437,13 +637,43 @@ async function setView(v) {
   if (state.sidebarBoardBatchMode) setSidebarBoardBatchMode(false)
   state.view = v
   sidebarOpen.value = true
-  if (v === 'search' || v === 'ai') {
+  if (v === 'search') {
     state.mode = 'notes'
     return
   }
   if (v === 'trash') {
     state.mode = 'notes'
     await refreshTree()
+    return
+  }
+  if (v === 'ai') {
+    state.mode = 'ai'
+    const ok = await refreshChatSessions()
+    if (ok && state.chatCurrentId == null && state.chatSessions.length) {
+      await selectChatSession(state.chatSessions[0].id)
+    }
+    return
+  }
+  if (v === 'graph') {
+    state.mode = 'graph'
+    await refreshGraph()
+    return
+  }
+  if (v === 'study') {
+    state.mode = 'study'
+    const ok = await refreshStudySessions()
+    const sid =
+      ok && state.studyCurrentId != null && state.studySessions.some((s) => s.id === state.studyCurrentId)
+        ? state.studyCurrentId
+        : ok
+          ? state.studySessions[0]?.id
+          : null
+    if (sid != null) await selectStudySession(sid)
+    else {
+      state.studyCurrentId = null
+      state.studySession = null
+      state.studyMessages = []
+    }
     return
   }
   if (v === 'boards') {
@@ -465,9 +695,8 @@ async function setView(v) {
 async function openBoard(id) {
   // 从“看板里的笔记”切回看板会卸载编辑器，先落盘。
   if (state.mode !== 'boards' && !(await flushPending())) return
-  state.boardId = id
+  if (!(await loadBoard(id))) return
   state.expandedBoards[id] = true
-  await loadBoard(id)
   state.view = 'boards'
   state.mode = 'boards'
 }
@@ -475,7 +704,13 @@ async function openBoard(id) {
 async function addBoard() {
   const name = await promptDialog({ title: '新建看板', value: '新看板', placeholder: '看板名称' })
   if (!name) return
-  const id = await api.createBoard(name)
+  let id
+  try {
+    id = await api.createBoard(name)
+  } catch (e) {
+    await alertDialog({ title: '新建看板失败', message: String(e) })
+    return
+  }
   await refreshBoards()
   await openBoard(id)
 }
@@ -484,14 +719,24 @@ async function addColumn() {
   if (!state.boardId) return
   const name = await promptDialog({ title: '新建列', value: '新列', placeholder: '列名称' })
   if (!name) return
-  await api.createColumn(state.boardId, name)
+  try {
+    await api.createColumn(state.boardId, name)
+  } catch (e) {
+    await alertDialog({ title: '新建列失败', message: String(e) })
+    return
+  }
   await loadBoard(state.boardId)
 }
 
 async function renameBoard(b) {
   const name = await promptDialog({ title: '重命名看板', value: b.name, placeholder: '看板名称' })
   if (!name || name === b.name) return
-  await api.renameBoard(b.id, name)
+  try {
+    await api.renameBoard(b.id, name)
+  } catch (e) {
+    await alertDialog({ title: '重命名看板失败', message: String(e) })
+    return
+  }
   await refreshBoards()
 }
 
@@ -524,7 +769,7 @@ function openMenu(e, id) {
 }
 
 function openColumnMenu(col, e, surface = 'sidebar') {
-  if (state.sidebarBoardBatchMode) return
+  if (state.sidebarBoardBatchMode || state.boardBatchMode) return
   menu.value = null
   colMenu.value = {
     col,
@@ -546,7 +791,7 @@ watch(
 )
 
 function onColumnKey(e, col) {
-  if (e.key !== 'F2' || state.sidebarBoardBatchMode) return
+  if (e.key !== 'F2' || state.sidebarBoardBatchMode || state.boardBatchMode) return
   e.preventDefault()
   startColumnRename(col, 'sidebar')
 }
@@ -565,8 +810,10 @@ async function deleteColumnFromMenu() {
 }
 
 async function focusBoardColumn(boardId, columnId) {
+  if (!(await flushPending())) return
   if (state.boardId !== boardId) {
     await openBoard(boardId)
+    if (state.boardId !== boardId) return
   } else {
     state.view = 'boards'
     if (state.mode !== 'boards') state.mode = 'boards'
@@ -610,6 +857,8 @@ function onKeydown(e) {
     if (key === 'w') {
       if (state.mode === 'notes' && state.currentId != null) closeTab(state.currentId)
     } else if (state.mode === 'boards') addBoard()
+    else if (state.mode === 'ai') newChat()
+    else if (state.mode === 'study') studyModalOpen.value = true
     else newNote(null)
     return
   }
@@ -809,6 +1058,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="search-results">
             <div v-if="searchError" class="side-muted" :title="searchError">搜索失败</div>
+            <div v-else-if="searching" class="side-muted">搜索中…</div>
             <div v-else-if="searchQ.trim() && !hits.length" class="search-empty">
               <Icon name="search" :size="22" /><span>没有匹配的笔记</span
               ><span class="search-empty-hint">试试其他关键词</span>
@@ -971,7 +1221,10 @@ onBeforeUnmount(() => {
                     />
                     <span v-else class="board-col-name">{{ col.name }}</span>
                     <span class="board-col-tail">
-                      <span v-if="!state.sidebarBoardBatchMode" class="row-actions">
+                      <span
+                        v-if="!state.sidebarBoardBatchMode && !state.boardBatchMode"
+                        class="row-actions"
+                      >
                         <button
                           title="在本列新建笔记"
                           aria-label="在本列新建笔记"
@@ -1092,7 +1345,176 @@ onBeforeUnmount(() => {
             <span class="hint">删除的笔记会在这里保留，直到永久删除。</span>
           </div>
         </template>
-        <div v-show="state.view === 'ai'" class="ai-view-wrap"><AiPanel /></div>
+        <template v-else-if="state.view === 'graph'">
+          <div class="side-head" data-tauri-drag-region>
+            <span>知识图谱</span>
+            <span class="side-head-actions">
+              <button
+                class="icon-btn"
+                :class="{ on: state.graphSettingsOpen }"
+                title="图谱设置"
+                aria-label="图谱设置"
+                @click="state.graphSettingsOpen = !state.graphSettingsOpen"
+              >
+                <Icon name="settings" :size="14" />
+              </button>
+              <button
+                class="icon-btn"
+                title="刷新图谱"
+                aria-label="刷新图谱"
+                :disabled="state.graphLoading"
+                @click="refreshGraph"
+              >
+                <Icon name="restore" :size="14" />
+              </button>
+            </span>
+          </div>
+          <div class="search-wrap">
+            <div class="input-icon">
+              <Icon name="search" :size="15" class="icon" />
+              <input
+                v-model="state.graphSearch"
+                placeholder="筛选笔记标题…"
+                aria-label="筛选图谱节点"
+              />
+            </div>
+          </div>
+          <div v-if="state.graphSettingsOpen" class="graph-settings">
+            <label class="graph-option">
+              <input v-model="state.graphShowParents" type="checkbox" />
+              <span>显示父子层级</span>
+            </label>
+            <label class="graph-option">
+              <input v-model="state.graphShowIsolated" type="checkbox" />
+              <span>显示孤立笔记</span>
+            </label>
+            <label class="graph-option">
+              <input v-model="state.graphAnimate" type="checkbox" />
+              <span>动画</span>
+            </label>
+          </div>
+          <div v-else class="board-list graph-list">
+            <div
+              v-if="!graphVisibleNotes.length"
+              class="side-muted graph-empty-list"
+            >
+              {{ state.graphNodes.length ? '没有匹配的笔记' : '还没有笔记' }}
+            </div>
+            <div v-for="group in graphYearGroups" :key="group.year" class="graph-year-group">
+              <div class="board-row graph-year-row" @click="toggleGraphYear(group.year)">
+                <button
+                  class="board-twisty"
+                  :aria-label="graphCollapsedYears[group.year] ? '展开年份' : '收起年份'"
+                  @click.stop="toggleGraphYear(group.year)"
+                >
+                  <Icon
+                    :name="graphCollapsedYears[group.year] ? 'chevron-right' : 'chevron-down'"
+                    :size="13"
+                  />
+                </button>
+                <span class="graph-year-label">{{ group.year }}</span>
+                <span class="graph-year-count">{{ group.notes.length }}</span>
+              </div>
+              <template v-if="!graphCollapsedYears[group.year]">
+                <template v-for="note in group.notes" :key="note.id">
+                  <div
+                    class="board-row graph-note-row"
+                    :class="{ active: note.id === state.graphSelectedId }"
+                    @click="onGraphRowClick(note)"
+                  >
+                    <Icon name="note" :size="13" class="session-icon" />
+                    <span class="session-title">{{ note.title || '未命名笔记' }}</span>
+                  </div>
+                  <template v-if="note.id === state.graphSelectedId">
+                    <button
+                      v-for="nb in graphNeighbors"
+                      :key="nb.id"
+                      class="board-row graph-neighbor-row"
+                      @click.stop="state.graphSelectedId = nb.id"
+                    >
+                      <Icon name="note" :size="12" class="session-icon" />
+                      <span class="session-title">{{ nb.title }}</span>
+                    </button>
+                  </template>
+                </template>
+              </template>
+            </div>
+          </div>
+        </template>
+        <template v-else-if="state.view === 'ai'">
+          <div class="side-head" data-tauri-drag-region>
+            <span>AI 助手</span>
+            <span class="side-head-actions">
+              <button
+                class="icon-btn"
+                title="新建对话"
+                aria-label="新建对话"
+                :disabled="state.chatLoading"
+                @click="newChat"
+              >
+                <Icon name="plus" :size="14" />
+              </button>
+            </span>
+          </div>
+          <div class="board-list session-list">
+            <div v-if="!state.chatSessions.length" class="side-muted">还没有对话</div>
+            <div
+              v-for="s in state.chatSessions"
+              :key="s.id"
+              class="board-row session-row"
+              :class="{ active: s.id === state.chatCurrentId }"
+              @click="pickChat(s.id)"
+            >
+              <button class="board-item" type="button">{{ s.title || '新对话' }}</button>
+              <span class="row-actions">
+                <button title="重命名" aria-label="重命名" @click.stop="renameChat(s)">
+                  <Icon name="edit" :size="13" />
+                </button>
+                <button title="删除" aria-label="删除" @click.stop="removeChat(s)">
+                  <Icon name="trash" :size="13" />
+                </button>
+              </span>
+            </div>
+          </div>
+        </template>
+        <template v-else-if="state.view === 'study'">
+          <div class="side-head" data-tauri-drag-region>
+            <span>AI 导学</span>
+            <span class="side-head-actions">
+              <button
+                class="icon-btn"
+                title="新建学习"
+                aria-label="新建学习"
+                @click="studyModalOpen = true"
+              >
+                <Icon name="plus" :size="14" />
+              </button>
+            </span>
+          </div>
+          <div class="board-list session-list">
+            <div v-if="!state.studySessions.length" class="side-muted">还没有学习记录</div>
+            <div
+              v-for="s in state.studySessions"
+              :key="s.id"
+              class="board-row session-row"
+              :class="{ active: s.id === state.studyCurrentId }"
+              @click="pickStudy(s.id)"
+            >
+              <button class="board-item" type="button">
+                <Icon name="book-open" :size="13" class="session-icon" />
+                <span class="session-title">{{ s.title || '未命名学习' }}</span>
+              </button>
+              <span class="row-actions">
+                <button title="重命名" aria-label="重命名" @click.stop="renameStudy(s)">
+                  <Icon name="edit" :size="13" />
+                </button>
+                <button title="删除" aria-label="删除" @click.stop="removeStudy(s)">
+                  <Icon name="trash" :size="13" />
+                </button>
+              </span>
+            </div>
+          </div>
+        </template>
       </aside>
       <div
         v-if="sidebarOpen"
@@ -1109,7 +1531,7 @@ onBeforeUnmount(() => {
         @keydown.right.prevent="nudge(16)"
       ></div>
       <main class="main" :class="{ 'with-resizer': sidebarOpen }">
-        <div v-if="state.mode !== 'boards'" class="editor-bar">
+        <div v-if="state.mode === 'notes'" class="editor-bar">
           <div ref="tabsEl" class="tabs" @wheel="onTabsWheel">
             <div
               v-for="t in tabs"
@@ -1146,7 +1568,7 @@ onBeforeUnmount(() => {
           </button>
           <div class="tab-drag" data-tauri-drag-region></div>
         </div>
-        <div v-else class="editor-bar board-toolbar" data-tauri-drag-region>
+        <div v-else-if="state.mode === 'boards'" class="editor-bar board-toolbar" data-tauri-drag-region>
           <template v-if="state.boardId">
             <button class="board-add-column" title="新建列" @click="addColumn">
               <Icon name="plus" :size="14" /> 新列
@@ -1193,9 +1615,12 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <BoardView
-          v-if="state.mode === 'boards'"
+          v-else-if="state.mode === 'boards'"
           @column-context="(col, e) => openColumnMenu(col, e, 'main')"
         />
+        <AiPanel v-else-if="state.mode === 'ai'" />
+        <StudyView v-else-if="state.mode === 'study'" @new-study="studyModalOpen = true" />
+        <GraphView v-else-if="state.mode === 'graph'" />
       </main>
     </div>
     <div
@@ -1224,6 +1649,7 @@ onBeforeUnmount(() => {
       <button class="danger" @click="deleteColumnFromMenu">删除列</button>
     </div>
     <SettingsModal v-if="settingsOpen" @close="settingsOpen = false" />
+    <NewStudyModal v-if="studyModalOpen" @close="studyModalOpen = false" />
     <AppDialog />
   </div>
 </template>

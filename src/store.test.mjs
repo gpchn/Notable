@@ -27,6 +27,10 @@ function makeBackend() {
     columns: new Map(),
     cards: new Map(),
     settings: new Map(),
+    chatSessions: new Map(),
+    chatMessages: [],
+    studySessions: new Map(),
+    studyMessages: [],
     nextId: 1,
     clock: 1,
     deletedSeq: 1
@@ -115,6 +119,10 @@ function makeBackend() {
         columns: new Map(),
         cards: new Map(),
         settings: new Map(),
+        chatSessions: new Map(),
+        chatMessages: [],
+        studySessions: new Map(),
+        studyMessages: [],
         nextId: 1,
         clock: 1,
         deletedSeq: 1
@@ -395,6 +403,188 @@ function makeBackend() {
           promoteOrphans()
           return null
         }
+        case 'graph_data': {
+          const nodes = [...data.notes.values()]
+            .filter((n) => !n.deleted)
+            .map((n) => ({
+              id: n.id,
+              title: n.title,
+              parent_id: n.parent_id,
+              board_only: !!n.board_only,
+              created_at: n.created_at ?? n.updated_at ?? 0
+            }))
+          const links = []
+          for (const n of data.notes.values()) {
+            if (n.deleted) continue
+            for (const to of n._links || []) {
+              const target = data.notes.get(to)
+              if (target && !target.deleted) links.push({ source: n.id, target: to })
+            }
+          }
+          return { nodes, links }
+        }
+        case 'list_chat_sessions':
+          return [...data.chatSessions.values()]
+            .sort((x, y) => y.updated_at - x.updated_at || y.id - x.id)
+            .map((s) => ({ ...s }))
+        case 'create_chat_session': {
+          const id = nextId()
+          const now = nextTime()
+          data.chatSessions.set(id, { id, title: a.title, created_at: now, updated_at: now })
+          return id
+        }
+        case 'rename_chat_session': {
+          const s = data.chatSessions.get(a.id)
+          if (s) s.title = a.title
+          return null
+        }
+        case 'delete_chat_session': {
+          data.chatSessions.delete(a.id)
+          data.chatMessages = data.chatMessages.filter((m) => m.session_id !== a.id)
+          return null
+        }
+        case 'list_chat_messages':
+          return data.chatMessages
+            .filter((m) => m.session_id === a.sessionId)
+            .sort((x, y) => x.id - y.id)
+            .map((m) => ({ ...m }))
+        case 'truncate_chat_messages': {
+          data.chatMessages = data.chatMessages.filter(
+            (m) => !(m.session_id === a.sessionId && m.id >= a.fromMessageId)
+          )
+          const s = data.chatSessions.get(a.sessionId)
+          if (s) {
+            if (!data.chatMessages.some((m) => m.session_id === a.sessionId)) {
+              s.title = '新对话'
+            }
+            s.updated_at = nextTime()
+          }
+          return null
+        }
+        case 'add_chat_message': {
+          const s = data.chatSessions.get(a.sessionId)
+          if (!s) throw new Error('session not found')
+          const id = nextId()
+          const now = nextTime()
+          data.chatMessages.push({
+            id,
+            session_id: a.sessionId,
+            role: a.role,
+            content: a.content,
+            sources: a.sources || [],
+            created_at: now
+          })
+          if (a.role === 'user' && (!s.title.trim() || s.title === '新对话')) {
+            s.title = a.content.trim().slice(0, 30)
+          }
+          s.updated_at = now
+          return id
+        }
+        case 'list_study_sessions':
+          return [...data.studySessions.values()]
+            .sort((x, y) => y.updated_at - x.updated_at || y.id - x.id)
+            .map((s) => ({ ...s }))
+        case 'create_study_session': {
+          let root = a.rootNoteId
+          if (root != null) {
+            if (!active(root)) throw new Error('note not found')
+          } else {
+            root = nextId()
+            const now = nextTime()
+            data.notes.set(root, {
+              id: root,
+              parent_id: null,
+              title: a.title,
+              content: '',
+              updated_at: now,
+              board_only: false,
+              deleted: false,
+              trash_root: null,
+              _links: []
+            })
+          }
+          const id = nextId()
+          const now = nextTime()
+          data.studySessions.set(id, {
+            id,
+            title: a.title,
+            goal: a.goal || '',
+            root_note_id: root,
+            web_search: !!a.webSearch,
+            created_at: now,
+            updated_at: now
+          })
+          return id
+        }
+        case 'rename_study_session': {
+          const s = data.studySessions.get(a.id)
+          if (s) {
+            s.title = a.title
+            s.updated_at = nextTime()
+          }
+          return null
+        }
+        case 'delete_study_session': {
+          data.studySessions.delete(a.id)
+          data.studyMessages = data.studyMessages.filter((m) => m.session_id !== a.id)
+          return null
+        }
+        case 'set_study_root_note': {
+          const s = data.studySessions.get(a.id)
+          if (!s) throw new Error('session not found')
+          if (!active(a.rootNoteId)) throw new Error('note not found')
+          s.root_note_id = a.rootNoteId
+          s.updated_at = nextTime()
+          return null
+        }
+        case 'list_study_messages':
+          return data.studyMessages
+            .filter((m) => m.session_id === a.sessionId)
+            .sort((x, y) => x.id - y.id)
+            .map((m) => ({ ...m }))
+        case 'truncate_study_messages': {
+          data.studyMessages = data.studyMessages.filter(
+            (m) => !(m.session_id === a.sessionId && m.id >= a.fromMessageId)
+          )
+          const s = data.studySessions.get(a.sessionId)
+          if (s) s.updated_at = nextTime()
+          return null
+        }
+        case 'add_study_message': {
+          const s = data.studySessions.get(a.sessionId)
+          if (!s) throw new Error('session not found')
+          const id = nextId()
+          const now = nextTime()
+          data.studyMessages.push({
+            id,
+            session_id: a.sessionId,
+            role: a.role,
+            content: a.content,
+            sources: a.sources || [],
+            created_at: now
+          })
+          s.updated_at = now
+          return id
+        }
+        case 'study_notes_context':
+          return '笔记上下文'
+        case 'web_search':
+          return [
+            {
+              title: '来源',
+              url: 'https://example.com',
+              snippet: '摘要',
+              content: '正文内容'
+            }
+          ]
+        case 'retrieve_notes':
+          return [{ id: 1, title: '测试笔记', content: '内容', updated_at: 1 }]
+        case 'ai_chat':
+          if (a.messages?.[0]?.content?.includes('文件名')) return 'Rust 学习笔记'
+          if (a.messages?.[0]?.content?.includes('生成简短标题')) return '测试对话标题'
+          return 'AI 回复'
+        case 'ai_chat_tools':
+          return { content: 'AI 回复', tool_calls: [] }
         default:
           throw new Error(`unexpected command: ${cmd}`)
       }
@@ -435,7 +625,25 @@ const {
   restoreTrash,
   deleteForever,
   emptyTrash,
-  init
+  init,
+  refreshChatSessions,
+  newChatSession,
+  selectChatSession,
+  sendChatMessage,
+  renameChatSession,
+  deleteChatSession,
+  createStudySession,
+  selectStudySession,
+  sendStudyMessage,
+  deleteStudySession,
+  repairStudyNote,
+  resolveToolConfirm,
+  refreshGraph,
+  selectGraphNode,
+  recallChatMessage,
+  editChatMessage,
+  recallStudyMessage,
+  editStudyMessage
 } = await import('./store.js')
 const { dialog } = await import('./dialog.js')
 const { setFlusher, clearFlusher } = await import('./lib/saveBridge.js')
@@ -474,7 +682,26 @@ function resetStore() {
     selectedSidebarColumnIds: [],
     selectedSidebarCardIds: [],
     trash: [],
-    aiConfig: { base_url: '', model: '', has_key: false }
+    aiConfig: { base_url: '', model: '', has_key: false },
+    chatSessions: [],
+    chatCurrentId: null,
+    chatMessages: [],
+    chatLoading: false,
+    studySessions: [],
+    studyCurrentId: null,
+    studySession: null,
+    studyMessages: [],
+    studyLoading: false,
+    graphNodes: [],
+    graphLinks: [],
+    graphSelectedId: null,
+    graphSearch: '',
+    graphShowParents: true,
+    graphShowIsolated: true,
+    graphAnimate: true,
+    graphSettingsOpen: false,
+    graphLoading: false,
+    graphLoaded: false
   })
 }
 
@@ -1040,6 +1267,19 @@ test('removeBoardSelection: top-level containers delete notes, cards only remove
   assert.equal(state.boardId, b2)
 })
 
+test('refreshGraph loads active nodes and links and clears stale selection', async () => {
+  const a = backend.seedNote('A', null, { content: '见 [B](note:2)' })
+  const b = backend.seedNote('B')
+  await refreshGraph()
+  assert.equal(state.graphNodes.length, 2)
+  assert.equal(state.graphLinks.length, 1)
+  assert.equal(state.graphLinks[0].source, a)
+  assert.equal(state.graphLinks[0].target, b)
+  selectGraphNode(999)
+  await refreshGraph()
+  assert.equal(state.graphSelectedId, null)
+})
+
 test('trash helpers, moveNote and alert paths', async () => {
   const a = backend.seedNote('A')
   const b = backend.seedNote('B')
@@ -1073,6 +1313,437 @@ test('trash helpers, moveNote and alert paths', async () => {
   await deleteNoteHelper(b)
   await emptyTrash()
   assert.deepEqual(state.trash, [])
+})
+
+test('removeNote flushes pending changes even when deleting an ancestor', async () => {
+  const parent = backend.seedNote('P')
+  const child = backend.seedNote('Child', parent)
+  await refreshTree()
+  await openNote(child)
+  let flushes = 0
+  const blocked = async () => {
+    flushes++
+    return false
+  }
+  setFlusher(
+    blocked,
+    () => true,
+    () => {}
+  )
+  await removeNote(parent)
+  assert.equal(flushes, 1)
+  assert.equal(callsOf('delete_note').length, 0)
+  assert.equal(state.currentId, child)
+  clearFlusher(blocked)
+
+  const allowed = async () => {
+    flushes++
+    return true
+  }
+  setFlusher(
+    allowed,
+    () => true,
+    () => {}
+  )
+  await removeNote(parent)
+  assert.equal(flushes, 2)
+  assert.equal(state.currentId, null)
+  assert.ok(state.trash.some((t) => t.id === parent))
+  clearFlusher(allowed)
+})
+
+test('refreshTree returns to board view when current note disappears', async () => {
+  const n = backend.seedNote('N')
+  await refreshTree()
+  await openNote(n)
+  state.view = 'boards'
+  state.mode = 'notes'
+  backend.handle('delete_note', { id: n })
+  await refreshTree()
+  assert.equal(state.currentId, null)
+  assert.equal(state.mode, 'boards')
+})
+
+test('loadBoard failure restores previous board and alerts', async () => {
+  const b1 = backend.seedBoard('B1')
+  const b2 = backend.seedBoard('B2')
+  const c1 = backend.seedColumn(b1, 'C1')
+  backend.seedColumn(b2, 'C2')
+  await refreshBoards()
+  state.boardId = b1
+  await loadBoard(b1)
+  assert.equal(state.boardData.columns[0].id, c1)
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'board_data' && args.boardId === b2) throw new Error('boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = loadBoard(b2)
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.open, true)
+    assert.equal(dialog.title, '加载看板失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+    assert.equal(state.boardId, b1)
+    assert.equal(state.boardData.columns[0].id, c1)
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('refreshBoards failure keeps previous details and alerts', async () => {
+  const b = backend.seedBoard('B')
+  backend.seedColumn(b, 'C')
+  await refreshBoards()
+  assert.ok(state.boardDetails[b])
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'list_boards') throw new Error('boom')
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = refreshBoards()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.open, true)
+    assert.equal(dialog.title, '加载看板失败')
+    await resolveDialog(true)
+    assert.equal(await p, false)
+    assert.equal(state.boardId, b)
+    assert.ok(state.boardDetails[b])
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('chat sessions: create, send persists messages, rename and delete', async () => {
+  const id = await newChatSession()
+  assert.ok(id)
+  await sendChatMessage('你好')
+  assert.equal(state.chatLoading, false)
+  assert.equal(state.chatMessages.length, 2)
+  assert.equal(state.chatMessages[1].role, 'assistant')
+  assert.equal(state.chatMessages[1].content, 'AI 回复')
+  assert.equal(state.chatMessages[1].sources[0].title, '测试笔记')
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(state.chatSessions.find((s) => s.id === id).title, '测试对话标题')
+  assert.equal(backend.data.chatMessages.length, 2)
+
+  await renameChatSession(id, '新名字')
+  assert.equal(state.chatSessions.find((s) => s.id === id).title, '新名字')
+
+  const id2 = await newChatSession()
+  await selectChatSession(id)
+  assert.equal(state.chatMessages.length, 2)
+  await deleteChatSession(id)
+  assert.equal(state.chatCurrentId, id2)
+  assert.ok(!backend.data.chatSessions.has(id))
+})
+
+test('chat send auto-creates a session when none is selected', async () => {
+  assert.equal(state.chatCurrentId, null)
+  await sendChatMessage('自动新建对话')
+  await new Promise((r) => setTimeout(r, 0))
+  assert.ok(state.chatCurrentId)
+  assert.equal(state.chatSessions.length, 1)
+  assert.equal(state.chatSessions[0].title, '测试对话标题')
+  assert.equal(state.chatMessages.length, 2)
+  assert.equal(backend.data.chatSessions.size, 1)
+})
+
+test('AI assistant tool call writes note only after user confirms', async () => {
+  let rounds = 0
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') {
+      rounds++
+      if (rounds === 1) {
+        return {
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_1',
+              name: 'create_note',
+              arguments: JSON.stringify({ title: 'AI 写的笔记', content: '正文内容' })
+            }
+          ]
+        }
+      }
+      return { content: '已写入笔记《AI 写的笔记》。', tool_calls: [] }
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = sendChatMessage('帮我写一篇笔记')
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(dialog.open, false)
+    const confirm = state.chatMessages.find((m) => m.role === 'confirm')
+    assert.ok(confirm)
+    assert.equal(confirm.pending, true)
+    assert.equal(confirm.title, '新建笔记')
+    assert.ok(confirm.message.includes('AI 写的笔记'))
+    resolveToolConfirm(confirm.id, true)
+    await p
+    assert.equal(confirm.status, 'done')
+    assert.ok(
+      [...backend.data.notes.values()].some(
+        (n) => n.title === 'AI 写的笔记' && n.content === '正文内容'
+      )
+    )
+    assert.equal(state.chatMessages.at(-1).content, '已写入笔记《AI 写的笔记》。')
+    assert.ok(state.chatMessages.at(-1).sources.some((s) => s.title === 'AI 写的笔记'))
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('recall and edit chat messages truncate and regenerate', async () => {
+  await sendChatMessage('第一问')
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(state.chatMessages.length, 2)
+  const firstUserId = state.chatMessages[0].id
+  assert.equal(await recallChatMessage(firstUserId), true)
+  assert.equal(state.chatMessages.length, 0)
+  assert.equal(backend.data.chatMessages.length, 0)
+  assert.equal(state.chatSessions[0].title, '新对话')
+
+  await sendChatMessage('第二问')
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(state.chatMessages.length, 2)
+  const secondUserId = state.chatMessages[0].id
+  await editChatMessage(secondUserId, '修改后的问题')
+  assert.equal(state.chatMessages.length, 2)
+  assert.equal(state.chatMessages[0].content, '修改后的问题')
+  assert.equal(backend.data.chatMessages.length, 2)
+  assert.ok(state.chatMessages[1].content)
+})
+
+test('recall and edit study messages truncate and regenerate', async () => {
+  const id = await createStudySession({
+    title: '主题',
+    goal: '',
+    rootNoteId: null,
+    webSearch: true
+  })
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(state.studyMessages.length, 1)
+  await sendStudyMessage('第一问')
+  const firstUserId = state.studyMessages[1].id
+  assert.equal(state.studyMessages.length, 3)
+  assert.equal(await recallStudyMessage(firstUserId), true)
+  assert.equal(state.studyMessages.length, 1)
+  assert.equal(backend.data.studyMessages.length, 1)
+
+  await sendStudyMessage('第二问')
+  const secondUserId = state.studyMessages[1].id
+  await editStudyMessage(secondUserId, '修改后的问题')
+  assert.equal(state.studyMessages.length, 3)
+  assert.equal(state.studyMessages[1].content, '修改后的问题')
+  assert.ok(state.studySession.id === id)
+})
+
+test('selecting an unnamed chat session generates a title', async () => {
+  const id = 900
+  backend.data.chatSessions.set(id, {
+    id,
+    title: '新对话',
+    created_at: 1,
+    updated_at: 1
+  })
+  backend.data.chatMessages.push({
+    id: id + 100,
+    session_id: id,
+    role: 'user',
+    content: '帮我解释一下 Rust 所有权',
+    sources: [],
+    created_at: 1
+  })
+  await refreshChatSessions()
+  await selectChatSession(id)
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(state.chatSessions.find((s) => s.id === id).title, '测试对话标题')
+})
+
+test('writing request without tool call is nudged to save note', async () => {
+  let rounds = 0
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') {
+      rounds++
+      if (rounds === 1) return { content: '这是我的文章草稿。', tool_calls: [] }
+      if (rounds === 2) {
+        return {
+          content: '',
+          tool_calls: [
+            {
+              id: 'call_save',
+              name: 'create_note',
+              arguments: JSON.stringify({ title: '鲁迅风格纪念文章', content: '文章正文' })
+            }
+          ]
+        }
+      }
+      return { content: '已保存到笔记《鲁迅风格纪念文章》。', tool_calls: [] }
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p = sendChatMessage('帮我写一篇纪念鲁迅先生的文章')
+    await new Promise((r) => setTimeout(r, 0))
+    const confirm = state.chatMessages.find((m) => m.role === 'confirm')
+    assert.ok(confirm)
+    assert.equal(confirm.title, '新建笔记')
+    resolveToolConfirm(confirm.id, true)
+    await p
+    assert.equal(rounds, 3)
+    assert.ok([...backend.data.notes.values()].some((n) => n.title === '鲁迅风格纪念文章'))
+    assert.equal(state.chatMessages.at(-1).content, '已保存到笔记《鲁迅风格纪念文章》。')
+    assert.ok(state.chatMessages.at(-1).sources.some((s) => s.title === '鲁迅风格纪念文章'))
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('AI board tools create board and soft-delete card notes when deleting board', async () => {
+  const board = backend.seedBoard('旧看板')
+  const col = backend.seedColumn(board, '待办')
+  const note = backend.seedNote('卡片的笔记')
+  backend.seedCard(col, note)
+  await refreshBoards()
+  await refreshTree()
+  const originalHandle = backend.handle
+  const replies = [
+    {
+      content: '',
+      tool_calls: [
+        { id: 'cb', name: 'create_board', arguments: JSON.stringify({ name: '新看板' }) }
+      ]
+    },
+    { content: '已创建新看板', tool_calls: [] },
+    {
+      content: '',
+      tool_calls: [
+        { id: 'db', name: 'delete_board', arguments: JSON.stringify({ board_id: board }) }
+      ]
+    },
+    { content: '已删除旧看板', tool_calls: [] }
+  ]
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') return replies.shift() || { content: 'AI 回复', tool_calls: [] }
+    return originalHandle(cmd, args)
+  }
+  try {
+    const p1 = sendChatMessage('新建看板')
+    await new Promise((r) => setTimeout(r, 0))
+    const c1 = [...state.chatMessages].reverse().find((m) => m.role === 'confirm' && m.pending)
+    assert.ok(c1)
+    assert.equal(c1.title, '新建看板')
+    resolveToolConfirm(c1.id, true)
+    await p1
+    assert.ok([...backend.data.boards.values()].some((b) => b.name === '新看板'))
+
+    const p2 = sendChatMessage('删除旧看板')
+    await new Promise((r) => setTimeout(r, 0))
+    const c2 = [...state.chatMessages].reverse().find((m) => m.role === 'confirm' && m.pending)
+    assert.ok(c2)
+    assert.equal(c2.title, '删除看板')
+    assert.ok(c2.message.includes('卡片的笔记'))
+    resolveToolConfirm(c2.id, true)
+    await p2
+    assert.ok(!backend.data.boards.has(board))
+    assert.equal(backend.data.notes.get(note).deleted, true)
+    assert.ok(state.trash.some((t) => t.id === note))
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('tool confirm cards are excluded from model history', async () => {
+  await newChatSession()
+  state.chatMessages = [
+    { id: 1, role: 'user', content: '之前的问题', sources: [] },
+    {
+      id: 'confirm-1',
+      role: 'confirm',
+      pending: false,
+      status: 'done',
+      title: '新建笔记',
+      message: '预览'
+    },
+    { id: 2, role: 'assistant', content: '之前的回答', sources: [] }
+  ]
+  let seenRoles = []
+  const originalHandle = backend.handle
+  backend.handle = (cmd, args) => {
+    if (cmd === 'ai_chat_tools') {
+      seenRoles = args.messages.map((m) => m.role)
+      return { content: 'AI 回复', tool_calls: [] }
+    }
+    return originalHandle(cmd, args)
+  }
+  try {
+    await sendChatMessage('继续')
+    assert.ok(seenRoles.length > 0)
+    assert.ok(!seenRoles.includes('confirm'))
+    assert.deepEqual([...new Set(seenRoles)].sort(), ['assistant', 'system', 'user'])
+  } finally {
+    backend.handle = originalHandle
+  }
+})
+
+test('study sessions: create opens linked note, persists turns, delete keeps note', async () => {
+  const id = await createStudySession({
+    title: 'Rust 所有权',
+    goal: '能解释借用',
+    rootNoteId: null,
+    webSearch: false
+  })
+  assert.ok(id)
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(state.studyCurrentId, id)
+  assert.equal(state.studySession.title, 'Rust 所有权')
+  assert.equal(state.studySession.web_search, true)
+  assert.equal(state.studyMessages.length, 1)
+  assert.equal(state.studyMessages[0].role, 'assistant')
+  assert.equal(state.studyMessages[0].content, 'AI 回复')
+  assert.equal(state.studyMessages[0].sources[0].url, 'https://example.com')
+  const root = state.studySession.root_note_id
+  assert.equal(state.currentId, root)
+  assert.equal(state.note.title, 'Rust 学习笔记')
+
+  backend.data.studySessions.get(id).web_search = false
+  const beforeSearch = callsOf('web_search').length
+  await sendStudyMessage('继续')
+  assert.equal(state.studyLoading, false)
+  assert.equal(callsOf('web_search').length, beforeSearch + 1)
+  assert.equal(state.studyMessages.length, 3)
+  assert.equal(state.studyMessages[2].sources[0].url, 'https://example.com')
+
+  const noteCount = backend.data.notes.size
+  await deleteStudySession(id)
+  assert.equal(state.studyCurrentId, null)
+  assert.ok(backend.data.notes.has(root))
+  assert.equal(backend.data.notes.size, noteCount)
+})
+
+test('repairStudyNote creates and links a new note when root is missing', async () => {
+  const id = await createStudySession({
+    title: '丢失笔记',
+    goal: '',
+    rootNoteId: null,
+    webSearch: false
+  })
+  await new Promise((r) => setTimeout(r, 0))
+  const oldRoot = state.studySession.root_note_id
+  backend.handle('delete_note', { id: oldRoot })
+  await refreshTree()
+  await selectStudySession(id)
+  assert.equal(state.note, null)
+  const ok = await repairStudyNote(id)
+  assert.equal(ok, true)
+  assert.ok(state.note)
+  assert.notEqual(state.note.id, oldRoot)
+  assert.equal(state.studySession.root_note_id, state.note.id)
 })
 
 async function deleteNoteHelper(id) {

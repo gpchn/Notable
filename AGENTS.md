@@ -7,26 +7,31 @@
 - `bun install`
 - `bun run tauri dev`
 - `bun run build`
-- `bun run test`
-- `cd src-tauri && cargo test`
+- `bun run test`（`node --test`，纯函数测试，文件为 `src/**/*.test.mjs`）
+- `bun run test src/lib/terms.test.mjs`（单个前端测试文件）
+- `cd src-tauri && cargo test`（可加测试名过滤：`cargo test <name>`）
 - `bun run tauri build`
 
-使用 **Bun**，不要用 npm / yarn。改前端至少跑 `bun run build`；改 Rust 跑 `cargo test`。UI 行为优先由用户手测——项目所有者要求避免自动化 UI 交互/截图调试，除非明确要求。
+使用 **Bun**，不要用 npm / yarn。没有 lint / typecheck 脚本：改前端跑 `bun run build` + `bun run test`，改 Rust 跑 `cargo test`。UI 行为优先由用户手测——项目所有者要求避免自动化 UI 交互/截图调试，除非明确要求。
 
 ## 架构
 
 - Tauri 2 + Vue 3 `<script setup>` + Vite；没有 Vue Router / Pinia。
 - 全局状态：`src/store.js`（`reactive`）；所有后端调用经 `src/lib/api.js`。
-- Rust：`src-tauri/src/db.rs`（schema/查询/迁移）、`src-tauri/src/lib.rs`（commands/窗口/AI）。
+- Rust：`src-tauri/src/db.rs`（schema/查询/迁移）、`src-tauri/src/lib.rs`（commands/窗口/AI）。普通 DB command 用 `lib.rs` 的 `cmd!` 宏加锁/转错；新增 command 要同时加入 `generate_handler!` 和 `src/lib/api.js`。
+- 前端辅助模块：`src/lib/api.js`（invoke 封装）、`saveBridge.js`（`NoteEditor.vue` 注册 flush/pending/discard，`App.vue`/`store.js` 检查与触发）、`dialog.js`、`terms.js`、`snippet.js`、`selection.js`、`ai.js`。Rust 测试在 `src-tauri/src/db_tests.rs`（由 `db.rs` 引入）和 `lib.rs` 内联模块。
 - 数据库：应用数据目录的 `notable.db`，WAL 模式。
-- 编辑器：Vditor 4 IR；工具栏隐藏，格式按钮通过 `vditor.vditor.toolbar.elements[...]` 触发。
+- 编辑器：Vditor 4 IR；工具栏隐藏，格式按钮通过 `vditor.vditor.toolbar.elements[...]` 触发。笔记允许内嵌 HTML（Vditor `preview.markdown.sanitize: false`）；加载/追加笔记内容前用 `src/lib/noteHtml.js` 的 `sanitizeNoteHtml` 清理 `<script/style/iframe/object/embed>`、`on*` 事件属性和 `javascript:` URL，但保留 fenced/inline code 内容原样。笔记“修改/撤回”和 AI 消息操作按钮统一使用 `icon-btn msg-action`（32px 透明图标按钮）。
 - Vditor 运行时资源在 `public/vditor/dist`，配置 `cdn: '/vditor'`；不要改成 CDN，也不要删除该目录（否则离线编辑器无法启动）。
 - 窗口：`decorations: false` 无原生标题栏；窗口按钮悬浮右上角；`dragDropEnabled: false` 用于启用 HTML5 拖拽；拖动区依赖 `data-tauri-drag-region`（标签栏、侧栏标题栏、看板顶栏的空白处）；F11 通过 `setFullscreen` 切换全屏，capabilities 需保留 `allow-set-fullscreen` / `allow-is-fullscreen`。
 - 单实例：`tauri-plugin-single-instance` 在 `run()` 里注册，再次启动聚焦已有窗口。
 - 窗口记忆：`App.vue` 用 localStorage 保存窗口大小/位置和打开的标签（`store.js` 的 `notable.session`），启动时恢复。
 - 外链：`open_external` command 校验 http/https 后走 `tauri-plugin-opener`，不要再用 `window.open`。`open_data_dir` 复用同一个插件打开数据目录。
 - AI 检索：`db::retrieve` 一次扫描，按“命中的不同词数 × IDF”排序，前端 `src/lib/terms.js` 生成 2/3 字滑窗；不要恢复“每个词一次 search”或按出现次数累加。
-- AI 回答：`AiPanel.vue` 发送最近 4 轮历史，片段编号【1】…，用 `Vditor.md2html`（`cdn: '/vditor'`、`sanitize: true`）渲染 Markdown。
+- AI 普通问答/写作：左栏为会话历史（`chat_sessions` / `chat_messages`），右侧主区域 `AiPanel.vue` 对话；`store.js` 的 `sendChatMessage` 持久化消息，先做笔记检索再走 `ai_chat_tools` 多轮 tool-calling（`src/lib/aiTools.js` 定义工具，执行/确认逻辑在 `store.js`）；模型不支持 tools 时降级 `ai_chat` 并提示。工具范围限应用内（笔记/看板/联网搜索/图片搜索 Bing images），**不读写本地文件**；只读工具自动执行，`create_note/append_note/overwrite_note/move_card` 以及看板变更工具（`create_board/rename_board/delete_board/create_column/rename_column/delete_column/create_card/delete_card`）必须在对话内显示 `ToolConfirmCard` 内联确认卡片（含预览，非模态，`resolveToolConfirm` 结算）并由用户确认后才执行；删除看板/列会先按 `topLevelIds` 软删除其中卡片笔记再删结构，删除卡片只移除卡片并刷新笔记树（看板专属笔记回到普通树）；`ChatBubble.vue` 用 `Vditor.md2html`（`cdn: '/vditor'`、`sanitize: true`）渲染 Markdown。`ai_chat_tools` 的 `ChatMessage` 支持 `tool_calls/tool_call_id`。对话标题在首条用户消息后由 `generateChatTitle`/`nameChatSession` 调 AI 生成（失败回退截断首句）；`isWritingRequest` 检测到写作意图但模型只输出未调用写入工具时，会追加一次提示强制其调用 `create_note/append_note/overwrite_note`。用户消息支持内联“修改并重发”（截断该消息及之后消息后重新请求）和“撤回”（仅最后一条用户消息，截断并还原到输入框）；AI 助手与导学分别用 `truncate_chat_messages`/`truncate_study_messages` 持久化截断，`editChatMessage`/`editStudyMessage` 负责重发，`recallChatMessage`/`recallStudyMessage` 负责撤回。
+- AI 导学：独立活动栏入口（`study`），左栏学习记录，右侧 `StudyView.vue` 可拖拽分栏：左对话、右嵌入 `NoteEditor`（`embedded` 模式）。`study_sessions` / `study_messages` 持久化；会话关联 `root_note_id`（切换会话/修复时通过 `openStudyNote` 打开，不跳出学习模式）。`db::study_notes_context` 只读汇总根笔记及所有活跃子笔记；AI 绝不自动改笔记，仅用户点击消息上的“记入笔记”由 `NoteEditor.appendContent` 追加并标未保存。讲解/出题/费曼由 `STUDY_SYSTEM_PROMPT` 让模型自然主导，不向用户暴露模式按钮。
+- 知识图谱：活动栏 `graph` 入口；`db::graph_data` 返回活跃笔记节点（含 `created_at`）及活跃笔记之间的 `links`；`src/lib/graph.js` 统一构图/度数/孤立过滤（父子边与显式链接去重）。左栏搜索 + 按创建年份分组的可折叠笔记列表（选中行展开可见关联笔记，再次点击选中行打开笔记），设置按钮切换精简设置面板（显示父子层级/显示孤立笔记/动画，持久化到 localStorage `notable.graphSettings`）。右侧 `GraphView.vue` Canvas 2D 3D 球面布局（斐波那契初始化 + 弹簧/排斥预热，固定球面半径；相机拖拽 yaw/pitch、滚轮缩放、自动旋转；悬停或选中高亮关联，搜索淡化非命中，节点/连线发光、动态脉冲）；位置是组件局部状态，不持久化。
+- 联网搜索：`web_search` 用 Bing RSS 搜索并抓取前两条网页正文；导学始终强制联网搜索（不受旧 `study_sessions.web_search` 值影响），失败静默降级为模型知识。`NewStudyModal.vue` 负责新建学习（主题/目标/关联笔记）；默认新建的学习笔记文件名由 AI 根据主题/目标生成（`createStudySession` 先 `aiChat` 再 `cleanNoteTitle`，失败回退主题），再作为 `root_note_id` 传给 `create_study_session`。
 - 看板侧栏：`store.js` 的 `boardDetails` 保存所有看板的列/卡片，`boardNoteIds` 用于在普通笔记树里标记看板笔记；卡片标题在保存/改名时同步。看板批量管理分两处：侧栏用 `sidebarBoardBatchMode` / `selectedSidebarBoardIds` / `selectedSidebarColumnIds` / `selectedSidebarCardIds`（可跨看板选看板、列、卡片；删看板/列会先软删除其中笔记，卡片只移除），看板顶栏用 `boardBatchMode` / `selectedCardIds`（仅当前看板卡片），两者互斥；列内「+」调 `create_board_note` 创建看板专属笔记。删除列/看板前先用 `deleteNotesOfCards` 按顶层 note id 调 `delete_note`（软删除），再删列/板；不要只删卡片。
 
 ## 数据模型
@@ -40,13 +45,14 @@
 - `links(from_id, to_id)`：保存时解析 `[标题](note:ID)`。
 - `boards` / `columns` / `cards`：卡片指向笔记；`position` 控制列内排序。笔记进回收站时卡片保留，`board_data` 只返回活跃笔记的卡片。允许 0 个看板：`ensure_defaults` 只在全新空库（`seeded` 标记缺失且 notes/boards 都为空）时创建默认看板。
 - `settings`：AI `base_url` / `model`。API Key 只在 Windows 凭据管理器（keyring：service `notable`，user `ai_api_key`）。
+- `chat_sessions` / `chat_messages`、`study_sessions` / `study_messages`：AI 助手与 AI 导学历史，`sources` 存 JSON 数组（普通 AI 是笔记来源，导学是网页来源）；`study_sessions.root_note_id` 指向学习笔记根，删学习记录不删笔记。
 - 迁移：不保留旧库兼容；`prepare()` 只创建缺失表、修正看板专属笔记归属并写默认看板。
 
 ## 约定
 
 - **设计**：One Dark Pro；方角、无边框；图标按钮 32px，顶部栏相关 40px；尽量用内部 padding 代替外部 margin；图标统一走 `src/components/Icon.vue`。
 - **弹窗**：不要用 `window.prompt/confirm/alert`；用 `src/dialog.js` 的 `confirmDialog/promptDialog/alertDialog` + `AppDialog.vue`。
-- **保存**：手动保存（`Ctrl+S` / 保存按钮）。输入只标记未保存；切换笔记、切到看板（编辑器卸载）前先 flush，失败就停在原笔记；关闭笔记标签或窗口有 pending 时弹窗选择“保存并关闭 / 不保存 / 取消”，“不保存”走 `discardPending()`；切到搜索/AI/回收站不会。不要恢复 500ms 自动保存。
+- **保存**：手动保存（`Ctrl+S` / 保存按钮）。输入只标记未保存；切换笔记、切到看板/AI 助手/AI 导学（编辑器卸载或替换）前先 flush，失败就停在原笔记；关闭笔记标签或窗口有 pending 时弹窗选择“保存并关闭 / 不保存 / 取消”，“不保存”走 `discardPending()`；切到搜索/回收站不会卸载编辑器，切到 AI 助手/AI 导学会。saveBridge 是编辑器与 App/store 之间唯一的保存状态通道。不要恢复 500ms 自动保存。
 - **删除**：笔记删除必须走回收站；硬删除只能走现有“逐条永久删除 / 清空回收站”，不要新增其他路径。批量删除用 `removeNotes`（先 flush，再用 `topLevelIds` 去掉被选中祖先的子项），避免回收站拆成多个根。看板批量管理只移除卡片（`selectedCardIds` + `delete_card`），不删笔记。
 - **依赖**：谨慎新增；优先复用 Vditor、rusqlite、reqwest、keyring。
 - **命令参数**：JS 用 camelCase，Rust 用 snake_case，见 `src/lib/api.js`。
