@@ -317,8 +317,6 @@ fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     conn.execute_batch(SCHEMA)?;
     migrate(conn)?;
-    // 外部文件笔记只用于当次会话的临时编辑，重启时清理。
-    conn.execute("DELETE FROM notes WHERE external_path IS NOT NULL", [])?;
     conn.execute(
         "DELETE FROM cards WHERE note_id NOT IN (SELECT id FROM notes)",
         [],
@@ -329,6 +327,21 @@ fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     promote_orphan_board_notes(conn)?;
     ensure_defaults(conn)?;
+    Ok(())
+}
+
+// 外部文件笔记只用于当次会话的临时编辑，仅在应用启动时清理；
+// 切换数据位置会重新打开数据库，不能顺手清掉当前会话的临时笔记。
+pub fn cleanup_external_notes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM notes WHERE external_path IS NOT NULL", [])?;
+    conn.execute(
+        "DELETE FROM cards WHERE note_id NOT IN (SELECT id FROM notes)",
+        [],
+    )?;
+    conn.execute(
+        "DELETE FROM links WHERE from_id NOT IN (SELECT id FROM notes) OR to_id NOT IN (SELECT id FROM notes)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -420,6 +433,33 @@ fn apply_effective_hidden(conn: &Connection, notes: &mut [NoteMeta]) -> rusqlite
     Ok(())
 }
 
+fn link_label_start(prefix: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (idx, ch) in prefix.char_indices().rev() {
+        let escaped = prefix[..idx]
+            .chars()
+            .rev()
+            .take_while(|&c| c == '\\')
+            .count()
+            % 2
+            == 1;
+        if escaped {
+            continue;
+        }
+        match ch {
+            ']' => depth += 1,
+            '[' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn redact_hidden_links_with_set(content: &str, hidden: &HashSet<i64>) -> String {
     if hidden.is_empty() || !content.contains("](note:") {
         return content.to_string();
@@ -437,7 +477,7 @@ pub fn redact_hidden_links_with_set(content: &str, hidden: &HashSet<i64>) -> Str
         if let Some(id) = target {
             if hidden.contains(&id) {
                 let prefix = &rest[..pos];
-                if let Some(open) = prefix.rfind('[') {
+                if let Some(open) = link_label_start(prefix) {
                     out.push_str(&rest[..open]);
                     out.push_str("[已隐藏笔记]");
                     rest = &rest[target_end..];
@@ -2162,8 +2202,10 @@ mod tests {
         assert_eq!(same, id);
         assert_eq!(get_note(&conn, id).unwrap().unwrap().content, "更新内容");
 
-        // 重启（prepare）会清理临时外部笔记。
+        // 重新打开数据库不会清掉当次会话的外部笔记，启动清理才会。
         test_prepare(&conn).unwrap();
+        assert!(get_note(&conn, id).unwrap().is_some());
+        cleanup_external_notes(&conn).unwrap();
         assert!(get_note(&conn, id).unwrap().is_none());
     }
 

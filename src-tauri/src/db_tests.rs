@@ -974,3 +974,12 @@ fn study_notes_context_includes_deep_descendants() {
     assert!(ctx.contains("内容9"));
     assert!(ctx.contains("## 子笔记：层9"));
 }
+
+#[test]
+fn redacts_hidden_link_with_nested_label_brackets() {
+    let mut hidden = HashSet::new();
+    hidden.insert(7);
+    let out = redact_hidden_links_with_set("[见 [秘密] 说明](note:7) 和 [可见](note:8)", &hidden);
+    assert_eq!(out, "[已隐藏笔记] 和 [可见](note:8)");
+}
+

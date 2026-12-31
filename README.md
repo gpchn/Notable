@@ -143,7 +143,7 @@ cargo clippy --all-targets -- -D warnings
 
 设置页是右侧独立页面，再次点击活动栏齿轮返回进入设置前的视图。包含：
 
-- **AI 接口**：接口提供商预设、接口地址、模型、API Key（合并为一个分组）。内置 DeepSeek、OpenAI、Anthropic Claude、Google Gemini、通义千问、Kimi、智谱 GLM、豆包、硅基流动、OpenRouter、Groq、xAI、MiniMax、阶跃星辰、百度千帆、腾讯混元、讯飞星火、Ollama、LM Studio 和自定义 OpenAI 兼容接口；Claude 与 Gemini 走各自原生协议并支持工具调用与流式输出。AI 回答会逐字流式显示；支持推理输出的模型会以固定高度的单行滚动条显示最新思考过程；可用 Mermaid 代码块绘制深色主题流程图/结构图/时序图；参考来源默认折叠为“参考 N 条”，点击后可展开查看。
+- **AI 接口**：接口提供商预设、接口地址、模型、API Key（合并为一个分组）。内置 DeepSeek、OpenAI、Anthropic Claude、Google Gemini、通义千问、Kimi、智谱 GLM、豆包、硅基流动、OpenRouter、Groq、xAI、MiniMax、阶跃星辰、百度千帆、腾讯混元、讯飞星火、Ollama、LM Studio 和自定义 OpenAI 兼容接口；Claude 与 Gemini 走各自原生协议并支持工具调用与流式输出。AI 回答会逐字流式显示；支持推理输出的模型会以固定高度的单行滚动条显示最新思考过程；可用 Mermaid 代码块绘制深色主题流程图/结构图/时序图，并支持滚轮缩放、拖拽平移、重置和聊天区放大查看；参考来源默认折叠为“参考 N 条”，点击后可展开查看。
 - **联网搜索**：默认 Bing；可勾选启用 Exa 并填写 Exa Key，Exa 失败或为空时自动回退 Bing。
 - **编辑**：自动保存开关与等待间隔（1 / 2 / 3 / 5 / 10 秒，默认 1 秒，持久化到 localStorage）；中文输入法组合期间会推迟自动保存。
 - **导入导出**：导出数据包、导入数据包预览、导入外部 `.md`。

@@ -873,27 +873,42 @@ fn call_tool(
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         map_write_args(&conn, name, args)?
     };
-    let _write_gate = state.mcp.write_gate.lock().map_err(|e| e.to_string())?;
     let request_id = format!(
         "mcp-{}-{}",
         std::process::id(),
         state.mcp.request_seq.fetch_add(1, Ordering::SeqCst)
     );
     let (tx, rx) = mpsc::channel();
-    state
-        .mcp
-        .pending
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(
+    {
+        let mut map = state
+            .mcp
+            .client_pending
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let mut pending = state.mcp.pending.lock().map_err(|e| e.to_string())?;
+        map.insert(cancel_key.to_string(), request_id.clone());
+        pending.insert(
             request_id.clone(),
             PendingWrite {
                 sender: tx,
                 claimed: false,
             },
         );
-    if let Ok(mut map) = state.mcp.client_pending.lock() {
-        map.insert(cancel_key.to_string(), request_id.clone());
+    }
+    let _write_gate = state.mcp.write_gate.lock().map_err(|e| e.to_string())?;
+    let still_pending = state
+        .mcp
+        .pending
+        .lock()
+        .map_err(|e| e.to_string())?
+        .contains_key(&request_id);
+    if !still_pending {
+        if let Ok(mut map) = state.mcp.client_pending.lock() {
+            if map.get(cancel_key).map(String::as_str) == Some(request_id.as_str()) {
+                map.remove(cancel_key);
+            }
+        }
+        return Err("请求已取消".into());
     }
     let _ = app.emit(
         "mcp-write-request",
@@ -925,7 +940,9 @@ fn call_tool(
         pending.remove(&request_id);
     }
     if let Ok(mut map) = state.mcp.client_pending.lock() {
-        map.remove(cancel_key);
+        if map.get(cancel_key).map(String::as_str) == Some(request_id.as_str()) {
+            map.remove(cancel_key);
+        }
     }
     let Some(mut response) = response else {
         return Err("等待用户确认超时，操作已取消".into());
@@ -1328,10 +1345,12 @@ fn http_post(
 
 pub fn run_bridge() -> i32 {
     use std::io::{BufRead, BufReader, Write as IoWrite};
+    use std::sync::{Arc, Mutex};
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    let mut session_id: Option<String> = None;
+    let stdout = Arc::new(Mutex::new(std::io::stdout()));
+    let session_id = Arc::new(Mutex::new(None::<String>));
     let reader = BufReader::new(stdin.lock());
+    let mut workers = Vec::new();
     for line in reader.lines() {
         let Ok(line) = line else { break };
         let line = line.trim().to_string();
@@ -1342,35 +1361,48 @@ pub fn run_bridge() -> i32 {
             Ok(v) => v,
             Err(_) => continue,
         };
-        let has_id = parsed.get("id").is_some();
-        let result = match read_discovery() {
-            Some(discovery) => http_post(&discovery, &line, session_id.as_deref()),
-            None => Err("请先打开 Notable 并在设置中启用 MCP".to_string()),
-        };
-        match result {
-            Ok((new_session, body)) => {
-                if let Some(sid) = new_session {
-                    session_id = Some(sid);
+        let session_id = Arc::clone(&session_id);
+        let stdout = Arc::clone(&stdout);
+        workers.push(std::thread::spawn(move || {
+            let has_id = parsed.get("id").is_some();
+            let sid = session_id.lock().ok().and_then(|guard| guard.clone());
+            let result = match read_discovery() {
+                Some(discovery) => http_post(&discovery, &line, sid.as_deref()),
+                None => Err("请先打开 Notable 并在设置中启用 MCP".to_string()),
+            };
+            let write_line = |text: &str| {
+                if let Ok(mut out) = stdout.lock() {
+                    let _ = writeln!(out, "{text}");
+                    let _ = out.flush();
                 }
-                if let Some(body) = body {
-                    let _ = writeln!(stdout, "{body}");
-                    let _ = stdout.flush();
-                } else if has_id {
-                    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-                    let err = rpc_error(id, -32000, "MCP 服务未返回响应");
-                    let _ = writeln!(stdout, "{err}");
-                    let _ = stdout.flush();
+            };
+            match result {
+                Ok((new_session, body)) => {
+                    if let Some(sid) = new_session {
+                        if let Ok(mut guard) = session_id.lock() {
+                            *guard = Some(sid);
+                        }
+                    }
+                    if let Some(body) = body {
+                        write_line(&body);
+                    } else if has_id {
+                        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                        let err = rpc_error(id, -32000, "MCP 服务未返回响应");
+                        write_line(&err.to_string());
+                    }
+                }
+                Err(message) => {
+                    if has_id {
+                        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                        let err = rpc_error(id, -32000, &message);
+                        write_line(&err.to_string());
+                    }
                 }
             }
-            Err(message) => {
-                if has_id {
-                    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-                    let err = rpc_error(id, -32000, &message);
-                    let _ = writeln!(stdout, "{err}");
-                    let _ = stdout.flush();
-                }
-            }
-        }
+        }));
+    }
+    for worker in workers {
+        let _ = worker.join();
     }
     0
 }

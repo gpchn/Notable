@@ -62,6 +62,12 @@ function choose(note) {
   noteQuery.value = ''
 }
 
+function onTitleEnter(e) {
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  submit()
+}
+
 async function submit() {
   const t = title.value.trim()
   if (!t || creating.value || state.studyLoading) return
@@ -100,7 +106,7 @@ async function submit() {
             v-model="title"
             autocomplete="off"
             placeholder="例如：Rust 所有权与借用"
-            @keydown.enter.prevent="submit"
+            @keydown.enter="onTitleEnter"
           />
         </div>
         <div class="settings-field">

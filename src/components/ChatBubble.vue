@@ -1,10 +1,13 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import Vditor from 'vditor'
-import { openNote } from '../store.js'
+import { openNote, openStudyNote, state } from '../store.js'
 import * as api from '../lib/api.js'
 import { alertDialog } from '../dialog.js'
-import { renderMermaidDiagrams } from '../lib/mermaidRender.js'
+import {
+  cleanupMermaidDiagrams,
+  renderMermaidDiagrams
+} from '../lib/mermaidRender.js'
 import Icon from './Icon.vue'
 import ThinkingTicker from './ThinkingTicker.vue'
 
@@ -55,6 +58,7 @@ async function renderMarkdown(md) {
       markdown: { sanitize: true }
     })
     if (current !== seq) return
+    cleanupMermaidDiagrams(bubbleEl.value)
     html.value = out
     await nextTick()
     if (current === seq && bubbleEl.value) {
@@ -100,7 +104,10 @@ watch(
   { immediate: true }
 )
 
-onBeforeUnmount(() => clearTimeout(renderTimer))
+onBeforeUnmount(() => {
+  clearTimeout(renderTimer)
+  cleanupMermaidDiagrams(bubbleEl.value)
+})
 
 const showAppend = computed(
   () =>
@@ -125,13 +132,18 @@ function openExternal(url) {
     .catch((e) => alertDialog({ title: '无法打开链接', message: String(e) }))
 }
 
+function openLinkedNote(id) {
+  if (state.mode === 'study') openStudyNote(id)
+  else openNote(id)
+}
+
 function openSource(source) {
   if (source?.url) {
     openExternal(source.url)
     return
   }
   const id = source?.id ?? source?.note_id
-  if (id != null) openNote(id)
+  if (id != null) openLinkedNote(id)
 }
 
 function onHtmlClick(e) {
@@ -141,7 +153,7 @@ function onHtmlClick(e) {
   const note = href.trim().match(/^note:(\d+)$/)
   if (note) {
     e.preventDefault()
-    openNote(Number(note[1]))
+    openLinkedNote(Number(note[1]))
     return
   }
   if (/^https?:\/\//i.test(href)) {

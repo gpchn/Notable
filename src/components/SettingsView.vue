@@ -13,11 +13,12 @@ const model = ref('')
 const apiKey = ref('')
 const currentProvider = computed(() => findProvider(provider.value))
 const keyRequired = computed(() => providerRequiresKey(provider.value))
+const hasSavedKey = computed(
+  () => state.aiConfig.provider === provider.value && state.aiConfig.has_key
+)
 const aiStatusLabel = computed(() => {
-  if (!keyRequired.value) return state.aiConfig.has_key ? '已配置' : '无需 Key'
-  return state.aiConfig.provider === provider.value && state.aiConfig.has_key
-    ? '已配置'
-    : '未配置'
+  if (!keyRequired.value) return '无需 Key'
+  return hasSavedKey.value ? '已配置' : '未配置'
 })
 const apiProtocolHint = computed(() => {
   if (provider.value === 'anthropic') return '使用 Anthropic Messages 原生协议。'
@@ -474,7 +475,7 @@ async function openDataDir() {
             <span class="settings-group-title">AI 接口</span>
             <span
               class="status-badge"
-              :class="{ on: state.aiConfig.has_key || !keyRequired }"
+              :class="{ on: hasSavedKey || !keyRequired }"
               >{{ aiStatusLabel }}</span
             >
           </div>
@@ -525,10 +526,7 @@ async function openDataDir() {
               >Key 按厂商分别保存在 Windows 凭据管理器，不写入数据库或导出包。</span
             >
           </div>
-          <div
-            v-if="state.aiConfig.provider === provider && state.aiConfig.has_key"
-            class="settings-field-actions"
-          >
+          <div v-if="hasSavedKey" class="settings-field-actions">
             <button class="settings-btn danger" :disabled="saving" @click="clearKey">
               <Icon name="trash" :size="13" /> 清除已保存的 Key
             </button>

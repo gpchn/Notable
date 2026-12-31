@@ -836,6 +836,11 @@ fn analyze_package(conn: &Connection, dir: &Path) -> Result<Analysis, String> {
     }
 
     let current_notes = db::list_notes_for_export(conn).map_err(|e| e.to_string())?;
+    let hidden_for_export = if manifest.excluded_private {
+        Some(db::hidden_note_ids(conn).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let mut current_by_uid = HashMap::new();
     let mut current_by_id = HashMap::new();
     for note in &current_notes {
@@ -886,13 +891,20 @@ fn analyze_package(conn: &Connection, dir: &Path) -> Result<Analysis, String> {
                     &current_id_to_path,
                     &current_id_to_uid,
                     &current_id_to_title,
-                    None,
+                    hidden_for_export.as_ref(),
                     &mut ignored_links,
                 );
                 let current_source_hash = sha256_hex(canonical_current.as_bytes());
                 let current_parent_uid = current
                     .parent_id
                     .and_then(|pid| current_by_id.get(&pid))
+                    .filter(|p| {
+                        !p.board_only
+                            && !hidden_for_export
+                                .as_ref()
+                                .map(|hidden| hidden.contains(&p.id))
+                                .unwrap_or(false)
+                    })
                     .map(|p| p.uid.clone());
                 let mnote_visibility =
                     db::normalize_ai_visibility(&mnote.ai_visibility).to_string();
@@ -1088,18 +1100,20 @@ fn cleanup_previous_package(destination: &Path) {
     let manifest_path = destination.join("notable-export.json");
     if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
         if let Ok(manifest) = serde_json::from_str::<Manifest>(&raw) {
-            for note in &manifest.notes {
-                let rel = Path::new(&note.path);
-                if rel.is_absolute()
-                    || rel
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    continue;
-                }
-                let full = destination.join(rel);
-                if full.is_file() {
-                    let _ = std::fs::remove_file(&full);
+            if manifest.format_version == FORMAT_VERSION {
+                for note in &manifest.notes {
+                    let rel = Path::new(&note.path);
+                    if rel.is_absolute()
+                        || rel
+                            .components()
+                            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                    {
+                        continue;
+                    }
+                    let full = destination.join(rel);
+                    if full.is_file() {
+                        let _ = std::fs::remove_file(&full);
+                    }
                 }
             }
         }
@@ -1548,6 +1562,7 @@ pub fn apply_import(
                 .map_err(|e| e.to_string())?;
                 all_uids.insert(fresh);
             }
+            all_uids.remove(&mnote.uid);
             if all_uids.contains(&mnote.uid) {
                 uid = db::new_uid(&tx).map_err(|e| e.to_string())?;
             }

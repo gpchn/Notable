@@ -261,6 +261,7 @@ export async function openExternalFile(path) {
 
 export async function openNote(id, keepView = false) {
   if (state.currentId === id && state.note) {
+    if (state.mode !== 'notes' && !(await flushPending())) return
     openSeq++
     state.mode = 'notes'
     if (!keepView) state.view = 'notes'
@@ -859,6 +860,19 @@ export async function deleteChatSession(id) {
 
 const toolResult = (value) => JSON.stringify(value)
 
+function trackNoteSource(toolSources, id, title) {
+  const numericId = Number(id)
+  if (!Number.isInteger(numericId)) return
+  const existing = toolSources.find(
+    (s) => s && s.id != null && Number(s.id) === numericId
+  )
+  if (existing) {
+    if (!existing.title && title) existing.title = title
+    return
+  }
+  toolSources.push({ id: numericId, title: title || '未命名笔记' })
+}
+
 async function runReadTool(name, args, toolSources) {
   switch (name) {
     case 'list_notes': {
@@ -877,10 +891,12 @@ async function runReadTool(name, args, toolSources) {
       const query = String(args.query ?? '').trim()
       if (!query) return { error: 'query 不能为空' }
       const hits = await api.searchNotesForAi(query)
+      const returned = hits.slice(0, 12)
+      for (const h of returned) trackNoteSource(toolSources, h.id, h.title)
       return {
         query,
         total: hits.length,
-        hits: hits.slice(0, 12).map((h) => ({
+        hits: returned.map((h) => ({
           id: h.id,
           title: h.title || '未命名笔记',
           snippet: h.snippet
@@ -896,6 +912,8 @@ async function runReadTool(name, args, toolSources) {
       const children = flat
         .filter((n) => n.parent_id === id)
         .map((n) => ({ id: n.id, title: n.title || '未命名笔记' }))
+      trackNoteSource(toolSources, note.id, note.title)
+      for (const child of children) trackNoteSource(toolSources, child.id, child.title)
       return {
         id: note.id,
         title: note.title,
@@ -952,6 +970,7 @@ async function runReadTool(name, args, toolSources) {
       const out = []
       for (const b of wanted) {
         const data = await api.boardDataForAi(b.id)
+        for (const c of data.cards) trackNoteSource(toolSources, c.note_id, c.title)
         out.push({
           id: b.id,
           name: b.name,
@@ -1083,13 +1102,24 @@ async function prepareMutation(name, args) {
           : '\n看板中没有卡片笔记。'
       }`,
       execute: async () => {
-        for (const id of top) await api.deleteNote(id)
+        if (!(await flushPending())) throw new Error('当前笔记保存失败，操作已取消')
+        const freshData = await api.boardData(boardId)
+        const freshFlat = await api.listTree()
+        const freshHidden = hiddenEffectiveIds(freshFlat)
+        if (freshData.cards.some((c) => freshHidden.has(c.note_id))) {
+          throw new Error('看板包含对 AI 隐藏的笔记，无法执行该操作')
+        }
+        const freshTop = topLevelIds(
+          freshFlat,
+          [...new Set(freshData.cards.map((c) => c.note_id))]
+        )
+        for (const id of freshTop) await api.deleteNote(id)
         await api.deleteBoard(boardId)
         if (state.boardId === boardId) setBoardBatchMode(false)
         await refreshBoards()
         await refreshTree()
         if (state.boardId) await loadBoard(state.boardId)
-        return { ok: true, board_id: boardId, trashed_notes: top.length }
+        return { ok: true, board_id: boardId, trashed_notes: freshTop.length }
       }
     }
   }
@@ -1164,12 +1194,27 @@ async function prepareMutation(name, args) {
           : '\n列中没有卡片笔记。'
       }`,
       execute: async () => {
-        for (const id of top) await api.deleteNote(id)
+        if (!(await flushPending())) throw new Error('当前笔记保存失败，操作已取消')
+        const freshData = await api.boardData(info.board.id)
+        if (!freshData.columns.some((c) => c.id === columnId)) {
+          throw new Error('列不存在')
+        }
+        const freshCards = freshData.cards.filter((c) => c.column_id === columnId)
+        const freshFlat = await api.listTree()
+        const freshHidden = hiddenEffectiveIds(freshFlat)
+        if (freshCards.some((c) => freshHidden.has(c.note_id))) {
+          throw new Error('列包含对 AI 隐藏的笔记，无法执行该操作')
+        }
+        const freshTop = topLevelIds(
+          freshFlat,
+          [...new Set(freshCards.map((c) => c.note_id))]
+        )
+        for (const id of freshTop) await api.deleteNote(id)
         await api.deleteColumn(columnId)
         await refreshBoards()
         if (state.boardId) await loadBoard(state.boardId)
         await refreshTree()
-        return { ok: true, column_id: columnId, trashed_notes: top.length }
+        return { ok: true, column_id: columnId, trashed_notes: freshTop.length }
       }
     }
   }
@@ -1480,9 +1525,11 @@ async function executeToolCall(call, toolSources, toolState) {
 }
 
 let activeMcpRequestId = null
+const cancelledMcpRequests = new Set()
 
 export function cancelMcpWriteRequest(requestId) {
   if (!requestId || activeMcpRequestId !== requestId) return
+  cancelledMcpRequests.add(requestId)
   cancelDialog()
 }
 
@@ -1498,24 +1545,34 @@ export async function handleMcpWriteRequest(payload) {
   const tool = payload?.tool || ''
   const args = payload?.args && typeof payload.args === 'object' ? payload.args : {}
   const timeoutMs = Math.max(1000, Number(payload?.timeout_ms) || 120000)
+  activeMcpRequestId = requestId
+  const clearActive = () => {
+    cancelledMcpRequests.delete(requestId)
+    if (activeMcpRequestId === requestId) activeMcpRequestId = null
+  }
   let prepared
   try {
     prepared = await prepareMutation(tool, args)
   } catch (e) {
+    clearActive()
     await resolveResult({ error: String(e) })
     return
   }
+  if (cancelledMcpRequests.has(requestId) || activeMcpRequestId !== requestId) {
+    clearActive()
+    return
+  }
   if (!prepared || prepared.error) {
+    clearActive()
     await resolveResult({ error: prepared?.error || `未知工具：${tool}` })
     return
   }
-  activeMcpRequestId = requestId
   let settled = false
   let timer = null
   const finish = async (result) => {
     if (settled) return
     settled = true
-    if (activeMcpRequestId === requestId) activeMcpRequestId = null
+    clearActive()
     if (timer != null) {
       clearTimeout(timer)
       timer = null
@@ -1540,10 +1597,15 @@ export async function handleMcpWriteRequest(payload) {
     await finish({ error: '用户拒绝执行该操作', cancelled: true })
     return
   }
+  if (timer != null) {
+    clearTimeout(timer)
+    timer = null
+  }
   let claimed = false
   try {
     claimed = await api.claimMcpWrite(requestId)
   } catch {}
+  if (settled) return
   if (!claimed) {
     await finish({ error: '请求已超时或取消', cancelled: true })
     return
@@ -1562,15 +1624,21 @@ export async function recallChatMessage(messageId) {
   if (index < 0 || state.chatMessages[index].role !== 'user') return false
   if (state.chatMessages.slice(index + 1).some((m) => m.role === 'user')) return false
   const sid = state.chatCurrentId
+  state.chatLoading = true
+  let ok = false
   try {
     await api.truncateChatMessages(sid, messageId)
+    if (state.chatCurrentId === sid && state.chatMessages[index]?.id === messageId) {
+      state.chatMessages = state.chatMessages.slice(0, index)
+    }
+    await refreshChatSessions(true)
+    ok = true
   } catch (e) {
     await alertDialog({ title: '撤回失败', message: String(e) })
-    return false
+  } finally {
+    state.chatLoading = false
   }
-  state.chatMessages = state.chatMessages.slice(0, index)
-  await refreshChatSessions(true)
-  return true
+  return ok
 }
 
 export async function editChatMessage(messageId, rawContent) {
@@ -1579,15 +1647,22 @@ export async function editChatMessage(messageId, rawContent) {
   const index = state.chatMessages.findIndex((m) => m.id === messageId)
   if (index < 0 || state.chatMessages[index].role !== 'user') return false
   if (await blockHiddenChatSources()) return false
+  if (!(await flushPending())) return false
   const sid = state.chatCurrentId
+  state.chatLoading = true
   try {
     await api.truncateChatMessages(sid, messageId)
+    if (state.chatCurrentId === sid && state.chatMessages[index]?.id === messageId) {
+      state.chatMessages = state.chatMessages.slice(0, index)
+    }
+    await refreshChatSessions(true)
   } catch (e) {
     await alertDialog({ title: '修改失败', message: String(e) })
     return false
+  } finally {
+    state.chatLoading = false
   }
-  state.chatMessages = state.chatMessages.slice(0, index)
-  await refreshChatSessions(true)
+  if (state.chatCurrentId !== sid) return false
   return await sendChatMessage(content)
 }
 
@@ -1906,11 +1981,13 @@ export async function selectStudySession(id) {
     return false
   }
   if (seq !== studySeq) return false
+  const opened = await openStudyNote(session.root_note_id)
+  if (seq !== studySeq) return false
+  if (!opened) return false
   state.studyCurrentId = id
   state.studySession = state.studySessions.find((s) => s.id === id) || session
   state.studyMessages = msgs
   state.studyHiddenNotice = ''
-  await openStudyNote(session.root_note_id)
   return true
 }
 
@@ -2190,15 +2267,21 @@ export async function recallStudyMessage(messageId) {
   if (index < 0 || state.studyMessages[index].role !== 'user') return false
   if (state.studyMessages.slice(index + 1).some((m) => m.role === 'user')) return false
   const sid = state.studyCurrentId
+  state.studyLoading = true
+  let ok = false
   try {
     await api.truncateStudyMessages(sid, messageId)
+    if (state.studyCurrentId === sid && state.studyMessages[index]?.id === messageId) {
+      state.studyMessages = state.studyMessages.slice(0, index)
+    }
+    await refreshStudySessions()
+    ok = true
   } catch (e) {
     await alertDialog({ title: '撤回失败', message: String(e) })
-    return false
+  } finally {
+    state.studyLoading = false
   }
-  state.studyMessages = state.studyMessages.slice(0, index)
-  await refreshStudySessions()
-  return true
+  return ok
 }
 
 export async function editStudyMessage(messageId, rawContent) {
@@ -2207,15 +2290,22 @@ export async function editStudyMessage(messageId, rawContent) {
   if (await blockHiddenStudy(state.studySession)) return false
   const index = state.studyMessages.findIndex((m) => m.id === messageId)
   if (index < 0 || state.studyMessages[index].role !== 'user') return false
+  if (!(await flushPending())) return false
   const sid = state.studyCurrentId
+  state.studyLoading = true
   try {
     await api.truncateStudyMessages(sid, messageId)
+    if (state.studyCurrentId === sid && state.studyMessages[index]?.id === messageId) {
+      state.studyMessages = state.studyMessages.slice(0, index)
+    }
+    await refreshStudySessions()
   } catch (e) {
     await alertDialog({ title: '修改失败', message: String(e) })
     return false
+  } finally {
+    state.studyLoading = false
   }
-  state.studyMessages = state.studyMessages.slice(0, index)
-  await refreshStudySessions()
+  if (state.studyCurrentId !== sid) return false
   return await sendStudyMessage(content)
 }
 

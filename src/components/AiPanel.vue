@@ -89,7 +89,12 @@ function send() {
         />
       </template>
       <div
-        v-if="state.chatLoading && !state.chatMessages.some((m) => m.streaming)"
+        v-if="
+          state.chatLoading &&
+          !state.chatMessages.some(
+            (m) => m.streaming || (m.role === 'confirm' && m.pending)
+          )
+        "
         class="msg assistant"
       >
         <div class="thinking-row">

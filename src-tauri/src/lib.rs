@@ -1086,7 +1086,7 @@ async fn stream_chat_completion(
     settings: &AiSettings,
     messages: &[ChatMessage],
     tools: Option<&serde_json::Value>,
-) -> Result<AiToolResponse, String> {
+) -> Result<(AiToolResponse, bool), (String, bool)> {
     let url = ai::stream_endpoint(settings.protocol, &settings.base_url, &settings.model);
     let body = ai::build_stream_body(
         settings.protocol,
@@ -1096,7 +1096,7 @@ async fn stream_chat_completion(
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (e.to_string(), false))?;
     let request = apply_ai_auth(
         client.post(&url).json(&body),
         settings.protocol,
@@ -1105,11 +1105,13 @@ async fn stream_chat_completion(
     let mut resp = request
         .send()
         .await
-        .map_err(|e| format!("请求失败：{e}"))?;
+        .map_err(|e| (format!("请求失败：{e}"), false))?;
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.map_err(|e| e.to_string())?;
-        return Err(format!("AI 接口错误 {status}：{text}"));
+        let text = resp.text().await.map_err(|e| (e.to_string(), false))?;
+        let can_fallback =
+            matches!(status.as_u16(), 400 | 404 | 405 | 415 | 422 | 501);
+        return Err((format!("AI 接口错误 {status}：{text}"), can_fallback));
     }
     let is_json = resp
         .headers()
@@ -1118,9 +1120,12 @@ async fn stream_chat_completion(
         .map(|value| value.contains("application/json"))
         .unwrap_or(false);
     if is_json {
-        let text = resp.text().await.map_err(|e| e.to_string())?;
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        return ai::parse_response(settings.protocol, &value);
+        let text = resp.text().await.map_err(|e| (e.to_string(), false))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| (e.to_string(), false))?;
+        return ai::parse_response(settings.protocol, &value)
+            .map(|result| (result, true))
+            .map_err(|e| (e, false));
     }
     let mut state = ai::StreamState::new(settings.protocol);
     let mut buffer: Vec<u8> = Vec::new();
@@ -1128,23 +1133,29 @@ async fn stream_chat_completion(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("请求失败：{e}"))?
+        .map_err(|e| (format!("请求失败：{e}"), false))?
     {
         buffer.extend_from_slice(&chunk);
         while let Some(pos) = buffer.iter().position(|&byte| byte == b'\n') {
             let line: Vec<u8> = buffer.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&line);
-            saw_event |= process_sse_line(&line, &mut state, app, stream_id)?;
+            match process_sse_line(&line, &mut state, app, stream_id) {
+                Ok(event) => saw_event |= event,
+                Err(message) => return Err((message, !saw_event)),
+            }
         }
     }
     if !buffer.is_empty() {
         let line = String::from_utf8_lossy(&buffer);
-        saw_event |= process_sse_line(&line, &mut state, app, stream_id)?;
+        match process_sse_line(&line, &mut state, app, stream_id) {
+            Ok(event) => saw_event |= event,
+            Err(message) => return Err((message, !saw_event)),
+        }
     }
     if !saw_event {
-        return Err("AI 流式响应为空".to_string());
+        return Err(("AI 流式响应为空".to_string(), true));
     }
-    Ok(state.finish())
+    Ok((state.finish(), false))
 }
 
 async fn chat_completion(
@@ -1159,10 +1170,10 @@ async fn chat_completion(
         app.filter(|_| stream_id.map(|id| !id.is_empty()).unwrap_or(false)),
         stream_id,
     ) {
-        if let Ok(result) =
-            stream_chat_completion(app, stream_id, &settings, &messages, tools.as_ref()).await
-        {
-            return Ok(result);
+        match stream_chat_completion(app, stream_id, &settings, &messages, tools.as_ref()).await {
+            Ok((result, _)) => return Ok(result),
+            Err((_, true)) => {}
+            Err((message, false)) => return Err(message),
         }
         // 部分兼容接口不支持流式，静默回退到普通请求。
     }
@@ -1439,6 +1450,7 @@ pub fn run() {
                 }
                 Err(err) => return Err(err.to_string().into()),
             };
+            db::cleanup_external_notes(&conn).map_err(|e| e.to_string())?;
             let initial_args: Vec<String> = std::env::args().collect();
             let initial_cwd = std::env::current_dir().unwrap_or_default();
             let pending_cli_open = parse_external_md_arg(&initial_args, &initial_cwd);
