@@ -40,7 +40,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 const items = computed(() => {
   const s = q.value.trim().toLowerCase()
   return state.flat
-    .filter((n) => !n.board_only)
+    .filter((n) => !n.board_only && !n.external_path)
     .filter((n) => !s || (n.title || '').toLowerCase().includes(s))
     .slice(0, 200)
 })
@@ -62,6 +62,7 @@ const items = computed(() => {
           ref="inputEl"
           class="picker-search"
           v-model="q"
+          autocomplete="off"
           placeholder="搜索标题…"
           aria-label="搜索标题"
         />

@@ -159,6 +159,7 @@ async function removeCard(id) {
             <input
               v-if="state.renamingColumnId === col.id && state.renamingColumnSurface === 'main'"
               class="col-rename"
+              autocomplete="off"
               :value="state.renameColumnDraft"
               @input="state.renameColumnDraft = $event.target.value"
               @keydown.stop

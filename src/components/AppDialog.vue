@@ -101,6 +101,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         v-if="dialog.mode === 'prompt'"
         ref="inputEl"
         v-model="dialog.value"
+        autocomplete="off"
         :placeholder="dialog.placeholder"
         aria-label="输入内容"
         @keydown.enter="onPromptEnter"

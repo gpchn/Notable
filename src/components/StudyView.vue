@@ -11,6 +11,7 @@ import {
 import Icon from './Icon.vue'
 import NoteEditor from './NoteEditor.vue'
 import ChatBubble from './ChatBubble.vue'
+import ThinkingTicker from './ThinkingTicker.vue'
 
 const emit = defineEmits(['new-study'])
 const q = ref('')
@@ -55,7 +56,15 @@ const scrollBottom = () =>
   nextTick(() => {
     if (chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight
   })
-watch(() => [state.studyMessages.length, state.studyLoading, state.studyCurrentId], scrollBottom)
+watch(
+  () => [
+    state.studyMessages.length,
+    state.studyLoading,
+    state.studyCurrentId,
+    state.studyMessages.at(-1)?.content
+  ],
+  scrollBottom
+)
 
 function onSend() {
   const text = q.value.trim()
@@ -182,8 +191,14 @@ onBeforeUnmount(() => {
             @edit="onEditStudyMessage"
             @recall="onRecallStudyMessage"
           />
-          <div v-if="state.studyLoading" class="msg assistant">
-            <div class="bubble">思考中…</div>
+          <div
+            v-if="state.studyLoading && !state.studyMessages.some((m) => m.streaming)"
+            class="msg assistant"
+          >
+            <div class="thinking-row">
+              <Icon name="sparkles" :size="12" class="thinking-icon" />
+              <ThinkingTicker text="思考中…" />
+            </div>
           </div>
           <div v-if="!state.studyLoading && !hasRealMessages" class="study-start">
             <button class="primary" @click="onStart">
@@ -194,6 +209,7 @@ onBeforeUnmount(() => {
         <div class="ai-input study-input">
           <input
             v-model="q"
+            autocomplete="off"
             placeholder="回答 AI 的问题，或说出你的疑惑…"
             aria-label="回复 AI 导学"
             @keydown.enter="onAskEnter"

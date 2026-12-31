@@ -208,7 +208,7 @@ export const ASSISTANT_TOOLS = [
       parameters: {
         type: 'object',
         properties: {
-          title: { type: 'string', description: '笔记标题' },
+          title: { type: 'string', description: '笔记标题，自然简短、具体，不要正式模板' },
           content: { type: 'string', description: '笔记正文（Markdown）' },
           parent_id: { type: 'integer', description: '可选，父笔记 ID' }
         },
@@ -242,7 +242,7 @@ export const ASSISTANT_TOOLS = [
         type: 'object',
         properties: {
           note_id: { type: 'integer', description: '目标笔记 ID' },
-          title: { type: 'string', description: '可选，新标题' },
+          title: { type: 'string', description: '可选，新标题，自然简短、具体，不要正式模板' },
           content: { type: 'string', description: '可选，新正文' }
         },
         required: ['note_id'],

@@ -1,10 +1,12 @@
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import Vditor from 'vditor'
 import { openNote } from '../store.js'
 import * as api from '../lib/api.js'
 import { alertDialog } from '../dialog.js'
+import { renderMermaidDiagrams } from '../lib/mermaidRender.js'
 import Icon from './Icon.vue'
+import ThinkingTicker from './ThinkingTicker.vue'
 
 const props = defineProps({
   message: { type: Object, required: true },
@@ -19,6 +21,7 @@ const editEl = ref(null)
 const editing = ref(false)
 const draft = ref('')
 let seq = 0
+let renderTimer = null
 
 function startEdit() {
   draft.value = props.message.content || ''
@@ -48,6 +51,7 @@ async function renderMarkdown(md) {
     const out = await Vditor.md2html(md || '', {
       cdn: '/vditor',
       mode: 'dark',
+      theme: { current: 'dark' },
       markdown: { sanitize: true }
     })
     if (current !== seq) return
@@ -55,18 +59,40 @@ async function renderMarkdown(md) {
     await nextTick()
     if (current === seq && bubbleEl.value) {
       Vditor.mathRender(bubbleEl.value, { cdn: '/vditor' })
+      if (!props.message.streaming) renderMermaidDiagrams(bubbleEl.value)
     }
   } catch {
     if (current === seq) html.value = ''
   }
 }
 
+function scheduleStreamRender() {
+  if (renderTimer != null) return
+  renderTimer = setTimeout(() => {
+    renderTimer = null
+    renderMarkdown(props.message.content)
+  }, 60)
+}
+
 watch(
-  () => [props.message.content, props.message.role, props.message.error],
+  () => [
+    props.message.content,
+    props.message.role,
+    props.message.error,
+    props.message.streaming
+  ],
   () => {
     if (props.message.role === 'assistant' && !props.message.error) {
-      renderMarkdown(props.message.content)
+      if (props.message.streaming) {
+        scheduleStreamRender()
+      } else {
+        clearTimeout(renderTimer)
+        renderTimer = null
+        renderMarkdown(props.message.content)
+      }
     } else {
+      clearTimeout(renderTimer)
+      renderTimer = null
       seq++
       html.value = ''
     }
@@ -74,8 +100,14 @@ watch(
   { immediate: true }
 )
 
+onBeforeUnmount(() => clearTimeout(renderTimer))
+
 const showAppend = computed(
-  () => props.appendable && props.message.role === 'assistant' && !props.message.error
+  () =>
+    props.appendable &&
+    props.message.role === 'assistant' &&
+    !props.message.error &&
+    !props.message.streaming
 )
 const showUserActions = computed(
   () =>
@@ -121,12 +153,20 @@ function onHtmlClick(e) {
 
 <template>
   <div class="msg" :class="[message.role, { error: message.error }]">
+    <div
+      v-if="message.role === 'assistant' && message.streaming && !message.error"
+      class="thinking-row"
+    >
+      <Icon name="sparkles" :size="12" class="thinking-icon" />
+      <ThinkingTicker :text="message.reasoning || '思考中…'" />
+    </div>
     <template v-if="message.role === 'user' && editing">
       <textarea
         ref="editEl"
         v-model="draft"
         class="msg-edit"
         rows="3"
+        autocomplete="off"
         aria-label="修改消息"
         @keydown.esc.stop.prevent="cancelEdit"
         @keydown.ctrl.enter.prevent="saveEdit"
@@ -136,25 +176,30 @@ function onHtmlClick(e) {
         <button class="primary" :disabled="!draft.trim()" @click="saveEdit">保存并重发</button>
       </div>
     </template>
-    <div
-      v-else-if="message.role === 'assistant' && !message.error && html"
-      ref="bubbleEl"
-      class="bubble md"
-      v-html="html"
-      @click="onHtmlClick"
-    ></div>
+    <template v-else-if="message.role === 'assistant' && !message.error">
+      <div
+        v-if="html"
+        ref="bubbleEl"
+        class="bubble md"
+        v-html="html"
+        @click="onHtmlClick"
+      ></div>
+      <div v-else-if="message.content" class="bubble">{{ message.content }}</div>
+    </template>
     <div v-else class="bubble">{{ message.content }}</div>
     <div v-if="!editing && showFoot" class="msg-foot">
-      <div v-if="message.sources?.length" class="sources">
-        <span>参考</span>
-        <a
-          v-for="(s, i) in message.sources"
-          :key="i"
-          href="#"
-          @click.prevent="openSource(s)"
-          >[{{ i + 1 }}] {{ s.title || s.url || '未命名笔记' }}</a
-        >
-      </div>
+      <details v-if="message.sources?.length" class="sources">
+        <summary>参考 {{ message.sources.length }} 条</summary>
+        <div class="sources-list">
+          <a
+            v-for="(s, i) in message.sources"
+            :key="i"
+            href="#"
+            @click.prevent="openSource(s)"
+            >[{{ i + 1 }}] {{ s.title || s.url || '未命名笔记' }}</a
+          >
+        </div>
+      </details>
       <button
         v-if="showAppend"
         class="icon-btn msg-action"

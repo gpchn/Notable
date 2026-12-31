@@ -1,9 +1,11 @@
 // MSVC 链接器会输出“正在创建库 .dll.lib / .exp”，这是 cdylib 的正常产物，不是错误。
 #![allow(linker_messages)]
+mod ai;
 mod db;
 mod package;
 mod mcp;
 
+use ai::{AiToolResponse, ChatMessage};
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -21,9 +23,11 @@ pub struct AppState {
 
 #[derive(serde::Serialize, Clone)]
 struct AiConfig {
+    provider: String,
     base_url: String,
     model: String,
     has_key: bool,
+    key_required: bool,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -34,44 +38,11 @@ struct DataLocationInfo {
     install_dir: String,
 }
 
-#[derive(serde::Deserialize, serde::Serialize, Clone)]
-struct ChatMessage {
-    role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-}
-
-#[derive(serde::Serialize)]
-struct AiToolCall {
-    id: String,
-    name: String,
-    arguments: String,
-}
-
-#[derive(serde::Serialize)]
-struct AiToolResponse {
-    content: String,
-    tool_calls: Vec<AiToolCall>,
-}
-
 const KEY_SERVICE: &str = "notable";
-const KEY_USER: &str = "ai_api_key";
 const EXA_KEY_USER: &str = "exa_api_key";
+const DEFAULT_AI_PROVIDER: &str = "deepseek";
 const DEFAULT_AI_BASE: &str = "https://api.deepseek.com/v1";
 const DEFAULT_AI_MODEL: &str = "deepseek-chat";
-
-fn normalize_base_url(url: &str) -> String {
-    let url = url.trim().trim_end_matches('/');
-    url.strip_suffix("/chat/completions")
-        .unwrap_or(url)
-        .to_string()
-}
 
 fn ai_setting(conn: &Connection, key: &str, default: &str) -> String {
     db::get_setting(conn, key)
@@ -79,9 +50,16 @@ fn ai_setting(conn: &Connection, key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn ai_defaults(conn: &Connection) -> (String, String) {
+fn ai_defaults(conn: &Connection) -> (String, String, String) {
+    let provider = ai::normalize_provider(&ai_setting(
+        conn,
+        "ai_provider",
+        DEFAULT_AI_PROVIDER,
+    ))
+    .unwrap_or_else(|_| DEFAULT_AI_PROVIDER.to_string());
     (
-        normalize_base_url(&ai_setting(conn, "ai_base_url", DEFAULT_AI_BASE)),
+        provider,
+        ai::normalize_base_url(&ai_setting(conn, "ai_base_url", DEFAULT_AI_BASE)),
         ai_setting(conn, "ai_model", DEFAULT_AI_MODEL),
     )
 }
@@ -90,8 +68,16 @@ fn key_entry_for(user: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEY_SERVICE, user).map_err(|e| e.to_string())
 }
 
-fn key_entry() -> Result<keyring::Entry, String> {
-    key_entry_for(KEY_USER)
+fn ai_key_entry(provider: &str) -> Result<keyring::Entry, String> {
+    key_entry_for(&format!("ai_api_key_{provider}"))
+}
+
+fn ai_key(provider: &str) -> Option<String> {
+    ai_key_entry(provider)
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
 }
 
 fn exa_key_entry() -> Result<keyring::Entry, String> {
@@ -589,21 +575,28 @@ async fn web_search(state: State<'_, AppState>, query: String) -> Result<Vec<Web
 
 #[tauri::command]
 fn get_ai_config(state: State<AppState>) -> Result<AiConfig, String> {
-    let (base_url, model) = ai_defaults(&*state.db.lock().map_err(|e| e.to_string())?);
-    let has_key = key_entry()
-        .ok()
-        .and_then(|e| e.get_password().ok())
-        .is_some();
+    let (provider, base_url, model) =
+        ai_defaults(&*state.db.lock().map_err(|e| e.to_string())?);
+    let has_key = ai_key(&provider).is_some();
+    let key_required = ai::requires_key(&provider);
     Ok(AiConfig {
+        provider,
         base_url,
         model,
         has_key,
+        key_required,
     })
 }
 
 #[tauri::command]
-fn save_ai_config(state: State<AppState>, base_url: String, model: String) -> Result<(), String> {
-    let base_url = normalize_base_url(&base_url);
+fn save_ai_config(
+    state: State<AppState>,
+    provider: String,
+    base_url: String,
+    model: String,
+) -> Result<(), String> {
+    let provider = ai::normalize_provider(&provider)?;
+    let base_url = ai::normalize_base_url(&base_url);
     let model = model.trim().to_string();
     if base_url.is_empty() {
         return Err("接口地址不能为空".into());
@@ -612,13 +605,15 @@ fn save_ai_config(state: State<AppState>, base_url: String, model: String) -> Re
         return Err("模型不能为空".into());
     }
     let conn = state.db.lock().map_err(|e| e.to_string())?;
+    db::set_setting(&conn, "ai_provider", &provider).map_err(|e| e.to_string())?;
     db::set_setting(&conn, "ai_base_url", &base_url).map_err(|e| e.to_string())?;
     db::set_setting(&conn, "ai_model", &model).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn save_api_key(key: String) -> Result<(), String> {
-    let entry = key_entry()?;
+fn save_api_key(provider: String, key: String) -> Result<(), String> {
+    let provider = ai::normalize_provider(&provider)?;
+    let entry = ai_key_entry(&provider)?;
     if key.trim().is_empty() {
         let _ = entry.delete_credential();
     } else {
@@ -747,7 +742,11 @@ fn move_database_file(source: &Path, target: &Path) -> Result<(), String> {
     }
     clear_db_sidecars(target);
     if std::fs::rename(source, target).is_err() {
-        std::fs::copy(source, target).map_err(|e| format!("移动数据库失败：{e}"))?;
+        if let Err(e) = std::fs::copy(source, target) {
+            let _ = std::fs::remove_file(target);
+            clear_db_sidecars(target);
+            return Err(format!("移动数据库失败：{e}"));
+        }
         if let Err(e) = std::fs::remove_file(source) {
             let _ = std::fs::remove_file(target);
             clear_db_sidecars(target);
@@ -1008,33 +1007,183 @@ fn open_data_dir(app: tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-async fn chat_completion(
-    state: &State<'_, AppState>,
-    messages: Vec<ChatMessage>,
-    tools: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    let (base_url, model) = {
+struct AiSettings {
+    protocol: ai::Protocol,
+    base_url: String,
+    model: String,
+    key: Option<String>,
+}
+
+fn load_ai_settings(state: &State<'_, AppState>) -> Result<AiSettings, String> {
+    let (provider, base_url, model) = {
         let conn = state.db.lock().map_err(|e| e.to_string())?;
         ai_defaults(&conn)
     };
-    let key = key_entry()?
-        .get_password()
-        .map_err(|_| "未配置 AI API Key，请点左下角「设置」填写。".to_string())?;
-    let mut body = serde_json::json!({ "model": model, "messages": messages, "temperature": 0.3 });
-    if let Some(tools) = tools {
-        if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
-            body["tools"] = tools;
-            body["tool_choice"] = serde_json::json!("auto");
+    let key = ai_key(&provider);
+    if ai::requires_key(&provider) && key.is_none() {
+        return Err("未配置 AI API Key，请点左下角「设置」填写。".to_string());
+    }
+    Ok(AiSettings {
+        protocol: ai::protocol_for(&provider),
+        base_url,
+        model,
+        key,
+    })
+}
+
+fn apply_ai_auth(
+    request: reqwest::RequestBuilder,
+    protocol: ai::Protocol,
+    key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match protocol {
+        ai::Protocol::Anthropic => request
+            .header("x-api-key", key.unwrap_or_default())
+            .header("anthropic-version", "2023-06-01"),
+        ai::Protocol::Gemini => request.header("x-goog-api-key", key.unwrap_or_default()),
+        ai::Protocol::OpenAi => match key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        },
+    }
+}
+
+fn process_sse_line(
+    line: &str,
+    state: &mut ai::StreamState,
+    app: &tauri::AppHandle,
+    stream_id: &str,
+) -> Result<bool, String> {
+    let trimmed = line.trim();
+    let Some(data) = trimmed.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(false);
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(data).map_err(|e| format!("AI 流式响应解析失败：{e}"))?;
+    let delta = state.feed(&value)?;
+    if let Some(content) = delta.content {
+        let _ = app.emit(
+            "ai-stream",
+            serde_json::json!({ "id": stream_id, "delta": content }),
+        );
+    }
+    if let Some(reasoning) = delta.reasoning {
+        let _ = app.emit(
+            "ai-stream",
+            serde_json::json!({ "id": stream_id, "reasoning": reasoning }),
+        );
+    }
+    Ok(true)
+}
+
+async fn stream_chat_completion(
+    app: &tauri::AppHandle,
+    stream_id: &str,
+    settings: &AiSettings,
+    messages: &[ChatMessage],
+    tools: Option<&serde_json::Value>,
+) -> Result<AiToolResponse, String> {
+    let url = ai::stream_endpoint(settings.protocol, &settings.base_url, &settings.model);
+    let body = ai::build_stream_body(
+        settings.protocol,
+        ai::build_request_body(settings.protocol, &settings.model, messages, tools),
+    );
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let request = apply_ai_auth(
+        client.post(&url).json(&body),
+        settings.protocol,
+        settings.key.as_deref(),
+    );
+    let mut resp = request
+        .send()
+        .await
+        .map_err(|e| format!("请求失败：{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.map_err(|e| e.to_string())?;
+        return Err(format!("AI 接口错误 {status}：{text}"));
+    }
+    let is_json = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.contains("application/json"))
+        .unwrap_or(false);
+    if is_json {
+        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        return ai::parse_response(settings.protocol, &value);
+    }
+    let mut state = ai::StreamState::new(settings.protocol);
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut saw_event = false;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("请求失败：{e}"))?
+    {
+        buffer.extend_from_slice(&chunk);
+        while let Some(pos) = buffer.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line);
+            saw_event |= process_sse_line(&line, &mut state, app, stream_id)?;
         }
     }
-    let resp = reqwest::Client::builder()
+    if !buffer.is_empty() {
+        let line = String::from_utf8_lossy(&buffer);
+        saw_event |= process_sse_line(&line, &mut state, app, stream_id)?;
+    }
+    if !saw_event {
+        return Err("AI 流式响应为空".to_string());
+    }
+    Ok(state.finish())
+}
+
+async fn chat_completion(
+    app: Option<&tauri::AppHandle>,
+    stream_id: Option<&str>,
+    state: &State<'_, AppState>,
+    messages: Vec<ChatMessage>,
+    tools: Option<serde_json::Value>,
+) -> Result<AiToolResponse, String> {
+    let settings = load_ai_settings(state)?;
+    if let (Some(app), Some(stream_id)) = (
+        app.filter(|_| stream_id.map(|id| !id.is_empty()).unwrap_or(false)),
+        stream_id,
+    ) {
+        if let Ok(result) =
+            stream_chat_completion(app, stream_id, &settings, &messages, tools.as_ref()).await
+        {
+            return Ok(result);
+        }
+        // 部分兼容接口不支持流式，静默回退到普通请求。
+    }
+    let url = ai::request_endpoint(settings.protocol, &settings.base_url, &settings.model);
+    let body = ai::build_request_body(
+        settings.protocol,
+        &settings.model,
+        &messages,
+        tools.as_ref(),
+    );
+    let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(120))
         .build()
-        .map_err(|e| e.to_string())?
-        .post(format!("{base_url}/chat/completions"))
-        .bearer_auth(key)
-        .json(&body)
+        .map_err(|e| e.to_string())?;
+    let request = apply_ai_auth(
+        client.post(&url).json(&body),
+        settings.protocol,
+        settings.key.as_deref(),
+    );
+    let resp = request
         .send()
         .await
         .map_err(|e| format!("请求失败：{e}"))?;
@@ -1043,64 +1192,44 @@ async fn chat_completion(
     if !status.is_success() {
         return Err(format!("AI 接口错误 {status}：{text}"));
     }
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    ai::parse_response(settings.protocol, &value)
 }
 
 #[tauri::command]
-async fn ai_chat(state: State<'_, AppState>, messages: Vec<ChatMessage>) -> Result<String, String> {
-    let v = chat_completion(&state, messages, None).await?;
-    v["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "AI 返回格式异常".to_string())
-}
-
-fn parse_tool_response(v: &serde_json::Value) -> Result<AiToolResponse, String> {
-    let message = &v["choices"][0]["message"];
-    if !message.is_object() {
-        return Err("AI 返回格式异常".to_string());
-    }
-    let content = message["content"].as_str().unwrap_or("").to_string();
-    let mut tool_calls = Vec::new();
-    if let Some(items) = message["tool_calls"].as_array() {
-        for (i, item) in items.iter().enumerate() {
-            let name = item["function"]["name"].as_str().unwrap_or("").to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let id = item["id"]
-                .as_str()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("call_{i}"));
-            let raw_args = &item["function"]["arguments"];
-            let arguments = if let Some(s) = raw_args.as_str() {
-                s.to_string()
-            } else if raw_args.is_object() {
-                raw_args.to_string()
-            } else {
-                "{}".to_string()
-            };
-            tool_calls.push(AiToolCall {
-                id,
-                name,
-                arguments,
-            });
-        }
-    }
-    Ok(AiToolResponse {
-        content,
-        tool_calls,
-    })
+async fn ai_chat(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    messages: Vec<ChatMessage>,
+    stream_id: Option<String>,
+) -> Result<String, String> {
+    let response = chat_completion(
+        Some(&app),
+        stream_id.as_deref(),
+        &state,
+        messages,
+        None,
+    )
+    .await?;
+    Ok(response.content)
 }
 
 #[tauri::command]
 async fn ai_chat_tools(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     messages: Vec<ChatMessage>,
     tools: Option<serde_json::Value>,
+    stream_id: Option<String>,
 ) -> Result<AiToolResponse, String> {
-    let v = chat_completion(&state, messages, tools).await?;
-    parse_tool_response(&v)
+    chat_completion(
+        Some(&app),
+        stream_id.as_deref(),
+        &state,
+        messages,
+        tools,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1158,7 +1287,16 @@ fn update_note(
 ) -> Result<(), String> {
     let conn = state.db.lock().map_err(|e| e.to_string())?;
     if let Some(path) = db::note_external_path(&conn, id).map_err(|e| e.to_string())? {
-        write_file_atomic(Path::new(&path), content.as_bytes())?;
+        let path = Path::new(&path);
+        let has_bom = std::fs::read(path)
+            .map(|bytes| bytes.starts_with(&[0xEF, 0xBB, 0xBF]))
+            .unwrap_or(false);
+        let mut bytes = Vec::with_capacity(content.len() + usize::from(has_bom) * 3);
+        if has_bom {
+            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        }
+        bytes.extend_from_slice(content.as_bytes());
+        write_file_atomic(path, &bytes)?;
     }
     db::update_note(&conn, id, &title, &content).map_err(|e| e.to_string())
 }
@@ -1216,7 +1354,8 @@ fn open_external_md(state: State<AppState>, path: String) -> Result<db::Note, St
     }
     let canonical = std::fs::canonicalize(&input).map_err(|e| format!("打开文件失败：{e}"))?;
     let bytes = std::fs::read(&canonical).map_err(|e| format!("读取文件失败：{e}"))?;
-    let content = String::from_utf8_lossy(&bytes)
+    let content = String::from_utf8(bytes)
+        .map_err(|_| "只支持 UTF-8 编码的 Markdown 文件".to_string())?
         .trim_start_matches('\u{feff}')
         .to_string();
     let title = canonical
@@ -1262,7 +1401,7 @@ pub fn run() {
             let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
             let install = install_dir()?;
-            let location = read_data_location(&app_dir);
+            let mut location = read_data_location(&app_dir);
             let target_dir = if location == "install" {
                 &install
             } else {
@@ -1278,9 +1417,17 @@ pub fn run() {
                 let other_db = other_dir.join("notable.db");
                 if other_db.exists() {
                     let _ = std::fs::create_dir_all(target_dir);
-                    let _ = move_database_file(&other_db, &target_db);
+                    if move_database_file(&other_db, &target_db).is_err() {
+                        location = if location == "install" { "app" } else { "install" }.to_string();
+                        let _ = write_data_location(&app_dir, &location);
+                    }
                 }
             }
+            let target_db = if location == "install" {
+                install.join("notable.db")
+            } else {
+                app_dir.join("notable.db")
+            };
             let conn = match db::open(&target_db) {
                 Ok(conn) => conn,
                 Err(err) if location == "install" => {
@@ -1395,22 +1542,26 @@ mod tests {
     #[test]
     fn normalize_base_url_trims_slashes_and_endpoint_suffix() {
         assert_eq!(
-            normalize_base_url("  https://api.deepseek.com/v1/  "),
+            ai::normalize_base_url("  https://api.deepseek.com/v1/  "),
             "https://api.deepseek.com/v1"
         );
         assert_eq!(
-            normalize_base_url("https://api.deepseek.com/v1/chat/completions"),
+            ai::normalize_base_url("https://api.deepseek.com/v1/chat/completions"),
             "https://api.deepseek.com/v1"
         );
         assert_eq!(
-            normalize_base_url("https://api.deepseek.com/v1/chat/completions/"),
+            ai::normalize_base_url("https://api.deepseek.com/v1/chat/completions/"),
             "https://api.deepseek.com/v1"
         );
         assert_eq!(
-            normalize_base_url("https://api.deepseek.com/v1///"),
+            ai::normalize_base_url("https://api.anthropic.com/v1/messages/"),
+            "https://api.anthropic.com/v1"
+        );
+        assert_eq!(
+            ai::normalize_base_url("https://api.deepseek.com/v1///"),
             "https://api.deepseek.com/v1"
         );
-        assert_eq!(normalize_base_url(""), "");
+        assert_eq!(ai::normalize_base_url(""), "");
     }
 
     #[test]
@@ -1433,7 +1584,9 @@ mod tests {
             " https://example.com/v1/ "
         );
         db::set_setting(&conn, "ai_model", "my-model").unwrap();
-        let (base, model) = ai_defaults(&conn);
+        db::set_setting(&conn, "ai_provider", " anthropic ").unwrap();
+        let (provider, base, model) = ai_defaults(&conn);
+        assert_eq!(provider, "anthropic");
         assert_eq!(base, "https://example.com/v1");
         assert_eq!(model, "my-model");
     }
@@ -1443,11 +1596,12 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
             .unwrap();
-        let (base, model) = ai_defaults(&conn);
+        let (provider, base, model) = ai_defaults(&conn);
+        assert_eq!(provider, DEFAULT_AI_PROVIDER);
         assert_eq!(base, DEFAULT_AI_BASE);
         assert_eq!(model, DEFAULT_AI_MODEL);
         db::set_setting(&conn, "ai_model", "  ").unwrap();
-        assert_eq!(ai_defaults(&conn).1, DEFAULT_AI_MODEL);
+        assert_eq!(ai_defaults(&conn).2, DEFAULT_AI_MODEL);
     }
 
     #[test]
@@ -1607,7 +1761,7 @@ mod tests {
                 }
             }]
         });
-        let parsed = parse_tool_response(&v).unwrap();
+        let parsed = ai::parse_openai_response(&v).unwrap();
         assert_eq!(parsed.content, "hi");
         assert_eq!(parsed.tool_calls.len(), 2);
         assert_eq!(parsed.tool_calls[0].id, "c1");
@@ -1618,11 +1772,11 @@ mod tests {
         assert_eq!(parsed.tool_calls[1].arguments, "{}");
 
         let no_content = serde_json::json!({"choices":[{"message":{}}]});
-        let parsed = parse_tool_response(&no_content).unwrap();
+        let parsed = ai::parse_openai_response(&no_content).unwrap();
         assert_eq!(parsed.content, "");
         assert!(parsed.tool_calls.is_empty());
-        assert!(parse_tool_response(&serde_json::json!({"choices": []})).is_err());
-        assert!(parse_tool_response(&serde_json::json!({})).is_err());
+        assert!(ai::parse_openai_response(&serde_json::json!({"choices": []})).is_err());
+        assert!(ai::parse_openai_response(&serde_json::json!({})).is_err());
 
         let object_args = serde_json::json!({
             "choices": [{"message": {"tool_calls": [
@@ -1630,7 +1784,7 @@ mod tests {
                 {"id": "o2", "function": {"name": "list_notes", "arguments": null}}
             ]}}]
         });
-        let parsed = parse_tool_response(&object_args).unwrap();
+        let parsed = ai::parse_openai_response(&object_args).unwrap();
         assert_eq!(parsed.tool_calls[0].arguments, "{\"title\":\"x\"}");
         assert_eq!(parsed.tool_calls[1].arguments, "{}");
     }

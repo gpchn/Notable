@@ -1201,6 +1201,7 @@ onBeforeUnmount(() => {
               <Icon name="search" :size="15" class="icon" />
               <input
                 v-model="searchQ"
+                autocomplete="off"
                 @input="onSearch"
                 placeholder="搜索笔记…"
                 aria-label="搜索笔记"
@@ -1367,6 +1368,7 @@ onBeforeUnmount(() => {
                         state.renamingColumnSurface === 'sidebar'
                       "
                       class="col-rename board-col-name"
+                      autocomplete="off"
                       :value="state.renameColumnDraft"
                       @input="state.renameColumnDraft = $event.target.value"
                       @keydown.stop
@@ -1471,7 +1473,7 @@ onBeforeUnmount(() => {
           <div v-if="state.trash.length" class="search-wrap">
             <div class="input-icon">
               <Icon name="search" :size="15" class="icon" />
-              <input v-model="trashQuery" placeholder="搜索回收站…" aria-label="搜索回收站" />
+              <input v-model="trashQuery" autocomplete="off" placeholder="搜索回收站…" aria-label="搜索回收站" />
             </div>
           </div>
           <div v-if="state.trash.length" class="trash-side-list">
@@ -1525,6 +1527,7 @@ onBeforeUnmount(() => {
               <Icon name="search" :size="15" class="icon" />
               <input
                 v-model="state.graphSearch"
+                autocomplete="off"
                 placeholder="筛选笔记标题…"
                 aria-label="筛选图谱节点"
               />

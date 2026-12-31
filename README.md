@@ -35,8 +35,8 @@ Notable 是一个面向 Windows 的本地优先个人知识工作台，把 Markd
 ## Security
 
 - **数据只在本机**：`notable.db` 使用 SQLite WAL 模式，默认位于 `%APPDATA%\com.notable.app`；可在设置中切换到安装目录，切换时自动迁移数据库。应用没有账号、云同步或遥测。
-- **API Key 不进数据库**：AI 接口 Key 保存在 Windows 凭据管理器（service `notable`，user `ai_api_key`），Exa Key 同理（user `exa_api_key`）；设置页和导出包都拿不到 Key 明文。
-- **AI 请求会离开本机**：内置 AI 助手和 AI 导学会把所需上下文发送到你在设置中配置的 OpenAI 兼容接口；启用 Exa 时还会请求 `api.exa.ai`，联网搜索使用 Bing RSS 并抓取结果页面。
+- **API Key 不进数据库**：AI 接口 Key 按厂商分别保存在 Windows 凭据管理器（service `notable`，user `ai_api_key_<provider>`），Exa Key 同理（user `exa_api_key`）；设置页和导出包都拿不到 Key 明文。
+- **AI 请求会离开本机**：内置 AI 助手和 AI 导学会把所需上下文发送到你在设置中配置的接口（OpenAI 兼容、Anthropic Messages 或 Gemini 原生协议）；启用 Exa 时还会请求 `api.exa.ai`，联网搜索使用 Bing RSS 并抓取结果页面。
 - **AI 可见性边界不是加密**：笔记树的私密子树（`private`）和单笔记 `allow` / `deny` 例外只控制应用内 AI、导学和 MCP 的检索/工具/上下文，不加密文件，也不会阻止本机其他程序或 Windows 账户下的其他进程读取数据库。
 - **MCP 默认关闭**：启用后只监听 `127.0.0.1` 随机端口，要求 Bearer Token 并校验 Host/Origin；写操作必须在 Notable 窗口内逐次确认，不暴露永久删除、清空回收站、导入导出、设置与凭据。
 - **外部链接与嵌入内容**：Markdown 中的外部 `http/https` 链接通过系统浏览器打开；笔记支持原样保存和渲染用户编写的 HTML、iframe 等嵌入内容（不做清洗）。
@@ -123,9 +123,9 @@ cargo clippy --all-targets -- -D warnings
 ### AI 导学
 
 - 独立活动栏入口，左侧学习记录，右侧可拖拽分栏：左边对话，右边嵌入笔记编辑器（根笔记及子笔记）。
-- 讲解、提问、费曼复述由模型自然主导，不向用户暴露模式按钮；AI 只读学习笔记，不自动写入。
+- 讲解、提问、费曼复述由模型自然主导，不向用户暴露模式按钮；默认单点聚焦、提问可选且每次最多一个、问完即停，用户说不会时直接讲解并推进，避免一直处于答题状态；达到学习目标时 AI 会主动宣布结束并给出收尾总结，用户说“学会了/先到这里/想结束”也会立即收尾。AI 只读学习笔记，不自动写入。
 - 回答旁的「记入笔记」按钮由用户手动追加内容到当前笔记。
-- 新建学习支持主题、目标和关联笔记；默认由 AI 生成学习笔记文件名（失败回退主题）；导学始终联网搜索（Bing RSS + 正文抓取），失败时静默降级为模型知识。
+- 新建学习支持主题、目标和关联笔记；先用主题立即创建学习笔记并开始讲解，AI 自动生成文件名在后台进行（失败回退主题），不阻塞创建；导学始终联网搜索（Bing RSS + 正文抓取），失败时静默降级为模型知识。
 
 ### AI 可见性边界
 
@@ -143,7 +143,7 @@ cargo clippy --all-targets -- -D warnings
 
 设置页是右侧独立页面，再次点击活动栏齿轮返回进入设置前的视图。包含：
 
-- **AI 接口**：接口地址、模型、API Key（合并为一个分组），兼容任何 OpenAI 风格 `/chat/completions` 接口。
+- **AI 接口**：接口提供商预设、接口地址、模型、API Key（合并为一个分组）。内置 DeepSeek、OpenAI、Anthropic Claude、Google Gemini、通义千问、Kimi、智谱 GLM、豆包、硅基流动、OpenRouter、Groq、xAI、MiniMax、阶跃星辰、百度千帆、腾讯混元、讯飞星火、Ollama、LM Studio 和自定义 OpenAI 兼容接口；Claude 与 Gemini 走各自原生协议并支持工具调用与流式输出。AI 回答会逐字流式显示；支持推理输出的模型会以固定高度的单行滚动条显示最新思考过程；可用 Mermaid 代码块绘制深色主题流程图/结构图/时序图；参考来源默认折叠为“参考 N 条”，点击后可展开查看。
 - **联网搜索**：默认 Bing；可勾选启用 Exa 并填写 Exa Key，Exa 失败或为空时自动回退 Bing。
 - **编辑**：自动保存开关与等待间隔（1 / 2 / 3 / 5 / 10 秒，默认 1 秒，持久化到 localStorage）；中文输入法组合期间会推迟自动保存。
 - **导入导出**：导出数据包、导入数据包预览、导入外部 `.md`。
@@ -210,10 +210,10 @@ Notable.exe "C:\path\to\note.md"
 
 ### AI 配置
 
-1. 打开设置 → AI 接口。
-2. 填写接口地址、模型和 API Key；默认 `https://api.deepseek.com/v1` + `deepseek-chat`。
-3. 接口地址填到 `/v1` 即可；粘贴完整的 `/chat/completions` 会自动去掉；空地址或空模型不会保存。
-4. API Key 只保存在 Windows 凭据管理器，不写入 SQLite 或导出包；设置页只显示“已配置/未配置”，可随时清除。
+1. 打开设置 → AI 接口，在「接口提供商」中选择厂商预设；切换预设会自动填入对应的接口地址与推荐模型。
+2. 模型可直接输入任意模型名，切换预设会自动填入推荐模型；「自定义（OpenAI 兼容）」可接入任何 OpenAI 风格 `/chat/completions` 服务或代理。
+3. 接口地址填到 `/v1`（Gemini 为 `/v1beta`）即可；粘贴完整的 `/chat/completions` 或 `/messages` 会自动去掉；Ollama、LM Studio 和自定义服务可留空 API Key。
+4. API Key 按厂商分别保存在 Windows 凭据管理器，不写入 SQLite 或导出包；设置页只显示“已配置/未配置/无需 Key”，可随时清除当前厂商的 Key。
 5. 联网搜索默认使用 Bing RSS；在设置中启用 Exa 并保存 Exa Key 后优先使用 Exa，失败或为空自动回退 Bing。
 
 ### 已知限制

@@ -78,7 +78,7 @@ export const state = reactive({
   selectedSidebarColumnIds: [],
   selectedSidebarCardIds: [],
   trash: [],
-  aiConfig: { base_url: '', model: '', has_key: false },
+  aiConfig: { provider: 'deepseek', base_url: '', model: '', has_key: false, key_required: true },
   chatSessions: [],
   chatCurrentId: null,
   chatMessages: [],
@@ -163,6 +163,14 @@ export async function refreshTree() {
   state.flat = flat
   state.trash = trash
   setTree()
+  if (state.note && state.note.id === state.currentId) {
+    const meta = findNote(state.note.id)
+    if (meta) {
+      state.note.parent_id = meta.parent_id
+      state.note.ai_visibility = meta.ai_visibility
+      state.note.ai_visible = meta.ai_visible
+    }
+  }
   state.openTabs = state.openTabs.filter(noteExists)
   state.selectedIds = state.selectedIds.filter(noteExists)
   if (state.currentId && !noteExists(state.currentId)) {
@@ -246,7 +254,8 @@ export async function openExternalFile(path) {
   if (!note) return false
   await refreshTree()
   if (!findNote(note.id)) await refreshTree()
-  await openNote(note.id)
+  if (state.currentId === note.id) await reloadCurrentNote()
+  else await openNote(note.id)
   return true
 }
 
@@ -328,6 +337,50 @@ export async function closeTab(id) {
   }
 }
 
+export async function reloadCurrentNote() {
+  const id = state.currentId
+  if (id == null) return null
+  let note
+  try {
+    note = await api.getNote(id)
+  } catch {
+    return null
+  }
+  if (state.currentId !== id) return null
+  if (!note) {
+    state.note = null
+    state.currentId = null
+    state.backlinks = []
+    return null
+  }
+  state.note = note
+  try {
+    const backlinks = await api.backlinks(id)
+    if (state.currentId === id) state.backlinks = backlinks
+  } catch {
+    if (state.currentId === id) state.backlinks = []
+  }
+  return note
+}
+
+function hasHiddenChatSources() {
+  const hiddenIds = new Set(state.flat.filter((n) => !n.ai_visible).map((n) => n.id))
+  return state.chatMessages.some(
+    (m) =>
+      Array.isArray(m.sources) &&
+      m.sources.some((src) => src && src.id != null && hiddenIds.has(Number(src.id)))
+  )
+}
+
+async function blockHiddenChatSources() {
+  if (!hasHiddenChatSources()) return false
+  await alertDialog({
+    title: '此对话包含已隐藏笔记',
+    message: '旧对话引用了已对 AI 隐藏的笔记，历史不会再发送给模型。请新建对话继续。'
+  })
+  return true
+}
+
 export async function newNote(parentId = null) {
   if (!(await flushPending())) return null
   let id
@@ -356,11 +409,11 @@ export async function persistNote(p) {
   return content
 }
 
-export async function renameNote(id, title) {
+export async function renameNote(id, title, silent = false) {
   try {
     await api.renameNote(id, title)
   } catch (e) {
-    await alertDialog({ title: '重命名失败', message: String(e) })
+    if (!silent) await alertDialog({ title: '重命名失败', message: String(e) })
     return false
   }
   const meta = findNote(id)
@@ -683,7 +736,11 @@ async function generateChatTitle(question) {
     const answer = await api.aiChat([
       {
         role: 'system',
-        content: '你负责为 AI 对话生成简短标题。只输出标题，不要解释、不要引号、不要编号，不超过 15 个字。'
+        content:
+          '你负责给 AI 对话起一个自然、随手的小标题，像用户自己给这段对话标的简短备注。' +
+          '优先保留用户原话里最有辨识度的关键词或说法，口语一点、具体一点；' +
+          '不要写成“关于……的探讨”“……总结”“……分析”“……研究”之类的正式标题，也不要泛泛的“问题解答”“新对话”。' +
+          '只输出标题，不要解释、不要引号、不要编号，通常 4–12 个字，最多 18 个字。'
       },
       {
         role: 'user',
@@ -1219,15 +1276,18 @@ async function prepareMutation(name, args) {
       danger: false,
       message: `将向笔记《${noteTitle}》（ID ${noteId}）末尾追加：\n\n${previewText(content)}`,
       execute: async () => {
-        const base = (note.content || '').replace(/\s+$/, '')
+        if (!(await flushPending())) throw new Error('当前笔记保存失败，操作已取消')
+        const fresh = await requireVisibleNote(noteId)
+        if (!fresh) throw new Error('笔记不存在或在回收站中')
+        const base = (fresh.content || '').replace(/\s+$/, '')
         const next = base ? `${base}\n\n${content}\n` : `${content}\n`
-        const saved = await persistNote({ id: noteId, title: note.title, content: next })
+        const saved = await persistNote({ id: noteId, title: fresh.title, content: next })
         if (state.note?.id === noteId) {
-          state.note.title = note.title
+          state.note.title = fresh.title
           state.note.content = saved
         }
         await refreshTree()
-        return { ok: true, note_id: noteId, title: noteTitle }
+        return { ok: true, note_id: noteId, title: fresh.title || '未命名笔记' }
       }
     }
   }
@@ -1257,13 +1317,22 @@ async function prepareMutation(name, args) {
       danger: true,
       message: `将覆盖笔记《${noteTitle}》（ID ${noteId}）${titleChanged ? `，并改名为《${newTitle || '未命名笔记'}》` : ''}：\n\n${previewText(newContent) || '（空内容）'}`,
       execute: async () => {
-        const saved = await persistNote({ id: noteId, title: newTitle, content: newContent })
+        if (!(await flushPending())) throw new Error('当前笔记保存失败，操作已取消')
+        const fresh = await requireVisibleNote(noteId)
+        if (!fresh) throw new Error('笔记不存在或在回收站中')
+        const finalTitle = hasTitle ? newTitle : fresh.title
+        const finalContent = hasContent ? newContent : fresh.content
+        const saved = await persistNote({
+          id: noteId,
+          title: finalTitle,
+          content: finalContent
+        })
         if (state.note?.id === noteId) {
-          state.note.title = newTitle
+          state.note.title = finalTitle
           state.note.content = saved
         }
         await refreshTree()
-        return { ok: true, note_id: noteId, title: newTitle || '未命名笔记' }
+        return { ok: true, note_id: noteId, title: finalTitle || '未命名笔记' }
       }
     }
   }
@@ -1509,6 +1578,7 @@ export async function editChatMessage(messageId, rawContent) {
   if (!content || state.chatLoading || state.chatCurrentId == null) return false
   const index = state.chatMessages.findIndex((m) => m.id === messageId)
   if (index < 0 || state.chatMessages[index].role !== 'user') return false
+  if (await blockHiddenChatSources()) return false
   const sid = state.chatCurrentId
   try {
     await api.truncateChatMessages(sid, messageId)
@@ -1521,24 +1591,38 @@ export async function editChatMessage(messageId, rawContent) {
   return await sendChatMessage(content)
 }
 
+let streamSeq = 0
+
+function pushStreamMessage(target) {
+  target.push({
+    id: `stream-${Date.now()}-${++streamSeq}`,
+    role: 'assistant',
+    content: '',
+    reasoning: '',
+    sources: [],
+    streaming: true
+  })
+  return target[target.length - 1]
+}
+
+function removeStreamMessage(target, id) {
+  const index = target.findIndex((m) => m.id === id)
+  if (index >= 0) target.splice(index, 1)
+}
+
+function finalizeStreamMessage(target, streamMsg, message) {
+  const index = streamMsg ? target.findIndex((m) => m.id === streamMsg.id) : -1
+  if (index >= 0) {
+    Object.assign(target[index], { reasoning: '' }, message, { streaming: false })
+  } else {
+    target.push(message)
+  }
+}
+
 export async function sendChatMessage(rawQuestion) {
   const question = (rawQuestion || '').trim()
   if (!question || state.chatLoading) return false
-  const hiddenIds = new Set(
-    state.flat.filter((n) => !n.ai_visible).map((n) => n.id)
-  )
-  const hasHiddenSource = state.chatMessages.some(
-    (m) =>
-      Array.isArray(m.sources) &&
-      m.sources.some((src) => src && src.id != null && hiddenIds.has(Number(src.id)))
-  )
-  if (hasHiddenSource) {
-    await alertDialog({
-      title: '此对话包含已隐藏笔记',
-      message: '旧对话引用了已对 AI 隐藏的笔记，历史不会再发送给模型。请新建对话继续。'
-    })
-    return false
-  }
+  if (await blockHiddenChatSources()) return false
   state.chatLoading = true
   let sid = state.chatCurrentId
   try {
@@ -1600,14 +1684,41 @@ export async function sendChatMessage(rawQuestion) {
     let nudged = false
     let answer = ''
     let degraded = false
+    let streamMsg = null
     const maxRounds = 6
     for (let round = 0; round < maxRounds; round++) {
+      const roundStream = pushStreamMessage(state.chatMessages)
       let res
       try {
-        res = await api.aiChatTools(working, ASSISTANT_TOOLS)
+        res = await api.aiChatTools(
+          working,
+          ASSISTANT_TOOLS,
+          (delta) => {
+            roundStream.content += delta
+          },
+          (delta) => {
+            roundStream.reasoning += delta
+          }
+        )
       } catch (err) {
+        removeStreamMessage(state.chatMessages, roundStream.id)
         if (round === 0) {
-          answer = await api.aiChat(baseMessages)
+          const fallback = pushStreamMessage(state.chatMessages)
+          try {
+            answer = await api.aiChat(
+              baseMessages,
+              (delta) => {
+                fallback.content += delta
+              },
+              (delta) => {
+                fallback.reasoning += delta
+              }
+            )
+          } catch (fallbackErr) {
+            removeStreamMessage(state.chatMessages, fallback.id)
+            throw fallbackErr
+          }
+          streamMsg = fallback
           degraded = true
           break
         }
@@ -1621,6 +1732,7 @@ export async function sendChatMessage(rawQuestion) {
           !toolState.saveAttempted &&
           !nudged
         ) {
+          removeStreamMessage(state.chatMessages, roundStream.id)
           if (res?.content) working.push({ role: 'assistant', content: res.content })
           let nudge =
             '请将你上面的内容写入应用内笔记：新建笔记用 create_note，若用户指定了已有笔记则用 append_note 或 overwrite_note。写入前会由用户确认；写入成功后简要说明保存到哪篇笔记，不要只在对话里输出全文。'
@@ -1633,14 +1745,17 @@ export async function sendChatMessage(rawQuestion) {
           nudged = true
           continue
         }
-        answer = res?.content || ''
+        answer = res?.content || roundStream.content || ''
+        streamMsg = roundStream
         break
       }
+      removeStreamMessage(state.chatMessages, roundStream.id)
       const assistantMsg = {
         role: 'assistant',
         tool_calls: calls.map((c) => ({
           id: c.id,
           type: 'function',
+          ...(c.thought_signature ? { thought_signature: c.thought_signature } : {}),
           function: { name: c.name, arguments: c.arguments || '{}' }
         }))
       }
@@ -1652,10 +1767,23 @@ export async function sendChatMessage(rawQuestion) {
       }
     }
     if (!answer && !degraded) {
+      const finalMsg = pushStreamMessage(state.chatMessages)
       try {
-        const finalRes = await api.aiChatTools(working, [])
-        answer = finalRes?.content || ''
-      } catch {}
+        const finalRes = await api.aiChatTools(
+          working,
+          [],
+          (delta) => {
+            finalMsg.content += delta
+          },
+          (delta) => {
+            finalMsg.reasoning += delta
+          }
+        )
+        answer = finalRes?.content || finalMsg.content || ''
+        streamMsg = finalMsg
+      } catch {
+        removeStreamMessage(state.chatMessages, finalMsg.id)
+      }
     }
     if (degraded) {
       answer += '\n\n（当前 AI 接口不支持工具调用，本次已降级为普通回答。）'
@@ -1663,12 +1791,18 @@ export async function sendChatMessage(rawQuestion) {
     if (!answer) answer = '操作已完成。'
     const assistantId = await api.addChatMessage(sid, 'assistant', answer, sources)
     if (sid === state.chatCurrentId) {
-      state.chatMessages.push({ id: assistantId, role: 'assistant', content: answer, sources })
+      finalizeStreamMessage(state.chatMessages, streamMsg, {
+        id: assistantId,
+        role: 'assistant',
+        content: answer,
+        sources
+      })
     }
     await refreshChatSessions()
     return true
   } catch (e) {
     if (sid === state.chatCurrentId) {
+      state.chatMessages = state.chatMessages.filter((m) => !m.streaming)
       state.chatMessages.push({
         id: `err-${Date.now()}`,
         role: 'assistant',
@@ -1695,6 +1829,7 @@ export async function refreshStudySessions() {
     state.studyCurrentId = null
     state.studySession = null
     state.studyMessages = []
+    state.studyHiddenNotice = ''
   }
   const current = state.studySessions.find((s) => s.id === state.studyCurrentId)
   if (current) state.studySession = current
@@ -1774,6 +1909,7 @@ export async function selectStudySession(id) {
   state.studyCurrentId = id
   state.studySession = state.studySessions.find((s) => s.id === id) || session
   state.studyMessages = msgs
+  state.studyHiddenNotice = ''
   await openStudyNote(session.root_note_id)
   return true
 }
@@ -1783,7 +1919,10 @@ async function generateStudyNoteTitle(topic, goal) {
     const answer = await api.aiChat([
       {
         role: 'system',
-        content: '你负责为学习笔记生成简洁文件名。只输出文件名，不要解释、不要引号、不要编号。'
+        content:
+          '你负责为学习笔记起一个自然、简短的名称（文件名），像用户给自己的笔记随手取的标题。' +
+          '优先用具体主题、问题或关键词，口语一点；不要套“XX学习笔记”“XX教程”“XX指南”“XX研究报告”这类空泛正式的模板名，除非主题本身就需要。' +
+          '只输出笔记名，不要解释、不要引号、不要编号，最多 20 个字。'
       },
       {
         role: 'user',
@@ -1801,11 +1940,12 @@ export async function createStudySession({ title, goal = '', rootNoteId = null }
   const trimmedGoal = (goal || '').trim()
   if (!trimmed) return null
   if (!(await flushPending())) return null
+  const fallbackTitle = cleanNoteTitle(trimmed, '学习笔记')
+  const needsNoteTitle = rootNoteId == null
   let rootId = rootNoteId
   if (rootId == null) {
-    const noteTitle = await generateStudyNoteTitle(trimmed, trimmedGoal)
     try {
-      rootId = await api.createNote(null, noteTitle, '')
+      rootId = await api.createNote(null, fallbackTitle, '')
     } catch (e) {
       await alertDialog({ title: '新建学习笔记失败', message: String(e) })
       return null
@@ -1816,12 +1956,30 @@ export async function createStudySession({ title, goal = '', rootNoteId = null }
     id = await api.createStudySession(trimmed, trimmedGoal, rootId, true)
   } catch (e) {
     await alertDialog({ title: '新建学习失败', message: String(e) })
+    if (needsNoteTitle) {
+      try {
+        await api.deleteNote(rootId)
+        await refreshTree()
+      } catch {}
+    }
     return null
   }
   await refreshTree()
   await refreshStudySessions()
   await selectStudySession(id)
   startStudy().catch(() => {})
+  if (needsNoteTitle) {
+    const targetRoot = rootId
+    generateStudyNoteTitle(trimmed, trimmedGoal)
+      .then(async (aiTitle) => {
+        if (!aiTitle || aiTitle === fallbackTitle) return
+        const meta = state.flat.find((n) => n.id === targetRoot)
+        if (!meta || meta.title !== fallbackTitle) return
+        if (state.note?.id === targetRoot && state.note.title !== fallbackTitle) return
+        await renameNote(targetRoot, aiTitle, true)
+      })
+      .catch(() => {})
+  }
   return id
 }
 
@@ -1853,6 +2011,7 @@ export async function deleteStudySession(id) {
     state.studyCurrentId = null
     state.studySession = null
     state.studyMessages = []
+    state.studyHiddenNotice = ''
     const next = state.studySessions[0]
     if (next) await selectStudySession(next.id)
   }
@@ -1874,6 +2033,10 @@ export async function repairStudyNote(sessionId) {
     await api.setStudyRootNote(sessionId, noteId)
   } catch (e) {
     await alertDialog({ title: '关联笔记失败', message: String(e) })
+    try {
+      await api.deleteNote(noteId)
+      await refreshTree()
+    } catch {}
     return false
   }
   await refreshTree()
@@ -1918,17 +2081,22 @@ function buildStudyRequest({ session, notesContext, webResults, history, userCon
 
 async function studyAiReply({ session, sid, history, userContent, searchQuery }) {
   let notesContext = ''
+  let rootHidden = false
   try {
     const ctx = await api.studyNotesContext(session.root_note_id)
     if (ctx?.root_hidden) {
-      state.studyHiddenNotice = ''
-      throw new Error('学习根笔记已对 AI 隐藏')
+      rootHidden = true
+      if (state.studyCurrentId === sid) state.studyHiddenNotice = ''
+    } else {
+      notesContext = ctx?.content || ''
+      if (state.studyCurrentId === sid) {
+        state.studyHiddenNotice = ctx?.hidden_excluded
+          ? `已排除 ${ctx.hidden_excluded} 篇对 AI 隐藏的笔记`
+          : ''
+      }
     }
-    notesContext = ctx?.content || ''
-    state.studyHiddenNotice = ctx?.hidden_excluded
-      ? `已排除 ${ctx.hidden_excluded} 篇对 AI 隐藏的笔记`
-      : ''
   } catch {}
+  if (rootHidden) throw new Error('学习根笔记已对 AI 隐藏')
   // 导学始终联网搜索，不受旧会话 web_search 标记影响；搜索失败时静默降级。
   let webResults = []
   try {
@@ -1941,13 +2109,28 @@ async function studyAiReply({ session, sid, history, userContent, searchQuery })
     history,
     userContent
   })
-  const answer = await api.aiChat(messages)
+  const streamMsg = state.studyCurrentId === sid ? pushStreamMessage(state.studyMessages) : null
+  let answer
+  try {
+    answer = await api.aiChat(
+      messages,
+      (delta) => {
+        if (streamMsg) streamMsg.content += delta
+      },
+      (delta) => {
+        if (streamMsg) streamMsg.reasoning += delta
+      }
+    )
+  } catch (e) {
+    if (streamMsg) removeStreamMessage(state.studyMessages, streamMsg.id)
+    throw e
+  }
   const sources = (webResults || [])
     .slice(0, 4)
     .filter((r) => r.url)
     .map((r) => ({ title: r.title || r.url, url: r.url }))
   const assistantId = await api.addStudyMessage(sid, 'assistant', answer, sources)
-  return { assistantId, answer, sources }
+  return { assistantId, answer, sources, streamMsg }
 }
 
 export async function startStudy() {
@@ -1965,8 +2148,8 @@ export async function startStudy() {
   try {
     const userContent = `请开始本次学习。主题：${session.title}。${
       session.goal ? `我的目标：${session.goal}。` : ''
-    }请先用简洁的框架和第一个核心概念开始讲解，不要一次讲太多。`
-    const { assistantId, answer, sources } = await studyAiReply({
+    }请先用 2–3 句给出本次学习路线图，再直接讲清第一个核心概念并配一个直觉解释或例子，最后可选一个低压力确认问题；不要一次讲太多，也不要求我立刻回答。`
+    const { assistantId, answer, sources, streamMsg } = await studyAiReply({
       session,
       sid,
       history: [],
@@ -1974,12 +2157,18 @@ export async function startStudy() {
       searchQuery: `${session.title} ${session.goal || ''}`.trim()
     })
     if (state.studyCurrentId === sid) {
-      state.studyMessages.push({ id: assistantId, role: 'assistant', content: answer, sources })
+      finalizeStreamMessage(state.studyMessages, streamMsg, {
+        id: assistantId,
+        role: 'assistant',
+        content: answer,
+        sources
+      })
     }
     await refreshStudySessions()
     return true
   } catch (e) {
     if (state.studyCurrentId === sid) {
+      state.studyMessages = state.studyMessages.filter((m) => !m.streaming)
       state.studyMessages.push({
         id: `err-${Date.now()}`,
         role: 'assistant',
@@ -2049,7 +2238,7 @@ export async function sendStudyMessage(rawText) {
       state.studyMessages.push({ id: userId, role: 'user', content, sources: [] })
     }
     const searchQuery = `${session.title} ${content}`.trim()
-    const { assistantId, answer, sources } = await studyAiReply({
+    const { assistantId, answer, sources, streamMsg } = await studyAiReply({
       session,
       sid,
       history,
@@ -2057,12 +2246,18 @@ export async function sendStudyMessage(rawText) {
       searchQuery
     })
     if (state.studyCurrentId === sid) {
-      state.studyMessages.push({ id: assistantId, role: 'assistant', content: answer, sources })
+      finalizeStreamMessage(state.studyMessages, streamMsg, {
+        id: assistantId,
+        role: 'assistant',
+        content: answer,
+        sources
+      })
     }
     await refreshStudySessions()
     return true
   } catch (e) {
     if (state.studyCurrentId === sid) {
+      state.studyMessages = state.studyMessages.filter((m) => !m.streaming)
       state.studyMessages.push({
         id: `err-${Date.now()}`,
         role: 'assistant',

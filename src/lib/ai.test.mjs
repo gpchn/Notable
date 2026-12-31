@@ -38,6 +38,20 @@ test('ai: prompt keeps citation and grounding rules', () => {
   assert.ok(STUDY_SYSTEM_PROMPT.includes('不能修改用户笔记'))
 })
 
+test('ai: study prompt enforces a calm socratic teaching cadence', () => {
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('提问是可选工具'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('每次最多 1 个问题'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('不能连续两轮只提问'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('不自问自答'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('最多围绕用户回答追问 1 次'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('不再追问这道题'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('阶段小结'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('直接讲/别问我/我先想想'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('主动判断学习是否结束'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('本次学习可以结束了'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('学会了/先到这里/想结束'))
+})
+
 test('ai: cleanNoteTitle sanitizes model output and falls back', () => {
   assert.equal(cleanNoteTitle('"Rust 所有权学习笔记"\n说明', '主题'), 'Rust 所有权学习笔记')
   assert.equal(cleanNoteTitle('文件名：借用检查？', '主题'), '借用检查')

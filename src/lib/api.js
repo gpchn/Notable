@@ -1,4 +1,32 @@
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+
+let aiStreamSeq = 0
+
+const canStream = () =>
+  typeof window !== 'undefined' &&
+  typeof window.__TAURI_INTERNALS__?.transformCallback === 'function'
+
+async function invokeStreaming(cmd, payload, onDelta, onReasoning) {
+  if ((!onDelta && !onReasoning) || !canStream()) return invoke(cmd, payload)
+  const streamId = `ai-${Date.now()}-${++aiStreamSeq}`
+  let unlisten = null
+  try {
+    unlisten = await listen('ai-stream', (event) => {
+      const data = event?.payload
+      if (data?.id !== streamId) return
+      if (data.delta) onDelta?.(data.delta)
+      if (data.reasoning) onReasoning?.(data.reasoning)
+    })
+  } catch {
+    return invoke(cmd, payload)
+  }
+  try {
+    return await invoke(cmd, { ...payload, streamId })
+  } finally {
+    unlisten?.()
+  }
+}
 
 export const listTree = () => invoke('list_tree')
 export const listTreeForAi = () => invoke('list_tree_for_ai')
@@ -38,8 +66,9 @@ export const moveCard = (cardId, columnId, beforeCardId = null) =>
   invoke('move_card', { cardId, columnId, beforeCardId })
 export const deleteCard = (id) => invoke('delete_card', { id })
 export const getAiConfig = () => invoke('get_ai_config')
-export const saveAiConfig = (baseUrl, model) => invoke('save_ai_config', { baseUrl, model })
-export const saveApiKey = (key) => invoke('save_api_key', { key })
+export const saveAiConfig = (provider, baseUrl, model) =>
+  invoke('save_ai_config', { provider, baseUrl, model })
+export const saveApiKey = (provider, key) => invoke('save_api_key', { provider, key })
 export const getSearchConfig = () => invoke('get_search_config')
 export const saveSearchConfig = (exaEnabled) => invoke('save_search_config', { exaEnabled })
 export const saveExaApiKey = (key) => invoke('save_exa_api_key', { key })
@@ -52,8 +81,10 @@ export const previewImportPackage = (source) => invoke('preview_import_package',
 export const applyImportPackage = (source, resolutions = {}) =>
   invoke('apply_import_package', { source, resolutions })
 export const importMarkdown = (paths) => invoke('import_markdown', { paths })
-export const aiChat = (messages) => invoke('ai_chat', { messages })
-export const aiChatTools = (messages, tools = []) => invoke('ai_chat_tools', { messages, tools })
+export const aiChat = (messages, onDelta, onReasoning) =>
+  invokeStreaming('ai_chat', { messages }, onDelta, onReasoning)
+export const aiChatTools = (messages, tools = [], onDelta, onReasoning) =>
+  invokeStreaming('ai_chat_tools', { messages, tools }, onDelta, onReasoning)
 export const openExternal = (url) => invoke('open_external', { url })
 export const openDataDir = () => invoke('open_data_dir')
 export const takeCliOpenFile = () => invoke('take_cli_open_file')

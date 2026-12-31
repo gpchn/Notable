@@ -75,6 +75,7 @@ struct NotableMeta {
     uid: Option<String>,
     title: Option<String>,
     parent_uid: Option<String>,
+    parent_present: bool,
     board_only: Option<bool>,
     ai_visibility: Option<String>,
     board_uid: Option<String>,
@@ -278,6 +279,7 @@ fn parse_frontmatter_meta(s: &str) -> (NotableMeta, String) {
             }
             "notable_parent" => {
                 found_notable = true;
+                meta.parent_present = true;
                 meta.parent_uid = parse_yaml_scalar(raw);
             }
             "notable_kind" => {
@@ -416,56 +418,53 @@ fn transform_links_to_wikilinks(
 ) -> String {
     let skip_until = frontmatter_span(content).map(|s| s.close_end).unwrap_or(0);
     let parser = Parser::new_ext(content, markdown_options());
-    let mut active: Vec<Option<(String, usize)>> = Vec::new();
+    let mut active: Vec<(String, usize, bool)> = Vec::new();
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     for (event, range) in parser.into_offset_iter() {
         match event {
             Event::Start(Tag::Link { dest_url, .. }) => {
-                active.push(Some((dest_url.to_string(), range.start)));
+                active.push((dest_url.to_string(), range.start, false));
             }
-            Event::End(TagEnd::Link) => {
-                if let Some(Some((dest, start))) = active.pop() {
-                    if start < skip_until {
-                        continue;
-                    }
-                    let Some(id_str) = dest.trim().strip_prefix("note:") else {
-                        continue;
-                    };
-                    let Ok(target_id) = id_str.parse::<i64>() else {
-                        continue;
-                    };
-                    let end = range.end.max(start);
-                    if start >= content.len() || end > content.len() || start >= end {
-                        continue;
-                    }
-                    let Some(target_path) = id_to_path.get(&target_id) else {
-                        if excluded_ids
-                            .map(|ids| ids.contains(&target_id))
-                            .unwrap_or(false)
-                        {
-                            replacements.push((start, end, "[已隐藏笔记]".to_string()));
-                        }
-                        continue;
-                    };
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                active.push((dest_url.to_string(), range.start, true));
+            }
+            Event::End(TagEnd::Link) | Event::End(TagEnd::Image) => {
+                let Some((dest, start, is_image)) = active.pop() else {
+                    continue;
+                };
+                if start < skip_until {
+                    continue;
+                }
+                let Some(id_str) = dest.trim().strip_prefix("note:") else {
+                    continue;
+                };
+                let Ok(target_id) = id_str.parse::<i64>() else {
+                    continue;
+                };
+                let end = range.end.max(start);
+                if start >= content.len() || end > content.len() || start >= end {
+                    continue;
+                }
+                let source = &content[start..end];
+                let inner = source
+                    .strip_prefix(if is_image { "![" } else { "[" })
+                    .and_then(|rest| rest.find("](").map(|p| rest[..p].trim().to_string()))
+                    .filter(|s| !s.is_empty());
+                if let Some(target_path) = id_to_path.get(&target_id) {
                     let Some(target_uid) = id_to_uid.get(&target_id) else {
+                        let plain = inner.unwrap_or_else(|| {
+                            if is_image { "[图片]" } else { "[链接]" }.to_string()
+                        });
+                        replacements.push((start, end, plain));
                         continue;
                     };
-                    let source = &content[start..end];
-                    let inner = source
-                        .strip_prefix('[')
-                        .and_then(|rest| rest.find("](").map(|p| rest[..p].trim().to_string()))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            id_to_title
-                                .get(&target_id)
-                                .cloned()
-                                .unwrap_or_else(|| "未命名笔记".to_string())
-                        });
-                    let path_no_ext = target_path
-                        .trim_start_matches('/')
-                        .strip_suffix(".md")
-                        .unwrap_or(target_path)
-                        .to_string();
+                    let inner = inner.unwrap_or_else(|| {
+                        id_to_title
+                            .get(&target_id)
+                            .cloned()
+                            .unwrap_or_else(|| "未命名笔记".to_string())
+                    });
+                    let path_no_ext = normalize_path(target_path);
                     let replacement = format!(
                         "[[{}|{}]]",
                         escape_wikilink_part(&path_no_ext),
@@ -477,6 +476,16 @@ fn transform_links_to_wikilinks(
                         text: inner,
                     });
                     replacements.push((start, end, replacement));
+                } else if excluded_ids
+                    .map(|ids| ids.contains(&target_id))
+                    .unwrap_or(false)
+                {
+                    replacements.push((start, end, "[已隐藏笔记]".to_string()));
+                } else {
+                    let plain = inner.unwrap_or_else(|| {
+                        if is_image { "[图片]" } else { "[链接]" }.to_string()
+                    });
+                    replacements.push((start, end, plain));
                 }
             }
             _ => {}
@@ -696,7 +705,11 @@ fn scan_package_files(dir: &Path) -> Result<Vec<ScannedFile>, String> {
 }
 
 fn normalize_path(path: &str) -> String {
-    path.trim_start_matches('/').trim_end_matches(".md").to_string()
+    let path = path.trim_start_matches('/');
+    path.strip_suffix(".markdown")
+        .or_else(|| path.strip_suffix(".md"))
+        .unwrap_or(path)
+        .to_string()
 }
 
 type BoardColumnsSnap = Vec<(String, String, i64)>;
@@ -891,8 +904,13 @@ fn analyze_package(conn: &Connection, dir: &Path) -> Result<Analysis, String> {
                 let (file_changed, metadata_changed) = match file {
                     Some(f) => {
                         let changed = f.hash != mnote.export_hash;
+                        let file_parent_uid = if f.meta.parent_present {
+                            f.meta.parent_uid.clone()
+                        } else {
+                            mnote.parent_uid.clone()
+                        };
                         let meta_changed = f.meta.title.as_deref().unwrap_or(&mnote.title) != mnote.title
-                            || f.meta.parent_uid != mnote.parent_uid
+                            || file_parent_uid != mnote.parent_uid
                             || f.meta
                                 .ai_visibility
                                 .clone()
@@ -1325,13 +1343,20 @@ pub fn export_bundle(
         }
     }
     // 兜底：仍未被路径覆盖的看板专属笔记放在 看板/未归档。
+    let mut fallback_used = HashSet::new();
+    let fallback_rel = "看板/未归档";
+    let fallback_dir = destination.join(fallback_rel);
     for note in notes_by_id.values() {
-        rel_path_by_id.entry(note.id).or_insert_with(|| {
-            let fallback_rel = "看板/未归档";
-            let dir = destination.join(fallback_rel);
-            let base = unique_export_base(&dir, &note.title, "未命名笔记", &mut HashSet::new());
-            format!("{fallback_rel}/{base}.md")
-        });
+        if rel_path_by_id.contains_key(&note.id) {
+            continue;
+        }
+        let base = unique_export_base(
+            &fallback_dir,
+            &note.title,
+            "未命名笔记",
+            &mut fallback_used,
+        );
+        rel_path_by_id.insert(note.id, format!("{fallback_rel}/{base}.md"));
     }
 
     let id_to_path: HashMap<i64, String> = rel_path_by_id.clone();
@@ -1378,6 +1403,7 @@ pub fn export_bundle(
             uid: Some(note.uid.clone()),
             title: Some(note.title.clone()),
             parent_uid: parent_uid.clone(),
+            parent_present: true,
             board_only: Some(note.board_only),
             ai_visibility: Some(note.ai_visibility.clone()),
             board_uid,
@@ -1502,7 +1528,29 @@ pub fn apply_import(
         }
         let mut uid = mnote.uid.clone();
         if all_uids.contains(&uid) {
-            uid = db::new_uid(&tx).map_err(|e| e.to_string())?;
+            // 回收站里的旧笔记占用了这个 UID：给它换新 UID，把原 UID 留给当前活跃笔记。
+            let trashed_ids: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL AND uid=?1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![uid], |r| r.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?
+            };
+            for trashed_id in trashed_ids {
+                let fresh = db::new_uid(&tx).map_err(|e| e.to_string())?;
+                tx.execute(
+                    "UPDATE notes SET uid=?1 WHERE id=?2",
+                    params![fresh, trashed_id],
+                )
+                .map_err(|e| e.to_string())?;
+                all_uids.insert(fresh);
+            }
+            if all_uids.contains(&mnote.uid) {
+                uid = db::new_uid(&tx).map_err(|e| e.to_string())?;
+            }
         }
         all_uids.insert(uid.clone());
         tx.execute(
@@ -1608,11 +1656,11 @@ pub fn apply_import(
                 .title
                 .clone()
                 .unwrap_or_else(|| mnote.title.clone());
-            target_parent_uid = file
-                .meta
-                .parent_uid
-                .clone()
-                .or_else(|| mnote.parent_uid.clone());
+            target_parent_uid = if file.meta.parent_present {
+                file.meta.parent_uid.clone()
+            } else {
+                mnote.parent_uid.clone()
+            };
             target_visibility = file.meta.ai_visibility.clone().unwrap_or_else(|| {
                 db::normalize_ai_visibility(&mnote.ai_visibility).to_string()
             });
@@ -2142,6 +2190,42 @@ mod tests {
         assert!(preview.warnings.is_empty(), "warnings={:?}", preview.warnings);
         assert_eq!(preview.summary.unchanged, preview.notes.len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transform_replaces_unresolved_and_image_note_links_without_leaks() {
+        let mut id_to_path = HashMap::new();
+        id_to_path.insert(2, "笔记树/图片.md".to_string());
+        let mut id_to_uid = HashMap::new();
+        id_to_uid.insert(2, "uid-2".to_string());
+        let mut id_to_title = HashMap::new();
+        id_to_title.insert(2, "图片".to_string());
+        let mut excluded = HashSet::new();
+        excluded.insert(3);
+        let mut links = Vec::new();
+        let out = transform_links_to_wikilinks(
+            "![图](note:2) [失效](note:99) [秘密](note:3)",
+            &id_to_path,
+            &id_to_uid,
+            &id_to_title,
+            Some(&excluded),
+            &mut links,
+        );
+        assert!(out.contains("[[笔记树/图片|图]]"));
+        assert!(out.contains("失效"));
+        assert!(!out.contains("失效]("));
+        assert!(out.contains("[已隐藏笔记]"));
+        assert!(!out.contains("note:"));
+        assert_eq!(links.len(), 1);
+
+        let (meta, _) = parse_frontmatter_meta("---\nnotable_id: u1\n---\n正文\n");
+        assert!(!meta.parent_present);
+        let (meta, _) =
+            parse_frontmatter_meta("---\nnotable_id: u1\nnotable_parent: null\n---\n正文\n");
+        assert!(meta.parent_present);
+        assert!(meta.parent_uid.is_none());
+        assert_eq!(normalize_path("a/b.markdown"), "a/b");
+        assert_eq!(normalize_path("/a/b.md"), "a/b");
     }
 
 }

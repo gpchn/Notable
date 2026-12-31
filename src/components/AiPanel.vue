@@ -9,6 +9,7 @@ import {
 } from '../store.js'
 import Icon from './Icon.vue'
 import ChatBubble from './ChatBubble.vue'
+import ThinkingTicker from './ThinkingTicker.vue'
 import ToolConfirmCard from './ToolConfirmCard.vue'
 
 const q = ref('')
@@ -40,7 +41,15 @@ const scrollBottom = () =>
     if (msgsEl.value) msgsEl.value.scrollTop = msgsEl.value.scrollHeight
   })
 
-watch(() => [state.chatMessages.length, state.chatLoading, state.chatCurrentId], scrollBottom)
+watch(
+  () => [
+    state.chatMessages.length,
+    state.chatLoading,
+    state.chatCurrentId,
+    state.chatMessages.at(-1)?.content
+  ],
+  scrollBottom
+)
 
 function onAskEnter(e) {
   if (e.isComposing || e.keyCode === 229) return
@@ -79,13 +88,20 @@ function send() {
           @recall="onRecallMessage"
         />
       </template>
-      <div v-if="state.chatLoading" class="msg assistant">
-        <div class="bubble">思考中…</div>
+      <div
+        v-if="state.chatLoading && !state.chatMessages.some((m) => m.streaming)"
+        class="msg assistant"
+      >
+        <div class="thinking-row">
+          <Icon name="sparkles" :size="12" class="thinking-icon" />
+          <ThinkingTicker text="思考中…" />
+        </div>
       </div>
     </div>
     <div class="ai-input">
       <input
         v-model="q"
+        autocomplete="off"
         placeholder="基于你的笔记提问…"
         aria-label="向 AI 提问"
         @keydown.enter="onAskEnter"

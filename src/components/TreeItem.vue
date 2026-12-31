@@ -116,6 +116,7 @@ const cancelRename = () => {
         v-if="state.renamingId === node.id"
         ref="inputEl"
         class="tree-rename"
+        autocomplete="off"
         :value="state.renameDraft"
         @input="state.renameDraft = $event.target.value"
         @keydown.stop

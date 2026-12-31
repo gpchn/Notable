@@ -392,7 +392,11 @@ onMounted(() => {
       'inline-code'
     ],
     cache: { enable: false },
-    preview: { markdown: { sanitize: false } },
+    preview: {
+      theme: { current: 'dark' },
+      hljs: { style: 'atom-one-dark' },
+      markdown: { sanitize: false }
+    },
     link: {
       isOpen: false,
       click: (marker) => {
@@ -485,6 +489,7 @@ onBeforeUnmount(() => {
       <input
         class="title-input"
         v-model="state.note.title"
+        autocomplete="off"
         @input="markDirty"
         placeholder="未命名笔记"
         aria-label="笔记标题"

@@ -323,7 +323,10 @@ fn prepare(conn: &Connection) -> rusqlite::Result<()> {
         "DELETE FROM cards WHERE note_id NOT IN (SELECT id FROM notes)",
         [],
     )?;
-    conn.execute("DELETE FROM links WHERE to_id NOT IN (SELECT id FROM notes)", [])?;
+    conn.execute(
+        "DELETE FROM links WHERE from_id NOT IN (SELECT id FROM notes) OR to_id NOT IN (SELECT id FROM notes)",
+        [],
+    )?;
     promote_orphan_board_notes(conn)?;
     ensure_defaults(conn)?;
     Ok(())
@@ -427,7 +430,10 @@ pub fn redact_hidden_links_with_set(content: &str, hidden: &HashSet<i64>) -> Str
         let after = &rest[pos + 7..];
         let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
         let target = digits.parse::<i64>().ok();
-        let target_end = pos + 7 + digits.len();
+        let mut target_end = pos + 7 + digits.len();
+        if rest[target_end..].starts_with(')') {
+            target_end += 1;
+        }
         if let Some(id) = target {
             if hidden.contains(&id) {
                 let prefix = &rest[..pos];
@@ -852,7 +858,10 @@ pub fn delete_forever(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     )?;
     tx.execute("DELETE FROM notes WHERE id=?1", params![id])?;
     purge_orphan_cards(&tx)?;
-    tx.execute("DELETE FROM links WHERE to_id NOT IN (SELECT id FROM notes)", [])?;
+    tx.execute(
+        "DELETE FROM links WHERE from_id NOT IN (SELECT id FROM notes) OR to_id NOT IN (SELECT id FROM notes)",
+        [],
+    )?;
     tx.commit()
 }
 
@@ -863,7 +872,10 @@ pub fn empty_trash(conn: &Connection) -> rusqlite::Result<()> {
         [],
     )?;
     purge_orphan_cards(&tx)?;
-    tx.execute("DELETE FROM links WHERE to_id NOT IN (SELECT id FROM notes)", [])?;
+    tx.execute(
+        "DELETE FROM links WHERE from_id NOT IN (SELECT id FROM notes) OR to_id NOT IN (SELECT id FROM notes)",
+        [],
+    )?;
     tx.commit()
 }
 
@@ -2195,6 +2207,7 @@ mod tests {
         assert!(!ai_note.content.contains("私密"));
         assert!(!ai_note.content.contains("隐藏子"));
         assert!(ai_note.content.contains("[已隐藏笔记]"));
+        assert!(!ai_note.content.contains("[已隐藏笔记])"));
         assert!(ai_note.content.contains(&format!("[普通](note:{visible})")));
         assert!(search_for_ai(&conn, "私密").unwrap().is_empty());
         assert!(retrieve_for_ai(&conn, &["私密".into()], 5).unwrap().is_empty());

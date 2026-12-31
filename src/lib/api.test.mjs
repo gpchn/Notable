@@ -52,8 +52,12 @@ const cases = [
   [() => api.moveCard(6, 4, 9), 'move_card', { cardId: 6, columnId: 4, beforeCardId: 9 }],
   [() => api.deleteCard(6), 'delete_card', { id: 6 }],
   [() => api.getAiConfig(), 'get_ai_config', {}],
-  [() => api.saveAiConfig('u', 'm'), 'save_ai_config', { baseUrl: 'u', model: 'm' }],
-  [() => api.saveApiKey('k'), 'save_api_key', { key: 'k' }],
+  [
+    () => api.saveAiConfig('deepseek', 'u', 'm'),
+    'save_ai_config',
+    { provider: 'deepseek', baseUrl: 'u', model: 'm' }
+  ],
+  [() => api.saveApiKey('deepseek', 'k'), 'save_api_key', { provider: 'deepseek', key: 'k' }],
   [() => api.getSearchConfig(), 'get_search_config', {}],
   [() => api.saveSearchConfig(true), 'save_search_config', { exaEnabled: true }],
   [() => api.saveExaApiKey('k'), 'save_exa_api_key', { key: 'k' }],
@@ -131,6 +135,65 @@ const cases = [
   [() => api.webSearch('rust'), 'web_search', { query: 'rust' }],
   [() => api.imageSearch('故宫 太和殿'), 'image_search', { query: '故宫 太和殿' }]
 ]
+
+test('streaming AI wrappers listen for matching deltas and pass streamId', async () => {
+  const callbacks = new Map()
+  let callbackId = 0
+  let listenHandler = null
+  let seenStreamArgs = null
+  const originalInvoke = window.__TAURI_INTERNALS__.invoke
+  window.__TAURI_INTERNALS__.transformCallback = (handler) => {
+    const id = ++callbackId
+    callbacks.set(id, handler)
+    return id
+  }
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} }
+  window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+    if (cmd === 'plugin:event|listen') {
+      listenHandler = callbacks.get(args.handler)
+      return 7
+    }
+    if (cmd === 'plugin:event|unlisten') return null
+    if (cmd === 'ai_chat') {
+      seenStreamArgs = args
+      listenHandler?.({ event: 'ai-stream', id: 1, payload: { id: 'other', delta: '忽略' } })
+      listenHandler?.({
+        event: 'ai-stream',
+        id: 2,
+        payload: { id: args.streamId, delta: '流式' }
+      })
+      listenHandler?.({
+        event: 'ai-stream',
+        id: 3,
+        payload: { id: args.streamId, reasoning: '思考' }
+      })
+      return '流式回复'
+    }
+    throw new Error(`unexpected ${cmd}`)
+  }
+  try {
+    let deltas = ''
+    let reasoning = ''
+    const result = await api.aiChat(
+      [{ role: 'user', content: 'hi' }],
+      (delta) => {
+        deltas += delta
+      },
+      (delta) => {
+        reasoning += delta
+      }
+    )
+    assert.equal(result, '流式回复')
+    assert.equal(deltas, '流式')
+    assert.equal(reasoning, '思考')
+    assert.ok(seenStreamArgs.streamId)
+    assert.deepEqual(seenStreamArgs.messages, [{ role: 'user', content: 'hi' }])
+  } finally {
+    window.__TAURI_INTERNALS__.invoke = originalInvoke
+    delete window.__TAURI_INTERNALS__.transformCallback
+    delete window.__TAURI_EVENT_PLUGIN_INTERNALS__
+  }
+})
 
 test('api wrappers invoke the exact Tauri command and arguments', async () => {
   for (const [call, cmd, args] of cases) {

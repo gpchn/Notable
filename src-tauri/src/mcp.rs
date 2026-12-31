@@ -908,15 +908,14 @@ fn call_tool(
     let response = match rx.recv_timeout(Duration::from_secs(CONFIRM_TIMEOUT_SECS)) {
         Ok(v) => Some(v),
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            let claimed = state
-                .mcp
-                .pending
-                .lock()
-                .map(|m| m.get(&request_id).map(|e| e.claimed).unwrap_or(false))
-                .unwrap_or(false);
+            let mut pending = state.mcp.pending.lock().map_err(|e| e.to_string())?;
+            let claimed = pending.get(&request_id).map(|e| e.claimed).unwrap_or(false);
             if claimed {
+                drop(pending);
                 rx.recv_timeout(Duration::from_secs(10)).ok()
             } else {
+                // 超时与前端确认并发时，必须在锁内移除以拒绝之后的 claim。
+                pending.remove(&request_id);
                 None
             }
         }

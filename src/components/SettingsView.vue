@@ -1,14 +1,29 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { listen } from '@tauri-apps/api/event'
-import { state, refreshTree, refreshBoards, openNote } from '../store.js'
+import { state, refreshTree, refreshBoards, reloadCurrentNote } from '../store.js'
 import * as api from '../lib/api.js'
 import { confirmDialog } from '../dialog.js'
+import { AI_PROVIDERS, findProvider, providerRequiresKey } from '../lib/aiProviders.js'
 import Icon from './Icon.vue'
 
+const provider = ref('deepseek')
 const baseUrl = ref('')
 const model = ref('')
 const apiKey = ref('')
+const currentProvider = computed(() => findProvider(provider.value))
+const keyRequired = computed(() => providerRequiresKey(provider.value))
+const aiStatusLabel = computed(() => {
+  if (!keyRequired.value) return state.aiConfig.has_key ? '已配置' : '无需 Key'
+  return state.aiConfig.provider === provider.value && state.aiConfig.has_key
+    ? '已配置'
+    : '未配置'
+})
+const apiProtocolHint = computed(() => {
+  if (provider.value === 'anthropic') return '使用 Anthropic Messages 原生协议。'
+  if (provider.value === 'gemini') return '使用 Gemini generateContent 原生协议。'
+  return '使用 OpenAI 兼容的 /chat/completions 协议。'
+})
 const autoSave = ref(state.autoSave)
 const autoSaveDelay = ref(Math.round(state.autoSaveDelay / 1000))
 const exaEnabled = ref(false)
@@ -163,6 +178,7 @@ onMounted(async () => {
   } catch {}
   try {
     state.aiConfig = await api.getAiConfig()
+    provider.value = findProvider(state.aiConfig.provider).id
     baseUrl.value = state.aiConfig.base_url
     model.value = state.aiConfig.model
   } catch (e) {
@@ -287,8 +303,8 @@ async function save() {
       const info = await api.setDataLocation(targetLocation)
       dataInfo.value = info
     }
-    await api.saveAiConfig(baseUrl.value.trim(), model.value.trim())
-    if (apiKey.value.trim()) await api.saveApiKey(apiKey.value.trim())
+    await api.saveAiConfig(provider.value, baseUrl.value.trim(), model.value.trim())
+    if (apiKey.value.trim()) await api.saveApiKey(provider.value, apiKey.value.trim())
     apiKey.value = ''
     await api.saveSearchConfig(exaEnabled.value)
     if (exaKey.value.trim()) await api.saveExaApiKey(exaKey.value.trim())
@@ -303,11 +319,21 @@ async function save() {
 
 const clearKey = () =>
   run(async () => {
-    await api.saveApiKey('')
+    await api.saveApiKey(provider.value, '')
     apiKey.value = ''
     state.aiConfig = await api.getAiConfig()
     showNotice('已清除')
   })
+
+function onProviderChange(e) {
+  const next = findProvider(e.target.value)
+  provider.value = next.id
+  apiKey.value = ''
+  if (next.id !== 'custom') {
+    baseUrl.value = next.base
+    model.value = next.model
+  }
+}
 
 const clearExaKey = () =>
   run(async () => {
@@ -394,12 +420,7 @@ async function applyImportPackage() {
       cancelImportPreview()
       await refreshTree()
       await refreshBoards()
-      if (state.currentId) {
-        try {
-          const note = await api.getNote(state.currentId)
-          if (note) await openNote(state.currentId)
-        } catch {}
-      }
+      await reloadCurrentNote()
       showNotice(
         `导入完成：新建 ${result.created_notes} 篇、更新 ${result.updated_notes} 篇`
       )
@@ -451,19 +472,45 @@ async function openDataDir() {
         <div class="settings-group">
           <div class="settings-group-head">
             <span class="settings-group-title">AI 接口</span>
-            <span class="status-badge" :class="{ on: state.aiConfig.has_key }">{{
-              state.aiConfig.has_key ? '已配置' : '未配置'
-            }}</span>
+            <span
+              class="status-badge"
+              :class="{ on: state.aiConfig.has_key || !keyRequired }"
+              >{{ aiStatusLabel }}</span
+            >
           </div>
           <div class="settings-grid-2">
             <div class="settings-field">
-              <label for="ai-base">接口地址</label>
-              <input id="ai-base" v-model="baseUrl" placeholder="https://api.deepseek.com/v1" />
+              <label for="ai-provider">接口提供商</label>
+              <select
+                id="ai-provider"
+                :value="provider"
+                :disabled="saving"
+                @change="onProviderChange"
+              >
+                <option v-for="p in AI_PROVIDERS" :key="p.id" :value="p.id">
+                  {{ p.name }}
+                </option>
+              </select>
             </div>
             <div class="settings-field">
               <label for="ai-model">模型</label>
-              <input id="ai-model" v-model="model" placeholder="deepseek-chat" />
+              <input
+                id="ai-model"
+                v-model="model"
+                autocomplete="off"
+                :placeholder="currentProvider.model || '模型名称'"
+              />
             </div>
+          </div>
+          <div class="settings-field">
+            <label for="ai-base">接口地址</label>
+            <input
+              id="ai-base"
+              v-model="baseUrl"
+              autocomplete="off"
+              :placeholder="currentProvider.base || 'https://example.com/v1'"
+            />
+            <span class="field-hint">{{ apiProtocolHint }}</span>
           </div>
           <div class="settings-field">
             <label for="ai-key">API Key</label>
@@ -472,11 +519,16 @@ async function openDataDir() {
               v-model="apiKey"
               type="password"
               autocomplete="off"
-              placeholder="留空则保持不变"
+              :placeholder="keyRequired ? '留空则保持不变' : '本地 / 自定义服务可留空'"
             />
-            <span class="field-hint">Key 只保存在 Windows 凭据管理器，不写入数据库或导出包。</span>
+            <span class="field-hint"
+              >Key 按厂商分别保存在 Windows 凭据管理器，不写入数据库或导出包。</span
+            >
           </div>
-          <div v-if="state.aiConfig.has_key" class="settings-field-actions">
+          <div
+            v-if="state.aiConfig.provider === provider && state.aiConfig.has_key"
+            class="settings-field-actions"
+          >
             <button class="settings-btn danger" :disabled="saving" @click="clearKey">
               <Icon name="trash" :size="13" /> 清除已保存的 Key
             </button>
