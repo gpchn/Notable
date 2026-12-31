@@ -1,8 +1,8 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import Vditor from 'vditor'
 import { openNote, openStudyNote, state } from '../store.js'
 import * as api from '../lib/api.js'
+import { loadVditor } from '../lib/vditorLoader.js'
 import { alertDialog } from '../dialog.js'
 import {
   cleanupMermaidDiagrams,
@@ -51,6 +51,8 @@ function saveEdit() {
 async function renderMarkdown(md) {
   const current = ++seq
   try {
+    const Vditor = await loadVditor()
+    if (current !== seq) return
     const out = await Vditor.md2html(md || '', {
       cdn: '/vditor',
       mode: 'dark',

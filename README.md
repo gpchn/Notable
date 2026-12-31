@@ -1,6 +1,6 @@
 # Notable
 
-[![Version](https://img.shields.io/badge/version-0.3.2-blue)](https://github.com/gpchn/Notable)
+[![Version](https://img.shields.io/badge/version-0.3.3-blue)](https://github.com/gpchn/Notable)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)](#install)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB)](https://tauri.app)
 [![Vue](https://img.shields.io/badge/Vue-3-42b883)](https://vuejs.org)
@@ -46,7 +46,7 @@ Notable 是一个面向 Windows 的本地优先个人知识工作台，把 Markd
 
 Notable 的定位是给非开发者的“本地优先、开箱即用”一体化知识工作台：不追求插件生态，不绑定某一个云端 AI，也不做代码 Agent 或复杂编辑器。它把数据可迁移性（Markdown 数据包 + 稳定 UUID + 双向链接还原）、受控 AI 访问（隐藏隔离 + 写操作确认）和外部 Agent 连接（MCP）作为长期的数据层能力来维护。
 
-当前版本：`0.3.2`。
+当前版本：`0.3.3`。
 
 ## Install
 

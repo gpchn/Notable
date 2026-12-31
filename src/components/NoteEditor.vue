@@ -1,10 +1,9 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import Vditor from 'vditor'
-import 'vditor/dist/index.css'
 import { state, persistNote, openNote, newStudyNote, openStudyNote, refreshTree } from '../store.js'
 import * as api from '../lib/api.js'
 import { setFlusher, clearFlusher } from '../lib/saveBridge.js'
+import { loadVditor } from '../lib/vditorLoader.js'
 import { alertDialog } from '../dialog.js'
 import LinkPicker from './LinkPicker.vue'
 import Icon from './Icon.vue'
@@ -58,6 +57,8 @@ const tools = [
 ]
 let vditor = null
 let ready = false
+let unmounted = false
+const editorReady = ref(false)
 let renderedId = null
 let pending = null
 let saving = null
@@ -373,8 +374,28 @@ function onEditorClick(e) {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   setFlusher(flushForClose, hasPendingChanges, discardPending)
+  window.addEventListener('keydown', onKey)
+  await new Promise((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      resolve()
+    }
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(finish)
+    setTimeout(finish, 50)
+  })
+  if (unmounted) return
+  let Vditor
+  try {
+    Vditor = await loadVditor()
+  } catch (e) {
+    if (!unmounted) await alertDialog({ title: '编辑器加载失败', message: String(e) })
+    return
+  }
+  if (unmounted || !editorEl.value) return
   vditor = new Vditor(editorEl.value, {
     mode: 'ir',
     theme: 'dark',
@@ -408,11 +429,11 @@ onMounted(() => {
     after: () => {
       ready = true
       loadValue()
+      editorReady.value = true
       // 空笔记不抢焦点，避免打开后立刻进入编辑状态。
       if ((state.note?.content || '').trim()) vditor?.focus()
     }
   })
-  window.addEventListener('keydown', onKey)
 })
 
 watch(
@@ -464,6 +485,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  unmounted = true
   window.removeEventListener('keydown', onKey)
   clearAutoSave()
   flushForClose().then((ok) => {
@@ -580,6 +602,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div class="editor-body" @click.self="focusEditorEnd">
+      <pre v-if="!editorReady" class="editor-loading">{{ state.note.content || '' }}</pre>
       <div
         class="vditor-wrap"
         ref="editorEl"

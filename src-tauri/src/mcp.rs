@@ -147,10 +147,14 @@ pub fn init_from_settings(app: &AppHandle) -> Result<(), String> {
     {
         let state = app.state::<AppState>();
         let conn = state.db.lock().map_err(|e| e.to_string())?;
-        let token = ensure_token_locked(&conn)?;
         enabled = db::get_setting(&conn, "mcp_enabled")
             .map(|v| v == "1")
             .unwrap_or(false);
+        let token = if enabled {
+            ensure_token_locked(&conn)?
+        } else {
+            db::get_setting(&conn, "mcp_token").unwrap_or_default()
+        };
         drop(conn);
         *state.mcp.token.lock().map_err(|e| e.to_string())? = token;
     }

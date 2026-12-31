@@ -313,10 +313,17 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+// 新增需要迁移的 schema 变更时递增。
+const SCHEMA_VERSION: i64 = 1;
+
 fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     conn.execute_batch(SCHEMA)?;
-    migrate(conn)?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < SCHEMA_VERSION {
+        migrate(conn)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    }
     conn.execute(
         "DELETE FROM cards WHERE note_id NOT IN (SELECT id FROM notes)",
         [],
@@ -345,20 +352,7 @@ pub fn cleanup_external_notes(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub fn hidden_note_ids(conn: &Connection) -> rusqlite::Result<HashSet<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, parent_id, ai_visibility FROM notes WHERE deleted_at IS NULL ORDER BY id",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Option<i64>>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
+fn hidden_from_rows(rows: Vec<(i64, Option<i64>, String)>) -> HashSet<i64> {
     let active: HashSet<i64> = rows.iter().map(|(id, _, _)| *id).collect();
     let mut children: HashMap<Option<i64>, Vec<(i64, String)>> = HashMap::new();
     for (id, parent, visibility) in rows {
@@ -418,19 +412,50 @@ pub fn hidden_note_ids(conn: &Connection) -> rusqlite::Result<HashSet<i64>> {
     for (id, visibility) in remaining {
         walk(id, &visibility, false, &children, &mut hidden, &mut visited);
     }
-    Ok(hidden)
+    hidden
+}
+
+pub fn hidden_note_ids(conn: &Connection) -> rusqlite::Result<HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, parent_id, ai_visibility FROM notes WHERE deleted_at IS NULL ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(hidden_from_rows(rows))
 }
 
 pub fn is_note_hidden_effective(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
-    Ok(hidden_note_ids(conn)?.contains(&id))
-}
-
-fn apply_effective_hidden(conn: &Connection, notes: &mut [NoteMeta]) -> rusqlite::Result<()> {
-    let hidden = hidden_note_ids(conn)?;
-    for note in notes {
-        note.ai_visible = !hidden.contains(&note.id);
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE anc(id, parent_id, ai_visibility, depth) AS (
+            SELECT id, parent_id, ai_visibility, 0 FROM notes WHERE id=?1 AND deleted_at IS NULL
+            UNION ALL
+            SELECT n.id, n.parent_id, n.ai_visibility, anc.depth + 1
+            FROM notes n JOIN anc ON n.id = anc.parent_id
+            WHERE n.deleted_at IS NULL AND anc.depth < 1000
+        )
+        SELECT ai_visibility FROM anc ORDER BY depth DESC",
+    )?;
+    let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+    let mut inherited_hidden = false;
+    let mut hidden = false;
+    for row in rows {
+        let visibility = row?;
+        let visibility = normalize_ai_visibility(&visibility);
+        hidden = match visibility {
+            "allow" => false,
+            "deny" | "private" => true,
+            _ => inherited_hidden,
+        };
+        inherited_hidden = inherited_hidden || visibility == "private";
     }
-    Ok(())
+    Ok(hidden)
 }
 
 fn link_label_start(prefix: &str) -> Option<usize> {
@@ -571,14 +596,26 @@ pub fn list_tree(conn: &Connection) -> rusqlite::Result<Vec<NoteMeta>> {
     let mut stmt = conn.prepare("SELECT id, parent_id, title, updated_at, board_only, uid, ai_visibility, external_path FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC")?;
     let rows = stmt.query_map([], meta)?;
     let mut notes = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    apply_effective_hidden(conn, &mut notes)?;
+    let hidden = hidden_from_rows(
+        notes
+            .iter()
+            .map(|n| (n.id, n.parent_id, n.ai_visibility.clone()))
+            .collect(),
+    );
+    for note in &mut notes {
+        note.ai_visible = !hidden.contains(&note.id);
+    }
     Ok(notes)
 }
 
 pub fn list_tree_for_ai(conn: &Connection) -> rusqlite::Result<Vec<NoteMeta>> {
-    let hidden = hidden_note_ids(conn)?;
     let mut notes = list_tree(conn)?;
-    notes.retain(|n| !hidden.contains(&n.id) && n.external_path.is_none());
+    let hidden: HashSet<i64> = notes
+        .iter()
+        .filter(|n| !n.ai_visible)
+        .map(|n| n.id)
+        .collect();
+    notes.retain(|n| n.ai_visible && n.external_path.is_none());
     for note in &mut notes {
         if note
             .parent_id
@@ -1113,7 +1150,9 @@ pub fn backlinks(conn: &Connection, id: i64) -> rusqlite::Result<Vec<NoteMeta>> 
         FROM links l JOIN notes n ON n.id=l.from_id WHERE l.to_id=?1 AND n.deleted_at IS NULL AND n.external_path IS NULL ORDER BY n.updated_at DESC")?;
     let rows = stmt.query_map(params![id], meta)?;
     let mut notes = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    apply_effective_hidden(conn, &mut notes)?;
+    for note in &mut notes {
+        note.ai_visible = !is_note_hidden_effective(conn, note.id)?;
+    }
     Ok(notes)
 }
 
@@ -2230,6 +2269,18 @@ mod tests {
         assert!(by_id(allowed_child).ai_visible);
         assert!(!by_id(grandchild).ai_visible);
         assert!(!by_id(denied).ai_visible);
+        for note in &tree {
+            assert_eq!(
+                is_note_hidden_effective(&conn, note.id).unwrap(),
+                !note.ai_visible,
+                "note {}",
+                note.id
+            );
+            assert_eq!(
+                get_note(&conn, note.id).unwrap().unwrap().ai_visible,
+                note.ai_visible
+            );
+        }
         let ai_tree = list_tree_for_ai(&conn).unwrap();
         assert!(!ai_tree.iter().any(|n| n.id == private_root));
         assert!(!ai_tree.iter().any(|n| n.id == hidden_child));

@@ -154,8 +154,7 @@ function syncCardTitle(id, title) {
 export async function refreshTree() {
   let flat, trash
   try {
-    flat = await api.listTree()
-    trash = await api.listTrash()
+    ;[flat, trash] = await Promise.all([api.listTree(), api.listTrash()])
   } catch (e) {
     await alertDialog({ title: '加载笔记失败', message: String(e) })
     return false
@@ -270,6 +269,7 @@ export async function openNote(id, keepView = false) {
   // 先保存当前笔记，再替换 state.note；失败就不切，避免 pending 被下一次输入覆盖。
   if (!(await flushPending())) return
   const seq = ++openSeq
+  const backlinksPromise = api.backlinks(id).catch(() => [])
   let note
   try {
     note = await api.getNote(id)
@@ -301,7 +301,7 @@ export async function openNote(id, keepView = false) {
     p = findNote(p)?.parent_id ?? null
   }
   try {
-    const backlinks = await api.backlinks(id)
+    const backlinks = await backlinksPromise
     if (seq === openSeq) state.backlinks = backlinks
   } catch {
     if (seq === openSeq) state.backlinks = []
@@ -341,6 +341,7 @@ export async function closeTab(id) {
 export async function reloadCurrentNote() {
   const id = state.currentId
   if (id == null) return null
+  const backlinksPromise = api.backlinks(id).catch(() => [])
   let note
   try {
     note = await api.getNote(id)
@@ -356,7 +357,7 @@ export async function reloadCurrentNote() {
   }
   state.note = note
   try {
-    const backlinks = await api.backlinks(id)
+    const backlinks = await backlinksPromise
     if (state.currentId === id) state.backlinks = backlinks
   } catch {
     if (state.currentId === id) state.backlinks = []
@@ -1914,6 +1915,7 @@ export async function refreshStudySessions() {
 export async function openStudyNote(id) {
   if (!(await flushPending())) return false
   const seq = ++openSeq
+  const backlinksPromise = api.backlinks(id).catch(() => [])
   let note
   try {
     note = await api.getNote(id)
@@ -1944,7 +1946,7 @@ export async function openStudyNote(id) {
     p = findNote(p)?.parent_id ?? null
   }
   try {
-    const backlinks = await api.backlinks(id)
+    const backlinks = await backlinksPromise
     if (seq === openSeq) state.backlinks = backlinks
   } catch {
     if (seq === openSeq) state.backlinks = []
@@ -2364,12 +2366,11 @@ export async function sendStudyMessage(rawText) {
 }
 
 export async function init() {
-  await refreshTree()
-  await refreshBoards()
   let saved = null
   try {
     saved = JSON.parse(localStorage.getItem('notable.session') || 'null')
   } catch {}
+  await refreshTree()
   if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
     const savedTabs = Array.isArray(saved.tabs) ? saved.tabs : []
     const tabs = savedTabs.filter(noteExists)

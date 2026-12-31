@@ -1,5 +1,14 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import {
+  computed,
+  defineAsyncComponent,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  watch
+} from 'vue'
 import { availableMonitors, getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
 import { PhysicalPosition, PhysicalSize } from '@tauri-apps/api/dpi'
@@ -49,15 +58,16 @@ import { computeGraphView } from './lib/graph.js'
 import Icon from './components/Icon.vue'
 import TreeItem from './components/TreeItem.vue'
 import NoteEditor from './components/NoteEditor.vue'
-import BoardView from './components/BoardView.vue'
-import AiPanel from './components/AiPanel.vue'
-import StudyView from './components/StudyView.vue'
-import GraphView from './components/GraphView.vue'
-import NewStudyModal from './components/NewStudyModal.vue'
-import SettingsView from './components/SettingsView.vue'
 import AppDialog from './components/AppDialog.vue'
 import { confirmDialog, promptDialog, alertDialog, saveChoiceDialog } from './dialog.js'
 import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge.js'
+
+const BoardView = defineAsyncComponent(() => import('./components/BoardView.vue'))
+const AiPanel = defineAsyncComponent(() => import('./components/AiPanel.vue'))
+const StudyView = defineAsyncComponent(() => import('./components/StudyView.vue'))
+const GraphView = defineAsyncComponent(() => import('./components/GraphView.vue'))
+const NewStudyModal = defineAsyncComponent(() => import('./components/NewStudyModal.vue'))
+const SettingsView = defineAsyncComponent(() => import('./components/SettingsView.vue'))
 
 const appWindow = getCurrentWindow()
 const isMaximized = ref(false)
@@ -1033,34 +1043,51 @@ async function onCloseRequested(event) {
 onMounted(async () => {
   window.addEventListener('resize', refreshMaximized)
   window.addEventListener('keydown', onKeydown)
-  try {
-    unlistenClose = await appWindow.onCloseRequested(onCloseRequested)
-  } catch {}
-  try {
-    unlistenResize = await appWindow.onResized(scheduleGeometrySave)
-    unlistenMove = await appWindow.onMoved(scheduleGeometrySave)
-  } catch {}
-  try {
-    unlistenMcp = await listen('mcp-write-request', (event) => {
-      handleMcpWriteRequest(event?.payload).catch(() => {})
-    })
-    unlistenMcpCancel = await listen('mcp-write-cancel', (event) => {
-      cancelMcpWriteRequest(event?.payload?.request_id)
-    })
-    unlistenExternalFile = await listen('open-external-file', async () => {
-      try {
-        const path = await api.takeCliOpenFile()
-        if (path) await openExternalFile(path)
-      } catch {}
-    })
-  } catch {}
-  await restoreWindow()
-  refreshMaximized()
-  try {
-    await init()
-  } catch (e) {
+  const initPromise = init().catch(async (e) => {
     await alertDialog({ title: '启动失败', message: String(e) })
-  }
+  })
+  const run = (fn) => Promise.resolve().then(fn)
+  await Promise.allSettled([
+    run(() => appWindow.onCloseRequested(onCloseRequested)).then((fn) => {
+      unlistenClose = fn
+    }),
+    run(() => appWindow.onResized(scheduleGeometrySave)).then((fn) => {
+      unlistenResize = fn
+    }),
+    run(() => appWindow.onMoved(scheduleGeometrySave)).then((fn) => {
+      unlistenMove = fn
+    }),
+    run(() =>
+      listen('mcp-write-request', (event) => {
+        handleMcpWriteRequest(event?.payload).catch(() => {})
+      })
+    ).then((fn) => {
+      unlistenMcp = fn
+    }),
+    run(() =>
+      listen('mcp-write-cancel', (event) => {
+        cancelMcpWriteRequest(event?.payload?.request_id)
+      })
+    ).then((fn) => {
+      unlistenMcpCancel = fn
+    }),
+    run(() =>
+      listen('open-external-file', async () => {
+        try {
+          const path = await api.takeCliOpenFile()
+          if (path) await openExternalFile(path)
+        } catch {}
+      })
+    ).then((fn) => {
+      unlistenExternalFile = fn
+    }),
+    run(restoreWindow)
+  ])
+  refreshMaximized()
+  await initPromise
+  requestAnimationFrame(() => {
+    refreshBoards().catch(() => {})
+  })
   try {
     const cliPath = await api.takeCliOpenFile()
     if (cliPath) await openExternalFile(cliPath)
