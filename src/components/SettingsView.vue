@@ -97,14 +97,46 @@ const cloudSnapshots = ref([])
 const cloudBusy = ref(false)
 let cloudSnapshotSeq = 0
 let pendingVerification = null
-const quota = ref(null)
+const QUOTA_CACHE_KEY = 'notable.aiQuotaCache'
+function readQuotaCache() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(QUOTA_CACHE_KEY) || '{}')
+    return raw && typeof raw === 'object' ? raw : {}
+  } catch {
+    return {}
+  }
+}
+function cachedQuotaFor(target) {
+  const cached = readQuotaCache()[target]
+  return cached && cached.provider === target ? cached : null
+}
+function rememberQuota(target, value) {
+  try {
+    const cache = readQuotaCache()
+    cache[target] = value
+    localStorage.setItem(QUOTA_CACHE_KEY, JSON.stringify(cache))
+  } catch {}
+}
+function forgetQuota(target) {
+  try {
+    if (!target) {
+      localStorage.removeItem(QUOTA_CACHE_KEY)
+      return
+    }
+    const cache = readQuotaCache()
+    delete cache[target]
+    localStorage.setItem(QUOTA_CACHE_KEY, JSON.stringify(cache))
+  } catch {}
+}
+
+const quota = ref(cachedQuotaFor(provider.value))
 const quotaLoading = ref(false)
 const quotaError = ref('')
 const quotaSupported = computed(() => QUOTA_PROVIDERS.includes(provider.value))
 const quotaView = computed(() => buildQuotaView(quota.value))
 let quotaSeq = 0
 
-async function loadQuota(force = false) {
+async function loadQuota(force = false, silent = false) {
   const target = provider.value
   if (!QUOTA_PROVIDERS.includes(target)) {
     quotaSeq++
@@ -114,16 +146,24 @@ async function loadQuota(force = false) {
     return
   }
   const seq = ++quotaSeq
-  if (quota.value && quota.value.provider !== target) quota.value = null
-  quotaLoading.value = true
+  if (quota.value && quota.value.provider !== target) {
+    quota.value = cachedQuotaFor(target)
+  }
+  if (!silent) quotaLoading.value = true
   quotaError.value = ''
   try {
     const res = await api.getAiQuota(target, force)
-    if (seq === quotaSeq) quota.value = res
+    if (seq === quotaSeq) {
+      quota.value = res
+      rememberQuota(target, res)
+    }
   } catch (e) {
     if (seq === quotaSeq) {
-      quota.value = null
-      quotaError.value = String(e)
+      const hasCached = !force && quota.value && quota.value.provider === target
+      if (!hasCached) {
+        quota.value = null
+        quotaError.value = String(e)
+      }
     }
   } finally {
     if (seq === quotaSeq) quotaLoading.value = false
@@ -290,7 +330,9 @@ onMounted(async () => {
   }
   await loadMcpConfig()
   await loadCloudStatus()
-  loadQuota()
+  quota.value = cachedQuotaFor(provider.value)
+  quotaError.value = ''
+  loadQuota(false, Boolean(quota.value))
 })
 
 async function loadCloudStatus() {
@@ -397,10 +439,12 @@ async function cloudAuth(register) {
     cloud.value = result
     cloudServerUrl.value = result.server_url || server
     cloudPassword.value = ''
+    forgetQuota('notable')
+    if (provider.value === 'notable') quota.value = null
     await refreshCloudSync()
     await loadCloudSnapshots()
     await refreshAiConfigState()
-    await loadQuota()
+    await loadQuota(provider.value === 'notable')
     showNotice(register ? '注册成功并已登录' : '登录成功')
   } catch (e) {
     error.value = String(e)
@@ -425,9 +469,15 @@ async function cloudLogoutNow() {
     pendingVerification = null
     cloud.value = await api.cloudLogout()
     cloudSnapshots.value = []
+    forgetQuota('notable')
+    if (provider.value === 'notable') {
+      quota.value = null
+      quotaError.value = ''
+      quotaLoading.value = false
+    }
     await refreshCloudSync()
     await refreshAiConfigState()
-    await loadQuota()
+    if (provider.value !== 'notable') await loadQuota(true)
     showNotice('已退出云服务')
   } catch (e) {
     error.value = String(e)
@@ -656,12 +706,14 @@ function flushAiConfig() {
 async function applyAiKey() {
   const key = apiKey.value.trim()
   if (!key) return
+  const target = provider.value
   error.value = ''
   try {
-    await api.saveApiKey(provider.value, key)
+    await api.saveApiKey(target, key)
     apiKey.value = ''
+    forgetQuota()
     state.aiConfig = await api.getAiConfig()
-    await loadQuota()
+    await loadQuota(true)
   } catch (e) {
     error.value = String(e)
   }
@@ -752,10 +804,12 @@ async function run(fn) {
 
 const clearKey = () =>
   run(async () => {
-    await api.saveApiKey(provider.value, '')
+    const target = provider.value
+    await api.saveApiKey(target, '')
     apiKey.value = ''
+    forgetQuota()
     state.aiConfig = await api.getAiConfig()
-    await loadQuota()
+    await loadQuota(true)
     showNotice('已清除')
   })
 
@@ -771,7 +825,9 @@ function onProviderChange(e) {
   aiTimer = null
   aiDirty = false
   applyAiConfig()
-  loadQuota()
+  quotaError.value = ''
+  quota.value = cachedQuotaFor(next.id)
+  loadQuota(false, Boolean(quota.value))
 }
 
 function onSearchProviderChange(e) {
