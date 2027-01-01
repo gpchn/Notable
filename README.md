@@ -1,12 +1,12 @@
-<h1><span style="color:#61afef;">Notable</span></h1>
+# Notable
 
-[![Version](https://img.shields.io/badge/version-0.4.0-61afef)](https://github.com/gpchn/Notable)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/gpchn/Notable)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)](#install)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB)](https://tauri.app)
 [![Vue](https://img.shields.io/badge/Vue-3-42b883)](https://vuejs.org)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-<span style="color:#61afef; font-weight:600;">Notable</span> 是一个面向 Windows 的<span style="color:#8cc8f8; font-weight:600;">本地优先个人知识工作台</span>，把 Markdown 笔记树、双向链接、看板、知识图谱、内置 AI 助手与 AI 导学、外部 MCP 连接和可往返的 Markdown 数据包放在同一个应用里；数据全部保存在本机 SQLite，没有账号、没有遥测、没有云同步。
+Notable 是一个面向 Windows 的本地优先个人知识工作台，把 Markdown 笔记树、双向链接、看板、知识图谱、内置 AI 助手与 AI 导学、外部 MCP 连接、可往返的 Markdown 数据包和可选的端到端加密云服务放在同一个应用里；数据默认保存在本机加密 SQLite，不强制登录、没有遥测，云端同步与 Notable AI 需要时再启用。
 
 ## Table of Contents
 
@@ -36,7 +36,7 @@
 
 ## Security
 
-- **数据只在本机**：`notable.db` 使用 SQLCipher 整库加密（AES-256，WAL 日志同样加密），默认位于 `%APPDATA%\com.notable.app`；可在设置中切换到安装目录，切换时自动迁移数据库。应用没有账号、云同步或遥测。随机数据库密钥保存在 Windows 凭据管理器（user `db_encryption_key`），启动自动解锁；设置页可复制恢复密钥，换机或重装系统前请自行备份，丢失密钥无法恢复数据。首次升级会自动将现有明文库迁移为加密库并清理明文残留。
+- **数据默认只在本机**：`notable.db` 使用 SQLCipher 整库加密（AES-256，WAL 日志同样加密），默认位于 `%APPDATA%\com.notable.app`；可在设置中切换到安装目录，切换时自动迁移数据库。本地使用不需要账号，没有遥测；只有主动登录云服务才会启用云端同步和 Notable AI。随机数据库密钥保存在 Windows 凭据管理器（user `db_encryption_key`），启动自动解锁；设置页可复制恢复密钥，换机或重装系统前请自行备份，丢失密钥无法恢复数据。首次升级会自动将现有明文库迁移为加密库并清理明文残留。
 - **API Key 不进数据库**：AI 接口 Key 按厂商分别保存在 Windows 凭据管理器（service `notable`，user `ai_api_key_<provider>`）；搜索提供商 Key 同样保存在凭据管理器（Exa 沿用 `exa_api_key`，其他为 `search_api_key_<provider>`）；设置页和导出包都拿不到 Key 明文。
 - **AI 请求会离开本机**：内置 AI 助手和 AI 导学会把所需上下文发送到你在设置中配置的接口（OpenAI 兼容、Anthropic Messages 或 Gemini 原生协议）；联网搜索默认使用 Bing RSS 并抓取结果页面，也可选 Exa、Tavily、Brave Search、Serper 或自建 SearXNG，所选提供商的请求会发送到其服务地址。
 - **AI 可见性边界**：笔记树的私密子树（`private`）和单笔记 `allow` / `deny` 例外只控制应用内 AI、导学和 MCP 的检索/工具/上下文；磁盘上的数据库整体由 SQLCipher 加密，但同一 Windows 账户下能访问凭据管理器的程序仍可能取得密钥。
@@ -70,15 +70,21 @@ bun run tauri build    # 打包 MSI
 
 常用验证命令：
 
-```bash
+```powershell
+.\scripts\verify.ps1   # 按改动范围快速验证（默认只跑相关测试，不跑 build/clippy）
+.\scripts\verify.ps1 -Full  # 额外运行前端构建和 cargo clippy
+
 bun run test           # 前端 / store 纯函数测试（node --test）
 bun run build          # 前端生产构建
 cd src-tauri
-cargo test             # Rust / 数据库 / 数据包 / MCP 测试
+cargo test             # Rust / 数据库 / 数据包 / MCP / 同步测试
+cargo clippy --all-targets -- -D warnings
+cd ../server
+cargo test             # 云服务端测试
 cargo clippy --all-targets -- -D warnings
 ```
 
-开发模式与打包产物均面向 Windows；`public/vditor/dist` 是离线编辑器运行时资源，不能删除或改成 CDN。
+开发模式与打包产物均面向 Windows；`public/vditor/dist` 是离线编辑器运行时资源，不能删除或改成 CDN。云服务端的 Linux 构建与部署见 [server/README.md](server/README.md)。
 
 ## Usage
 
@@ -117,7 +123,7 @@ cargo clippy --all-targets -- -D warnings
 ### AI 助手
 
 - 左栏管理会话历史（新建/重命名/删除），右侧对话区支持追问、Markdown 渲染、引用来源、修改并重发和撤回。
-- 请求前自动检索最多 6 篇相关笔记片段（按命中词数与 IDF 排序）；新问题很短时沿用上一问检索词。
+- 请求前自动检索最多 6 篇相关笔记片段（按命中词数与 IDF 排序，过滤长问题中只命中单个短词的噪声）；只有“然后呢/没懂/再详细一点”等纯追问或“它/这个”等代词回指才复用上一问检索词，普通新短问题不继承旧话题；注入模型的笔记上下文限制为 6000 字符。
 - 支持 OpenAI 兼容的 tools/function calling 多轮调用：列/搜索/读取笔记、联网搜索、图片搜索（Bing images）、看板/列/卡片管理、新建/追加/覆盖笔记、移动卡片。
 - 只读工具自动执行；写入、覆盖、移动与看板变更在对话内显示确认卡片，由用户确认后才执行；删除看板/列会先软删除其中笔记再删结构。
 - 写作/配图请求默认要求模型把成稿写入应用内笔记；图片必须使用 `image_search` 返回的真实 URL，禁止空白占位链接。
@@ -220,7 +226,7 @@ Notable.exe "C:\path\to\note.md"
 3. 模型可直接输入任意模型名，切换预设会自动填入推荐模型；「自定义（OpenAI 兼容）」可接入任何 OpenAI 风格 `/chat/completions` 服务或代理。
 4. 接口地址填到 `/v1`（Gemini 为 `/v1beta`）即可；粘贴完整的 `/chat/completions` 或 `/messages` 会自动去掉；Ollama、LM Studio 和自定义服务可留空 API Key。
 5. API Key 按厂商分别保存在 Windows 凭据管理器，不写入 SQLite 或导出包；设置页只显示“已配置/未配置/无需 Key”，可随时清除当前厂商的 Key。
-6. AI 接口分组下方显示 API 额度：Notable AI 显示每日 Token 已用/上限/剩余（超出服务端额度会拒绝请求）；DeepSeek、Kimi / Moonshot、OpenRouter 显示账户余额（Moonshot 按接口地址自动区分国内 CNY / 国际 USD）；可点击“刷新额度”重新查询。
+6. AI 接口分组下方显示 API 额度：Notable AI 显示每日 Token 已用/上限/剩余（超出服务端额度会拒绝请求）；DeepSeek、Kimi / Moonshot、OpenRouter 显示账户余额（Moonshot 按接口地址自动区分国内 CNY / 国际 USD）。额度结果会缓存并立即回显，进入设置页无需等待重新查询；5 分钟内使用本地缓存，点击“刷新额度”可强制查询接口，更换 Key、AI 配置或登录/退出云账号会自动清空缓存。
 7. 联网搜索默认使用 Bing RSS；在设置中选择 Exa、Tavily、Brave Search、Serper 或 SearXNG 并保存对应 Key/地址后优先使用该提供商，失败或为空自动回退 Bing。搜索 Key 按提供商保存在 Windows 凭据管理器，不写入数据库或导出包。
 
 ### 已知限制
@@ -228,7 +234,8 @@ Notable.exe "C:\path\to\note.md"
 - 仅面向 Windows 10/11，当前打包目标为 MSI。
 - 搜索为 SQLite `LIKE` 子串匹配，不是 FTS / 语义检索；回收站侧栏搜索只过滤标题列表。
 - 看板列宽固定 320px；窗口最小尺寸 1000×640。
-- AI 检索召回有限且需要联网；Bing RSS 不可用时联网搜索退化为模型自身知识；所选搜索提供商失败或为空时会回退 Bing。
+- AI 检索基于本机关键词匹配，召回能力有限；Bing RSS 不可用时联网搜索退化为模型自身知识；所选搜索提供商失败或为空时会回退 Bing。
+- 云同步采用本地优先增量变更 + 周期加密快照检查点：冲突时生成整篇/整板“冲突副本”，不做行内自动合并；删除墓碑暂不自动清理；当前协议版本 3 不与旧同步数据兼容，换机需要导入同一云同步密钥；手动云端快照恢复已移除。
 - 看板专属笔记不进入普通笔记树，但可被搜索 / AI 检索；删除最后一张卡片后自动回到普通笔记树。
 - 导出数据包不包含 AI 对话/导学历史、回收站、设置与凭据，也不包含尚未实现的本地附件。
 - AI 可见性边界不是加密；已有的旧对话会冻结历史但不会自动删除历史内容；私有子树和例外策略只作用于应用内 AI 与 MCP 过滤。
@@ -239,15 +246,15 @@ Notable.exe "C:\path\to\note.md"
 
 实验性云服务代码在 `server/`，完整的分步说明、Caddy/Nginx 配置、systemd、Docker Compose、AI 代理和排障见 **[server/README.md](server/README.md)**。
 
-最短路径（单文件静态二进制，约 6MB，无需运行时依赖）：
+最短路径（单文件 Linux 静态二进制，无需运行时依赖）：
 
-1. 在本地把 `server/dist/notable-server-linux-x86_64` 和 `server/notable-server.service` 上传到 Linux 服务器。
+1. 在 Linux 或 WSL 中构建 `x86_64-unknown-linux-musl` 静态二进制（也可直接用 `server/Dockerfile` / `docker compose` 源码构建）；本地 Windows 可使用仓库根目录的 `update-server.ps1`，默认通过 WSL Fedora 构建并部署。
 2. 服务器上创建 `notable` 系统用户和 `/opt/notable-server/data`，把二进制安装到 `/opt/notable-server/notable-server` 并 `chown -R notable:notable /opt/notable-server`。
 3. 安装 `notable-server.service` 到 `/etc/systemd/system/`，执行 `sudo systemctl enable --now notable-server`，用 `curl http://127.0.0.1:8787/health` 验证。
 4. 用 Caddy 或 Nginx 把 `https://你的域名` 反向代理到 `127.0.0.1:8787`（Nginx 注意 `client_max_body_size 100m` 和 `proxy_buffering off`），防火墙只开放 80/443。
-5. Notable 设置 → 云服务（实验）填写 `https://你的域名`，注册/登录后即可自动同步；启用 AI 代理时在服务器配置 `NOTABLE_AI_BASE_URL` / `NOTABLE_AI_API_KEY`，客户端在 AI 接口选择“自定义（OpenAI 兼容）”，地址填 `https://你的域名/v1/ai`，API Key 填云访问令牌。
+5. Notable 设置 → 云服务（实验）填写 `https://你的域名`，注册/登录后即可启用增量同步与检查点快照；AI 代理、SMTP 邮箱验证、每日 Token 额度、快照保留数和用户管理在服务端 `/admin` 管理后台配置。客户端 AI 接口默认内置 **Notable AI**，无需手动填写模型或 API Key。
 
-数据目录（默认 `/opt/notable-server/data`）包含 `server.db` 和 `blobs/`，备份/迁移需整体复制。
+数据目录（默认 `/opt/notable-server/data`）包含 `server.db` 和 `blobs/`，备份/迁移需整体复制。当前同步协议版本为 3，升级协议或重置同步状态会清空旧同步基线、变更日志和快照检查点，但不会删除服务端用户账号和设置。
 
 ## API
 
@@ -278,7 +285,7 @@ Notable.exe --mcp
 欢迎提交 issue 和 pull request。开始前请阅读 `AGENTS.md`（面向 AI 编码代理和维护者的项目约定）。
 
 - 使用 **Bun**，不要使用 npm / yarn。
-- 改前端运行 `bun run build` + `bun run test`；改 Rust 运行 `cargo test` 和 `cargo clippy --all-targets -- -D warnings`。
+- 验证优先使用 `.\scripts\verify.ps1`：默认只运行改动相关的快速测试；发布前再加 `-Full` 运行 `bun run build` 和 `cargo clippy --all-targets -- -D warnings`。
 - UI 行为优先由维护者手测；不要提交自动化 UI 交互/截图调试代码，除非明确需要。
 - 不要删除 `src-tauri/icons` 或 `public/vditor`；不要清洗或改写用户笔记内容。
 - 数据库 schema 变更必须通过 `src-tauri/src/db.rs` 的 `prepare()` 迁移处理，保留现有用户数据。
@@ -296,9 +303,12 @@ src-tauri/
   src/db.rs           SQLite schema / 查询 / 迁移
   src/lib.rs          Tauri commands / 窗口 / AI
   src/package.rs      Markdown 数据包导出 / 导入
+  src/sync_merge.rs   云同步三方合并 / 链接 UID 规范化
   src/mcp.rs          MCP 服务 / stdio 桥
   tauri.conf.json     窗口、构建、bundle 配置
   capabilities/       Tauri 权限
+server/               云端同步服务（Rust axum + SQLite）
+scripts/              辅助脚本（verify.ps1 等）
 public/vditor/dist    Vditor 运行时资源（离线使用，必须保留）
 ```
 
