@@ -70,7 +70,7 @@ function onTitleEnter(e) {
 
 async function submit() {
   const t = title.value.trim()
-  if (!t || creating.value || state.studyLoading) return
+  if (!t || creating.value) return
   creating.value = true
   try {
     const rootNoteId = selectedNote.value?.id ?? null
@@ -195,7 +195,7 @@ async function submit() {
         <button class="ghost" :disabled="creating" @click="emit('close')">取消</button>
         <button
           class="primary"
-          :disabled="creating || !title.trim() || state.studyLoading"
+          :disabled="creating || !title.trim()"
           @click="submit"
         >
           开始学习

@@ -1,10 +1,11 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { listen } from '@tauri-apps/api/event'
 import { state, refreshTree, refreshBoards, reloadCurrentNote } from '../store.js'
 import * as api from '../lib/api.js'
 import { confirmDialog } from '../dialog.js'
 import { AI_PROVIDERS, findProvider, providerRequiresKey } from '../lib/aiProviders.js'
+import { SEARCH_PROVIDERS, findSearchProvider } from '../lib/searchProviders.js'
 import Icon from './Icon.vue'
 
 const provider = ref('deepseek')
@@ -20,18 +21,50 @@ const aiStatusLabel = computed(() => {
   if (!keyRequired.value) return '无需 Key'
   return hasSavedKey.value ? '已配置' : '未配置'
 })
-const apiProtocolHint = computed(() => {
-  if (provider.value === 'anthropic') return '使用 Anthropic Messages 原生协议。'
-  if (provider.value === 'gemini') return '使用 Gemini generateContent 原生协议。'
-  return '使用 OpenAI 兼容的 /chat/completions 协议。'
-})
 const autoSave = ref(state.autoSave)
 const autoSaveDelay = ref(Math.round(state.autoSaveDelay / 1000))
-const exaEnabled = ref(false)
-const exaKey = ref('')
-const searchConfig = ref({ exa_enabled: false, exa_has_key: false })
+const searchProvider = ref('bing')
+const searchBaseUrl = ref('')
+const searchKey = ref('')
+const searchConfig = ref({
+  provider: 'bing',
+  base_url: '',
+  has_key: false,
+  key_required: false
+})
+const currentSearchProvider = computed(() => findSearchProvider(searchProvider.value))
+const searchHasSavedKey = computed(
+  () =>
+    searchConfig.value.provider === searchProvider.value &&
+    Boolean(searchConfig.value.has_key)
+)
 const dataLocation = ref('app')
 const dataInfo = ref({ location: 'app', path: '', app_dir: '', install_dir: '' })
+const copyingRecoveryKey = ref(false)
+const initial = reactive({
+  aiProvider: provider.value,
+  aiBaseUrl: baseUrl.value,
+  aiModel: model.value,
+  searchProvider: searchProvider.value,
+  searchBaseUrl: searchBaseUrl.value,
+  autoSave: autoSave.value,
+  autoSaveDelay: Number(autoSaveDelay.value),
+  dataLocation: dataLocation.value
+})
+const aiProviderModified = computed(() => provider.value !== initial.aiProvider)
+const aiBaseModified = computed(() => baseUrl.value.trim() !== initial.aiBaseUrl.trim())
+const aiModelModified = computed(() => model.value.trim() !== initial.aiModel.trim())
+const aiKeyModified = computed(() => Boolean(apiKey.value.trim()))
+const searchProviderModified = computed(() => searchProvider.value !== initial.searchProvider)
+const searchBaseModified = computed(
+  () => searchBaseUrl.value.trim() !== initial.searchBaseUrl.trim()
+)
+const searchKeyModified = computed(() => Boolean(searchKey.value.trim()))
+const autoSaveModified = computed(() => autoSave.value !== initial.autoSave)
+const autoSaveDelayModified = computed(
+  () => Number(autoSaveDelay.value) !== Number(initial.autoSaveDelay)
+)
+const dataLocationModified = computed(() => dataLocation.value !== initial.dataLocation)
 const saving = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -182,13 +215,19 @@ onMounted(async () => {
     provider.value = findProvider(state.aiConfig.provider).id
     baseUrl.value = state.aiConfig.base_url
     model.value = state.aiConfig.model
+    initial.aiProvider = provider.value
+    initial.aiBaseUrl = baseUrl.value
+    initial.aiModel = model.value
   } catch (e) {
     error.value = String(e)
   }
   try {
     const cfg = await api.getSearchConfig()
     searchConfig.value = cfg
-    exaEnabled.value = Boolean(cfg.exa_enabled)
+    searchProvider.value = findSearchProvider(cfg.provider).id
+    searchBaseUrl.value = cfg.base_url || ''
+    initial.searchProvider = searchProvider.value
+    initial.searchBaseUrl = searchBaseUrl.value
   } catch (e) {
     if (!error.value) error.value = String(e)
   }
@@ -196,6 +235,7 @@ onMounted(async () => {
     const info = await api.getDataLocation()
     dataInfo.value = info
     dataLocation.value = info.location === 'install' ? 'install' : 'app'
+    initial.dataLocation = dataLocation.value
   } catch (e) {
     if (!error.value) error.value = String(e)
   }
@@ -248,6 +288,19 @@ async function copyMcpToken() {
   }
 }
 
+async function copyDatabaseRecoveryKey() {
+  copyingRecoveryKey.value = true
+  try {
+    const key = await api.getDatabaseRecoveryKey()
+    await navigator.clipboard.writeText(key)
+    showNotice('已复制恢复密钥')
+  } catch (e) {
+    error.value = String(e)
+  } finally {
+    copyingRecoveryKey.value = false
+  }
+}
+
 async function regenerateMcpTokenConfirm() {
   const ok = await confirmDialog({
     title: '重新生成 MCP Token',
@@ -269,7 +322,120 @@ async function regenerateMcpTokenConfirm() {
   }
 }
 
+let aiTimer = null
+let aiDirty = false
+let searchTimer = null
+let searchDirty = false
+
+async function applyAiConfig() {
+  const base = baseUrl.value.trim()
+  const modelName = model.value.trim()
+  if (!base || !modelName) {
+    error.value = '接口地址和模型不能为空'
+    return
+  }
+  error.value = ''
+  try {
+    await api.saveAiConfig(provider.value, base, modelName)
+    state.aiConfig = await api.getAiConfig()
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+
+function scheduleAiConfig() {
+  aiDirty = true
+  clearTimeout(aiTimer)
+  aiTimer = setTimeout(() => {
+    aiTimer = null
+    aiDirty = false
+    applyAiConfig()
+  }, 350)
+}
+
+function flushAiConfig() {
+  clearTimeout(aiTimer)
+  aiTimer = null
+  if (!aiDirty) return
+  aiDirty = false
+  applyAiConfig()
+}
+
+async function applyAiKey() {
+  const key = apiKey.value.trim()
+  if (!key) return
+  error.value = ''
+  try {
+    await api.saveApiKey(provider.value, key)
+    apiKey.value = ''
+    state.aiConfig = await api.getAiConfig()
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+
+async function applySearchConfig() {
+  const base = currentSearchProvider.value.needsUrl ? searchBaseUrl.value.trim() : ''
+  if (currentSearchProvider.value.needsUrl && !base) {
+    error.value = 'SearXNG 地址不能为空'
+    return
+  }
+  error.value = ''
+  try {
+    await api.saveSearchConfig(searchProvider.value, base)
+    searchConfig.value = await api.getSearchConfig()
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+
+function scheduleSearchConfig() {
+  searchDirty = true
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    searchTimer = null
+    searchDirty = false
+    applySearchConfig()
+  }, 500)
+}
+
+function flushSearchConfig() {
+  clearTimeout(searchTimer)
+  searchTimer = null
+  if (!searchDirty) return
+  searchDirty = false
+  applySearchConfig()
+}
+
+async function applySearchKey() {
+  const key = searchKey.value.trim()
+  if (!key || searchProvider.value === 'bing') return
+  error.value = ''
+  try {
+    await api.saveSearchApiKey(searchProvider.value, key)
+    searchKey.value = ''
+    searchConfig.value = await api.getSearchConfig()
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+
+function flushPendingSettings() {
+  flushAiConfig()
+  flushSearchConfig()
+  applyAiKey()
+  applySearchKey()
+}
+
+watch(autoSave, (on) => {
+  state.autoSave = on
+})
+watch(autoSaveDelay, (delay) => {
+  state.autoSaveDelay = Number(delay) * 1000
+})
+
 onBeforeUnmount(() => {
+  flushPendingSettings()
   clearNoticeTimer()
   unlistenExport?.()
   unlistenExport = null
@@ -291,33 +457,6 @@ async function run(fn) {
   }
 }
 
-async function save() {
-  error.value = ''
-  notice.value = ''
-  if (!baseUrl.value.trim() || !model.value.trim()) {
-    error.value = '接口地址和模型不能为空'
-    return
-  }
-  await run(async () => {
-    const targetLocation = dataLocation.value === 'install' ? 'install' : 'app'
-    if (targetLocation !== dataInfo.value.location) {
-      const info = await api.setDataLocation(targetLocation)
-      dataInfo.value = info
-    }
-    await api.saveAiConfig(provider.value, baseUrl.value.trim(), model.value.trim())
-    if (apiKey.value.trim()) await api.saveApiKey(provider.value, apiKey.value.trim())
-    apiKey.value = ''
-    await api.saveSearchConfig(exaEnabled.value)
-    if (exaKey.value.trim()) await api.saveExaApiKey(exaKey.value.trim())
-    exaKey.value = ''
-    searchConfig.value = await api.getSearchConfig()
-    state.aiConfig = await api.getAiConfig()
-    state.autoSave = autoSave.value
-    state.autoSaveDelay = Number(autoSaveDelay.value) * 1000
-    showNotice('已保存')
-  })
-}
-
 const clearKey = () =>
   run(async () => {
     await api.saveApiKey(provider.value, '')
@@ -334,12 +473,42 @@ function onProviderChange(e) {
     baseUrl.value = next.base
     model.value = next.model
   }
+  clearTimeout(aiTimer)
+  aiTimer = null
+  aiDirty = false
+  applyAiConfig()
 }
 
-const clearExaKey = () =>
+function onSearchProviderChange(e) {
+  const next = findSearchProvider(e.target.value)
+  searchProvider.value = next.id
+  searchKey.value = ''
+  clearTimeout(searchTimer)
+  searchTimer = null
+  searchDirty = false
+  applySearchConfig()
+}
+
+async function applyDataLocation(location) {
+  if (location === dataInfo.value.location) {
+    dataLocation.value = location
+    return
+  }
+  const previous = dataLocation.value
+  dataLocation.value = location
+  const ok = await run(async () => {
+    const info = await api.setDataLocation(location)
+    dataInfo.value = info
+    dataLocation.value = info.location === 'install' ? 'install' : 'app'
+    showNotice('存储位置已更新')
+  })
+  if (!ok) dataLocation.value = previous
+}
+
+const clearSearchKey = () =>
   run(async () => {
-    await api.saveExaApiKey('')
-    exaKey.value = ''
+    await api.saveSearchApiKey(searchProvider.value, '')
+    searchKey.value = ''
     searchConfig.value = await api.getSearchConfig()
     showNotice('已清除')
   })
@@ -484,6 +653,7 @@ async function openDataDir() {
               <label for="ai-provider">接口提供商</label>
               <select
                 id="ai-provider"
+                :class="{ 'setting-modified': aiProviderModified }"
                 :value="provider"
                 :disabled="saving"
                 @change="onProviderChange"
@@ -498,8 +668,11 @@ async function openDataDir() {
               <input
                 id="ai-model"
                 v-model="model"
+                :class="{ 'setting-modified': aiModelModified }"
                 autocomplete="off"
                 :placeholder="currentProvider.model || '模型名称'"
+                @input="scheduleAiConfig"
+                @change="flushAiConfig"
               />
             </div>
           </div>
@@ -508,23 +681,25 @@ async function openDataDir() {
             <input
               id="ai-base"
               v-model="baseUrl"
+              :class="{ 'setting-modified': aiBaseModified }"
               autocomplete="off"
               :placeholder="currentProvider.base || 'https://example.com/v1'"
+              @input="scheduleAiConfig"
+              @change="flushAiConfig"
             />
-            <span class="field-hint">{{ apiProtocolHint }}</span>
           </div>
           <div class="settings-field">
             <label for="ai-key">API Key</label>
             <input
               id="ai-key"
               v-model="apiKey"
+              :class="{ 'setting-modified': aiKeyModified }"
               type="password"
               autocomplete="off"
               :placeholder="keyRequired ? '留空则保持不变' : '本地 / 自定义服务可留空'"
+              @change="applyAiKey"
+              @keydown.enter.prevent="applyAiKey"
             />
-            <span class="field-hint"
-              >Key 按厂商分别保存在 Windows 凭据管理器，不写入数据库或导出包。</span
-            >
           </div>
           <div v-if="hasSavedKey" class="settings-field-actions">
             <button class="settings-btn danger" :disabled="saving" @click="clearKey">
@@ -535,38 +710,65 @@ async function openDataDir() {
 
         <div class="settings-group">
           <span class="settings-group-title">联网搜索</span>
-          <label class="settings-check">
-            <input
-              v-model="exaEnabled"
-              type="checkbox"
-              class="settings-check-input"
-              :disabled="saving"
-            />
-            <span class="settings-check-box" aria-hidden="true">
-              <Icon v-if="exaEnabled" name="check" :size="12" />
-            </span>
-            <span>使用 Exa 搜索（可选）</span>
-          </label>
           <div class="settings-field">
-            <label for="exa-key">Exa API Key</label>
+            <label for="search-provider">搜索提供商</label>
+            <select
+              id="search-provider"
+              :class="{ 'setting-modified': searchProviderModified }"
+              :value="searchProvider"
+              :disabled="saving"
+              @change="onSearchProviderChange"
+            >
+              <option v-for="p in SEARCH_PROVIDERS" :key="p.id" :value="p.id">
+                {{ p.name }}
+              </option>
+            </select>
+          </div>
+          <div v-if="currentSearchProvider.needsUrl" class="settings-field">
+            <label for="searxng-url">SearXNG 地址</label>
             <input
-              id="exa-key"
-              v-model="exaKey"
-              type="password"
+              id="searxng-url"
+              v-model="searchBaseUrl"
+              :class="{ 'setting-modified': searchBaseModified }"
               autocomplete="off"
-              placeholder="留空则保持不变"
+              placeholder="https://searx.example.com"
+              @input="scheduleSearchConfig"
+              @change="flushSearchConfig"
             />
           </div>
-          <div v-if="searchConfig.exa_has_key" class="settings-field-actions">
-            <button class="settings-btn danger" :disabled="saving" @click="clearExaKey">
-              <Icon name="trash" :size="13" /> 清除已保存的 Exa Key
+          <div v-if="searchProvider !== 'bing'" class="settings-field">
+            <label for="search-api-key">
+              {{ currentSearchProvider.name }} API Key{{
+                currentSearchProvider.requiresKey ? '' : '（可选）'
+              }}
+            </label>
+            <input
+              id="search-api-key"
+              v-model="searchKey"
+              :class="{ 'setting-modified': searchKeyModified }"
+              type="password"
+              autocomplete="off"
+              :placeholder="
+                searchHasSavedKey
+                  ? '已保存，留空则保持不变'
+                  : currentSearchProvider.requiresKey
+                    ? '输入 API Key'
+                    : '可选'
+              "
+              @change="applySearchKey"
+              @keydown.enter.prevent="applySearchKey"
+            />
+          </div>
+          <div v-if="searchHasSavedKey" class="settings-field-actions">
+            <button class="settings-btn danger" :disabled="saving" @click="clearSearchKey">
+              <Icon name="trash" :size="13" /> 清除已保存的 {{ currentSearchProvider.name }} Key
             </button>
           </div>
         </div>
 
         <div class="settings-group">
           <span class="settings-group-title">编辑</span>
-          <label class="settings-check">
+          <label class="settings-check" :class="{ 'setting-modified': autoSaveModified }">
             <input
               v-model="autoSave"
               type="checkbox"
@@ -580,7 +782,12 @@ async function openDataDir() {
           </label>
           <div class="settings-field">
             <label for="auto-save-delay">等待间隔</label>
-            <select id="auto-save-delay" v-model.number="autoSaveDelay" :disabled="saving || !autoSave">
+            <select
+              id="auto-save-delay"
+              v-model.number="autoSaveDelay"
+              :class="{ 'setting-modified': autoSaveDelayModified }"
+              :disabled="saving || !autoSave"
+            >
               <option :value="1">1 秒</option>
               <option :value="2">2 秒</option>
               <option :value="3">3 秒</option>
@@ -779,14 +986,18 @@ async function openDataDir() {
           <span class="settings-group-title">本地数据</span>
           <div class="settings-field">
             <span class="settings-field-label">存储位置</span>
-            <div class="settings-radio-grid">
+            <div
+              class="settings-radio-grid"
+              :class="{ 'setting-modified': dataLocationModified }"
+            >
               <label class="settings-radio">
                 <input
-                  v-model="dataLocation"
                   type="radio"
                   name="data-location"
                   value="app"
+                  :checked="dataLocation === 'app'"
                   :disabled="saving"
+                  @change="applyDataLocation('app')"
                 />
                 <span class="settings-radio-text">
                   <strong>应用数据目录（默认）</strong>
@@ -795,11 +1006,12 @@ async function openDataDir() {
               </label>
               <label class="settings-radio">
                 <input
-                  v-model="dataLocation"
                   type="radio"
                   name="data-location"
                   value="install"
+                  :checked="dataLocation === 'install'"
                   :disabled="saving"
+                  @change="applyDataLocation('install')"
                 />
                 <span class="settings-radio-text">
                   <strong>安装目录</strong>
@@ -811,6 +1023,23 @@ async function openDataDir() {
           <div class="settings-row">
             <button class="settings-btn" :disabled="saving" @click="openDataDir">
               <Icon name="folder" :size="13" /> 打开数据目录
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="settings-group-head">
+            <span class="settings-group-title">数据库加密</span>
+            <span class="status-badge on">已加密</span>
+          </div>
+          <div class="settings-row">
+            <button
+              class="settings-btn"
+              :disabled="copyingRecoveryKey"
+              @click="copyDatabaseRecoveryKey"
+            >
+              <Icon name="save" :size="13" />
+              {{ copyingRecoveryKey ? '复制中…' : '复制恢复密钥' }}
             </button>
           </div>
         </div>
@@ -871,11 +1100,8 @@ async function openDataDir() {
         </div>
 
         <p v-if="error" class="settings-error">{{ error }}</p>
-        <div class="settings-actions">
-          <span v-if="notice" class="settings-saved">{{ notice }}</span>
-          <button class="primary" :disabled="saving" @click="save">
-            <Icon name="check" :size="14" /> {{ saving ? '保存中…' : '保存设置' }}
-          </button>
+        <div v-if="notice" class="settings-actions">
+          <span class="settings-saved">{{ notice }}</span>
         </div>
       </div>
     </div>

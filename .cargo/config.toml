@@ -1,0 +1,2 @@
+[env]
+OPENSSL_SRC_PERL = { value = "scripts/openssl-perl.cmd", relative = true }

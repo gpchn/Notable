@@ -70,10 +70,14 @@ export const saveAiConfig = (provider, baseUrl, model) =>
   invoke('save_ai_config', { provider, baseUrl, model })
 export const saveApiKey = (provider, key) => invoke('save_api_key', { provider, key })
 export const getSearchConfig = () => invoke('get_search_config')
-export const saveSearchConfig = (exaEnabled) => invoke('save_search_config', { exaEnabled })
-export const saveExaApiKey = (key) => invoke('save_exa_api_key', { key })
+export const saveSearchConfig = (provider, baseUrl = '') =>
+  invoke('save_search_config', { provider, baseUrl })
+export const saveSearchApiKey = (provider, key) =>
+  invoke('save_search_api_key', { provider, key })
 export const getDataLocation = () => invoke('get_data_location')
 export const setDataLocation = (location) => invoke('set_data_location', { location })
+export const unlockDatabase = (key) => invoke('unlock_database', { key })
+export const getDatabaseRecoveryKey = () => invoke('get_database_recovery_key')
 export const pickOpenPath = (options) => invoke('plugin:dialog|open', { options })
 export const exportMarkdown = (destination, excludePrivate = false) =>
   invoke('export_markdown', { destination, excludePrivate })

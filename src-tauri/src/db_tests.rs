@@ -490,13 +490,14 @@ fn open_file_persists_data_and_applies_pragmas_on_reopen() {
         std::process::id(),
         now_ms()
     ));
+    let key = generate_key_hex().unwrap();
     let id;
     {
-        let conn = open(&path).unwrap();
+        let conn = open_encrypted(&path, &key).unwrap();
         id = mk(&conn, "持久化", None);
     }
     {
-        let conn = open(&path).unwrap();
+        let conn = open_encrypted(&path, &key).unwrap();
         assert_eq!(get_note(&conn, id).unwrap().unwrap().title, "持久化");
         assert_eq!(list_boards(&conn).unwrap().len(), 1);
         let mode: String = conn
@@ -981,5 +982,70 @@ fn redacts_hidden_link_with_nested_label_brackets() {
     hidden.insert(7);
     let out = redact_hidden_links_with_set("[见 [秘密] 说明](note:7) 和 [可见](note:8)", &hidden);
     assert_eq!(out, "[已隐藏笔记] 和 [可见](note:8)");
+}
+
+fn temp_enc_db(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "notable_enc_{name}_{}_{}.db",
+        std::process::id(),
+        now_ms()
+    ));
+    remove_db_files(&path);
+    path
+}
+
+#[test]
+fn encrypted_db_roundtrip_and_wrong_key_fails() {
+    let path = temp_enc_db("roundtrip");
+    let key = generate_key_hex().unwrap();
+    assert_eq!(key.len(), 64);
+    assert_eq!(normalize_key_hex(&key).unwrap(), key);
+    assert!(normalize_key_hex("not-a-key").is_err());
+    {
+        let conn = open_encrypted(&path, &key).unwrap();
+        create_note(&conn, None, "secret title", "secret body").unwrap();
+        assert_eq!(list_tree(&conn).unwrap()[0].title, "secret title");
+    }
+    assert_eq!(detect_file_kind(&path), DbFileKind::Encrypted);
+    let raw = std::fs::read(&path).unwrap();
+    assert!(!raw.windows(12).any(|w| w == b"secret title"));
+    let wrong = "f".repeat(64);
+    assert!(open_encrypted(&path, &wrong).is_err());
+    {
+        let conn = open_encrypted(&path, &key).unwrap();
+        let notes = list_tree(&conn).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "secret title");
+        let note = get_note(&conn, notes[0].id).unwrap().unwrap();
+        assert_eq!(note.content, "secret body");
+    }
+    remove_db_files(&path);
+}
+
+#[test]
+fn plaintext_db_is_migrated_to_encrypted() {
+    let path = temp_enc_db("migrate");
+    {
+        let conn = Connection::open(&path).unwrap();
+        prepare(&conn).unwrap();
+        create_note(&conn, None, "legacy title", "legacy secret body").unwrap();
+    }
+    assert_eq!(detect_file_kind(&path), DbFileKind::Plaintext);
+    let key = generate_key_hex().unwrap();
+    encrypt_plaintext_database(&path, &key).unwrap();
+    assert_eq!(detect_file_kind(&path), DbFileKind::Encrypted);
+    assert!(!sidecar(&path, ".enc.tmp").exists());
+    assert!(!sidecar(&path, "-wal").exists());
+    let raw = std::fs::read(&path).unwrap();
+    assert!(!raw.windows(12).any(|w| w == b"legacy title"));
+    {
+        let conn = open_encrypted(&path, &key).unwrap();
+        let notes = list_tree(&conn).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "legacy title");
+        let note = get_note(&conn, notes[0].id).unwrap().unwrap();
+        assert_eq!(note.content, "legacy secret body");
+    }
+    remove_db_files(&path);
 }
 

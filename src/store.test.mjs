@@ -1448,8 +1448,8 @@ test('study message recall, edit, guards and stale selection', async () => {
   state.currentId = 1
   state.backlinks = [{ id: 2 }]
   assert.equal(await openStudyNote(999), false)
-  assert.equal(state.note, null)
-  assert.equal(state.currentId, null)
+  assert.equal(state.note.id, 1)
+  assert.equal(state.currentId, 1)
   await withBackend({ backlinks: () => { throw new Error('links boom') } }, async () => {
     assert.equal(await openStudyNote(note), true)
     assert.equal(state.expanded[parent], true)
@@ -1594,11 +1594,10 @@ test('backend failures show alerts and keep previous state', async () => {
     assert.equal(state.chatLoading, false)
   })
   assert.ok(sid)
-  state.chatLoading = true
-  assert.equal(await selectChatSession(sid), false)
-  assert.equal(await newChatSession(), null)
-  assert.equal(await deleteChatSession(sid), false)
-  state.chatLoading = false
+  assert.equal(await selectChatSession(sid), true)
+  const otherSid = await newChatSession()
+  assert.ok(otherSid)
+  assert.equal(await deleteChatSession(otherSid), true)
 
   await reset()
   assert.equal(await createStudySession({ title: '   ' }), null)
@@ -1649,4 +1648,141 @@ test('selectChatSession restores previous conversation on load failure and autoS
   state.autoSaveDelay = 5000
   await nextTick()
   assert.equal(lsData.get('notable.autoSaveDelay'), '5000')
+})
+
+test('chat streaming keeps running while switching sessions', async () => {
+  const id1 = await newChatSession()
+  const id2 = await newChatSession()
+  await selectChatSession(id1)
+  let release
+  const reply = new Promise((resolve) => {
+    release = resolve
+  })
+  await withBackend({ ai_chat_tools: () => reply }, async () => {
+    const sending = sendChatMessage('第一边')
+    await tick()
+    assert.equal(state.chatCurrentId, id1)
+    assert.equal(state.chatLoading, true)
+    assert.ok(state.chatMessages.some((m) => m.streaming))
+
+    await selectChatSession(id2)
+    assert.equal(state.chatCurrentId, id2)
+    assert.equal(state.chatLoading, false)
+    assert.equal(state.chatMessages.length, 0)
+    assert.ok(!state.chatMessages.some((m) => m.streaming))
+    assert.equal(await deleteChatSession(id1), false)
+
+    await selectChatSession(id1)
+    assert.equal(state.chatLoading, true)
+    assert.ok(state.chatMessages.some((m) => m.streaming))
+
+    await selectChatSession(id2)
+    release({ content: '回复完成', tool_calls: [] })
+    await sending
+    await tick()
+    assert.equal(state.chatCurrentId, id2)
+    assert.equal(state.chatLoading, false)
+    assert.ok(!state.chatMessages.some((m) => m.content === '回复完成'))
+
+    await selectChatSession(id1)
+    assert.ok(state.chatMessages.some((m) => m.content === '回复完成'))
+    assert.equal(state.chatLoading, false)
+  })
+})
+
+test('new chat is allowed during streaming', async () => {
+  const id1 = await newChatSession()
+  let release
+  const reply = new Promise((resolve) => {
+    release = resolve
+  })
+  await withBackend({ ai_chat_tools: () => reply }, async () => {
+    const sending = sendChatMessage('长回答')
+    await tick()
+    const id2 = await newChatSession()
+    assert.ok(id2 && id2 !== id1)
+    assert.equal(state.chatCurrentId, id2)
+    assert.equal(state.chatLoading, false)
+    release({ content: '完成', tool_calls: [] })
+    await sending
+  })
+})
+
+test('selecting a study session with a missing root commits the session state', async () => {
+  const root1 = backend.seedNote('学习根一')
+  const root2 = backend.seedNote('学习根二')
+  const id1 = backend.handle('create_study_session', {
+    title: '学习一',
+    goal: '',
+    rootNoteId: root1,
+    webSearch: true
+  })
+  const id2 = backend.handle('create_study_session', {
+    title: '学习二',
+    goal: '',
+    rootNoteId: root2,
+    webSearch: true
+  })
+  await refreshTree()
+  await refreshStudySessions()
+  await selectStudySession(id1)
+  assert.ok(state.note)
+  backend.handle('delete_note', { id: root2 })
+  await refreshTree()
+  assert.equal(await selectStudySession(id2), true)
+  assert.equal(state.studyCurrentId, id2)
+  assert.equal(state.note, null)
+})
+
+test('study streaming keeps running while switching sessions', async () => {
+  const root1 = backend.seedNote('学习根一')
+  const root2 = backend.seedNote('学习根二')
+  const id1 = backend.handle('create_study_session', {
+    title: '学习一',
+    goal: '',
+    rootNoteId: root1,
+    webSearch: true
+  })
+  const id2 = backend.handle('create_study_session', {
+    title: '学习二',
+    goal: '',
+    rootNoteId: root2,
+    webSearch: true
+  })
+  await refreshTree()
+  await refreshStudySessions()
+  await selectStudySession(id1)
+  let release
+  const reply = new Promise((resolve) => {
+    release = resolve
+  })
+  await withBackend({ ai_chat: () => reply, web_search: () => [] }, async () => {
+    const sending = sendStudyMessage('问题一')
+    await tick()
+    assert.equal(state.studyCurrentId, id1)
+    assert.equal(state.studyLoading, true)
+    assert.ok(state.studyMessages.some((m) => m.streaming))
+
+    await selectStudySession(id2)
+    assert.equal(state.studyCurrentId, id2)
+    assert.equal(state.studyLoading, false)
+    assert.ok(!state.studyMessages.some((m) => m.streaming))
+    assert.equal(await deleteStudySession(id1), false)
+
+    await selectStudySession(id1)
+    assert.equal(state.studyLoading, true)
+    assert.ok(state.studyMessages.some((m) => m.streaming))
+
+    await selectStudySession(id2)
+    release('学习回复')
+    await sending
+    await tick()
+    assert.equal(state.studyCurrentId, id2)
+    assert.equal(state.studyLoading, false)
+    assert.ok(!state.studyMessages.some((m) => m.content === '学习回复'))
+
+    await selectStudySession(id1)
+    assert.ok(state.studyMessages.some((m) => m.content === '学习回复'))
+    assert.equal(state.studyLoading, false)
+  })
 })

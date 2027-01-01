@@ -1,6 +1,6 @@
 # Notable
 
-[![Version](https://img.shields.io/badge/version-0.3.3-blue)](https://github.com/gpchn/Notable)
+[![Version](https://img.shields.io/badge/version-0.3.4-blue)](https://github.com/gpchn/Notable)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)](#install)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB)](https://tauri.app)
 [![Vue](https://img.shields.io/badge/Vue-3-42b883)](https://vuejs.org)
@@ -28,16 +28,17 @@ Notable 是一个面向 Windows 的本地优先个人知识工作台，把 Markd
   - [AI 配置](#ai-配置)
   - [已知限制](#已知限制)
 - [API](#api)
+- [更新日志](CHANGELOG.md)
 - [Maintainers](#maintainers)
 - [Contributing](#contributing)
 - [License](#license)
 
 ## Security
 
-- **数据只在本机**：`notable.db` 使用 SQLite WAL 模式，默认位于 `%APPDATA%\com.notable.app`；可在设置中切换到安装目录，切换时自动迁移数据库。应用没有账号、云同步或遥测。
-- **API Key 不进数据库**：AI 接口 Key 按厂商分别保存在 Windows 凭据管理器（service `notable`，user `ai_api_key_<provider>`），Exa Key 同理（user `exa_api_key`）；设置页和导出包都拿不到 Key 明文。
-- **AI 请求会离开本机**：内置 AI 助手和 AI 导学会把所需上下文发送到你在设置中配置的接口（OpenAI 兼容、Anthropic Messages 或 Gemini 原生协议）；启用 Exa 时还会请求 `api.exa.ai`，联网搜索使用 Bing RSS 并抓取结果页面。
-- **AI 可见性边界不是加密**：笔记树的私密子树（`private`）和单笔记 `allow` / `deny` 例外只控制应用内 AI、导学和 MCP 的检索/工具/上下文，不加密文件，也不会阻止本机其他程序或 Windows 账户下的其他进程读取数据库。
+- **数据只在本机**：`notable.db` 使用 SQLCipher 整库加密（AES-256，WAL 日志同样加密），默认位于 `%APPDATA%\com.notable.app`；可在设置中切换到安装目录，切换时自动迁移数据库。应用没有账号、云同步或遥测。随机数据库密钥保存在 Windows 凭据管理器（user `db_encryption_key`），启动自动解锁；设置页可复制恢复密钥，换机或重装系统前请自行备份，丢失密钥无法恢复数据。首次升级会自动将现有明文库迁移为加密库并清理明文残留。
+- **API Key 不进数据库**：AI 接口 Key 按厂商分别保存在 Windows 凭据管理器（service `notable`，user `ai_api_key_<provider>`）；搜索提供商 Key 同样保存在凭据管理器（Exa 沿用 `exa_api_key`，其他为 `search_api_key_<provider>`）；设置页和导出包都拿不到 Key 明文。
+- **AI 请求会离开本机**：内置 AI 助手和 AI 导学会把所需上下文发送到你在设置中配置的接口（OpenAI 兼容、Anthropic Messages 或 Gemini 原生协议）；联网搜索默认使用 Bing RSS 并抓取结果页面，也可选 Exa、Tavily、Brave Search、Serper 或自建 SearXNG，所选提供商的请求会发送到其服务地址。
+- **AI 可见性边界**：笔记树的私密子树（`private`）和单笔记 `allow` / `deny` 例外只控制应用内 AI、导学和 MCP 的检索/工具/上下文；磁盘上的数据库整体由 SQLCipher 加密，但同一 Windows 账户下能访问凭据管理器的程序仍可能取得密钥。
 - **MCP 默认关闭**：启用后只监听 `127.0.0.1` 随机端口，要求 Bearer Token 并校验 Host/Origin；写操作必须在 Notable 窗口内逐次确认，不暴露永久删除、清空回收站、导入导出、设置与凭据。
 - **外部链接与嵌入内容**：Markdown 中的外部 `http/https` 链接通过系统浏览器打开；笔记支持原样保存和渲染用户编写的 HTML、iframe 等嵌入内容（不做清洗）。
 - **导出数据包不包含凭据**：数据包只导出活跃知识数据，不包含 API Key、机器设置、AI 对话、导学历史或回收站内容；勾选“导出时排除私密区”时会省略对 AI 不可见的笔记并脱敏指向它们的链接。
@@ -46,7 +47,7 @@ Notable 是一个面向 Windows 的本地优先个人知识工作台，把 Markd
 
 Notable 的定位是给非开发者的“本地优先、开箱即用”一体化知识工作台：不追求插件生态，不绑定某一个云端 AI，也不做代码 Agent 或复杂编辑器。它把数据可迁移性（Markdown 数据包 + 稳定 UUID + 双向链接还原）、受控 AI 访问（隐藏隔离 + 写操作确认）和外部 Agent 连接（MCP）作为长期的数据层能力来维护。
 
-当前版本：`0.3.3`。
+当前版本：`0.3.4`。更新内容见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## Install
 
@@ -141,13 +142,14 @@ cargo clippy --all-targets -- -D warnings
 
 ### 设置、自动保存与快捷键
 
-设置页是右侧独立页面，再次点击活动栏齿轮返回进入设置前的视图。包含：
+设置页是右侧独立页面，修改后直接生效，无需点击保存；再次点击活动栏齿轮返回进入设置前的视图。包含：
 
 - **AI 接口**：接口提供商预设、接口地址、模型、API Key（合并为一个分组）。内置 DeepSeek、OpenAI、Anthropic Claude、Google Gemini、通义千问、Kimi、智谱 GLM、豆包、硅基流动、OpenRouter、Groq、xAI、MiniMax、阶跃星辰、百度千帆、腾讯混元、讯飞星火、Ollama、LM Studio 和自定义 OpenAI 兼容接口；Claude 与 Gemini 走各自原生协议并支持工具调用与流式输出。AI 回答会逐字流式显示；支持推理输出的模型会以固定高度的单行滚动条显示最新思考过程；可用 Mermaid 代码块绘制深色主题流程图/结构图/时序图，并支持滚轮缩放、拖拽平移、重置和聊天区放大查看；参考来源默认折叠为“参考 N 条”，点击后可展开查看。
-- **联网搜索**：默认 Bing；可勾选启用 Exa 并填写 Exa Key，Exa 失败或为空时自动回退 Bing。
+- **联网搜索**：默认 Bing RSS，可选 Exa、Tavily、Brave Search、Serper (Google) 或自建 SearXNG（需填写实例地址并开启 JSON 输出）；所选提供商失败或结果为空时自动回退 Bing。
 - **编辑**：自动保存开关与等待间隔（1 / 2 / 3 / 5 / 10 秒，默认 1 秒，持久化到 localStorage）；中文输入法组合期间会推迟自动保存。
 - **导入导出**：导出数据包、导入数据包预览、导入外部 `.md`。
 - **本地数据**：应用数据目录 / 安装目录切换、打开数据目录。
+- **数据库加密**：数据库已使用 SQLCipher 加密，可复制恢复密钥用于换机或重装系统后解锁。
 - **外部连接（MCP）**：启用本地 MCP 服务、复制 stdio 配置、复制 HTTP Token、重新生成 Token。
 
 自动保存关闭时仍可手动保存；切换笔记、切到看板/AI 助手/AI 导学会先 flush 待保存内容，保存失败会停在原笔记；关闭标签或窗口时有未保存修改会弹窗选择“保存并关闭 / 不保存 / 取消”。
@@ -214,14 +216,14 @@ Notable.exe "C:\path\to\note.md"
 2. 模型可直接输入任意模型名，切换预设会自动填入推荐模型；「自定义（OpenAI 兼容）」可接入任何 OpenAI 风格 `/chat/completions` 服务或代理。
 3. 接口地址填到 `/v1`（Gemini 为 `/v1beta`）即可；粘贴完整的 `/chat/completions` 或 `/messages` 会自动去掉；Ollama、LM Studio 和自定义服务可留空 API Key。
 4. API Key 按厂商分别保存在 Windows 凭据管理器，不写入 SQLite 或导出包；设置页只显示“已配置/未配置/无需 Key”，可随时清除当前厂商的 Key。
-5. 联网搜索默认使用 Bing RSS；在设置中启用 Exa 并保存 Exa Key 后优先使用 Exa，失败或为空自动回退 Bing。
+5. 联网搜索默认使用 Bing RSS；在设置中选择 Exa、Tavily、Brave Search、Serper 或 SearXNG 并保存对应 Key/地址后优先使用该提供商，失败或为空自动回退 Bing。搜索 Key 按提供商保存在 Windows 凭据管理器，不写入数据库或导出包。
 
 ### 已知限制
 
 - 仅面向 Windows 10/11，当前打包目标为 MSI。
 - 搜索为 SQLite `LIKE` 子串匹配，不是 FTS / 语义检索；回收站侧栏搜索只过滤标题列表。
 - 看板列宽固定 320px；窗口最小尺寸 1000×640。
-- AI 检索召回有限且需要联网；Bing RSS 不可用时联网搜索退化为模型自身知识；Exa 可回退 Bing。
+- AI 检索召回有限且需要联网；Bing RSS 不可用时联网搜索退化为模型自身知识；所选搜索提供商失败或为空时会回退 Bing。
 - 看板专属笔记不进入普通笔记树，但可被搜索 / AI 检索；删除最后一张卡片后自动回到普通笔记树。
 - 导出数据包不包含 AI 对话/导学历史、回收站、设置与凭据，也不包含尚未实现的本地附件。
 - AI 可见性边界不是加密；已有的旧对话会冻结历史但不会自动删除历史内容；私有子树和例外策略只作用于应用内 AI 与 MCP 过滤。

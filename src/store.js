@@ -1,6 +1,11 @@
 import { reactive, watch } from 'vue'
 import * as api from './lib/api.js'
-import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge.js'
+import {
+  flushPending,
+  hasPendingChanges,
+  discardPending,
+  waitForSaving
+} from './lib/saveBridge.js'
 import { topLevelIds } from './lib/selection.js'
 import { retrieve, SYSTEM_PROMPT, STUDY_SYSTEM_PROMPT, cleanNoteTitle } from './lib/ai.js'
 import {
@@ -102,9 +107,50 @@ export const state = reactive({
 })
 let openSeq = 0
 let boardSeq = 0
+
+export function cancelPendingNoteOpen() {
+  openSeq++
+}
 let chatSeq = 0
 let studySeq = 0
 let graphSeq = 0
+let creatingChatSession = false
+const activeChatSessions = new Set()
+const chatLiveMessages = new Map()
+const activeStudySessions = new Set()
+const studyLiveMessages = new Map()
+
+function syncChatLoading() {
+  state.chatLoading =
+    state.chatCurrentId != null && activeChatSessions.has(state.chatCurrentId)
+}
+
+function syncStudyLoading() {
+  state.studyLoading =
+    state.studyCurrentId != null && activeStudySessions.has(state.studyCurrentId)
+}
+
+function endChatSession(sid) {
+  if (sid != null) {
+    activeChatSessions.delete(sid)
+    chatLiveMessages.delete(sid)
+  }
+  syncChatLoading()
+}
+
+function endStudySession(sid) {
+  if (sid != null) {
+    activeStudySessions.delete(sid)
+    studyLiveMessages.delete(sid)
+  }
+  syncStudyLoading()
+}
+
+function removeMessagesWhere(target, predicate) {
+  for (let i = target.length - 1; i >= 0; i--) {
+    if (predicate(target[i])) target.splice(i, 1)
+  }
+}
 
 const findNote = (id) => state.flat.find((n) => n.id === id)
 const noteExists = (id) => state.flat.some((n) => n.id === id)
@@ -311,6 +357,10 @@ export async function openNote(id, keepView = false) {
 export async function closeTab(id) {
   const idx = state.openTabs.indexOf(id)
   if (idx < 0) return
+  if (state.currentId === id) {
+    const waiting = waitForSaving()
+    if (waiting) await waiting
+  }
   if (state.currentId === id && hasPendingChanges()) {
     const choice = await saveChoiceDialog()
     if (!choice || choice === 'cancel') return
@@ -722,6 +772,7 @@ export async function refreshChatSessions(silent = false) {
   if (state.chatCurrentId != null && !state.chatSessions.some((s) => s.id === state.chatCurrentId)) {
     state.chatCurrentId = null
     state.chatMessages = []
+    syncChatLoading()
   }
   return true
 }
@@ -782,18 +833,28 @@ async function nameChatSession(sessionId, seedText, force = false) {
 }
 
 export async function selectChatSession(id) {
-  if (state.chatLoading) return false
   const seq = ++chatSeq
   const prevId = state.chatCurrentId
   const prevMessages = state.chatMessages
+  if (prevId != null && activeChatSessions.has(prevId)) {
+    chatLiveMessages.set(prevId, prevMessages)
+  }
+  const cached = chatLiveMessages.get(id)
   state.chatCurrentId = id
+  if (cached) {
+    state.chatMessages = cached
+    syncChatLoading()
+    return true
+  }
   state.chatMessages = []
+  syncChatLoading()
   try {
     const msgs = await api.listChatMessages(id)
     if (seq === chatSeq) {
-      state.chatMessages = msgs
+      const live = chatLiveMessages.get(id)
+      state.chatMessages = live || msgs
       const session = state.chatSessions.find((s) => s.id === id)
-      const firstUser = msgs.find((m) => m.role === 'user')
+      const firstUser = (live || msgs).find((m) => m.role === 'user')
       if (
         session &&
         firstUser &&
@@ -806,21 +867,26 @@ export async function selectChatSession(id) {
     if (seq === chatSeq) {
       state.chatCurrentId = prevId
       state.chatMessages = prevMessages
+      syncChatLoading()
       await alertDialog({ title: '加载对话失败', message: String(e) })
     }
     return false
   }
+  syncChatLoading()
   return true
 }
 
 export async function newChatSession() {
-  if (state.chatLoading) return null
+  if (creatingChatSession) return null
+  creatingChatSession = true
   let id
   try {
     id = await api.createChatSession('新对话')
   } catch (e) {
     await alertDialog({ title: '新建对话失败', message: String(e) })
     return null
+  } finally {
+    creatingChatSession = false
   }
   await refreshChatSessions()
   await selectChatSession(id)
@@ -840,8 +906,16 @@ export async function renameChatSession(id, title) {
   return true
 }
 
+export function isChatSessionBusy(id) {
+  return activeChatSessions.has(id) || (state.chatLoading && state.chatCurrentId === id)
+}
+
+export function isStudySessionBusy(id) {
+  return activeStudySessions.has(id) || (state.studyLoading && state.studyCurrentId === id)
+}
+
 export async function deleteChatSession(id) {
-  if (state.chatLoading) return false
+  if (activeChatSessions.has(id)) return false
   try {
     await api.deleteChatSession(id)
   } catch (e) {
@@ -853,6 +927,7 @@ export async function deleteChatSession(id) {
   if (wasCurrent) {
     state.chatCurrentId = null
     state.chatMessages = []
+    syncChatLoading()
     const next = state.chatSessions[0]
     if (next) await selectChatSession(next.id)
   }
@@ -1438,10 +1513,10 @@ async function prepareMutation(name, args) {
 const pendingToolConfirms = new Map()
 let toolConfirmSeq = 0
 
-function requestToolConfirm(prepared) {
+function requestToolConfirm(prepared, targetMessages) {
   return new Promise((resolve) => {
     const id = `confirm-${Date.now()}-${++toolConfirmSeq}`
-    state.chatMessages.push({
+    targetMessages.push({
       id,
       role: 'confirm',
       pending: true,
@@ -1451,7 +1526,7 @@ function requestToolConfirm(prepared) {
       confirmText: prepared.confirmText,
       danger: Boolean(prepared.danger)
     })
-    const msg = state.chatMessages[state.chatMessages.length - 1]
+    const msg = targetMessages[targetMessages.length - 1]
     pendingToolConfirms.set(id, { resolve, message: msg })
   })
 }
@@ -1474,7 +1549,7 @@ function mutationDoneText(name, result) {
   return '已完成'
 }
 
-async function executeToolCall(call, toolSources, toolState) {
+async function executeToolCall(call, toolSources, toolState, targetMessages) {
   const args = parseToolArgs(call.arguments)
   if (!args) return toolResult({ error: '工具参数不是有效的 JSON 对象' })
   if (MUTATING_TOOLS.has(call.name)) {
@@ -1488,7 +1563,10 @@ async function executeToolCall(call, toolSources, toolState) {
     if (['create_note', 'append_note', 'overwrite_note'].includes(call.name)) {
       toolState.saveAttempted = true
     }
-    const { approved, message: confirmMsg } = await requestToolConfirm(prepared)
+    const { approved, message: confirmMsg } = await requestToolConfirm(
+      prepared,
+      targetMessages
+    )
     if (!approved) return toolResult({ error: '用户拒绝执行该操作', cancelled: true })
     try {
       const result = await prepared.execute()
@@ -1625,7 +1703,8 @@ export async function recallChatMessage(messageId) {
   if (index < 0 || state.chatMessages[index].role !== 'user') return false
   if (state.chatMessages.slice(index + 1).some((m) => m.role === 'user')) return false
   const sid = state.chatCurrentId
-  state.chatLoading = true
+  activeChatSessions.add(sid)
+  syncChatLoading()
   let ok = false
   try {
     await api.truncateChatMessages(sid, messageId)
@@ -1637,7 +1716,7 @@ export async function recallChatMessage(messageId) {
   } catch (e) {
     await alertDialog({ title: '撤回失败', message: String(e) })
   } finally {
-    state.chatLoading = false
+    endChatSession(sid)
   }
   return ok
 }
@@ -1650,7 +1729,8 @@ export async function editChatMessage(messageId, rawContent) {
   if (await blockHiddenChatSources()) return false
   if (!(await flushPending())) return false
   const sid = state.chatCurrentId
-  state.chatLoading = true
+  activeChatSessions.add(sid)
+  syncChatLoading()
   try {
     await api.truncateChatMessages(sid, messageId)
     if (state.chatCurrentId === sid && state.chatMessages[index]?.id === messageId) {
@@ -1661,7 +1741,7 @@ export async function editChatMessage(messageId, rawContent) {
     await alertDialog({ title: '修改失败', message: String(e) })
     return false
   } finally {
-    state.chatLoading = false
+    endChatSession(sid)
   }
   if (state.chatCurrentId !== sid) return false
   return await sendChatMessage(content)
@@ -1699,27 +1779,40 @@ export async function sendChatMessage(rawQuestion) {
   const question = (rawQuestion || '').trim()
   if (!question || state.chatLoading) return false
   if (await blockHiddenChatSources()) return false
-  state.chatLoading = true
   let sid = state.chatCurrentId
+  let messages = null
   try {
     if (sid == null) {
+      if (creatingChatSession) return false
+      creatingChatSession = true
       try {
         sid = await api.createChatSession('新对话')
       } catch (e) {
         await alertDialog({ title: '新建对话失败', message: String(e) })
         return false
+      } finally {
+        creatingChatSession = false
       }
       await refreshChatSessions()
-      state.chatCurrentId = sid
-      state.chatMessages = []
+      if (state.chatCurrentId == null) {
+        state.chatCurrentId = sid
+        state.chatMessages = []
+      }
     }
-    state.chatMessages = state.chatMessages.filter((m) => !m.error)
-    const previous = state.chatMessages
+    messages =
+      sid === state.chatCurrentId
+        ? state.chatMessages
+        : chatLiveMessages.get(sid) || reactive([])
+    activeChatSessions.add(sid)
+    chatLiveMessages.set(sid, messages)
+    syncChatLoading()
+    removeMessagesWhere(messages, (m) => m.error)
+    const previous = messages
       .filter((m) => m.role === 'user')
       .slice(-2)
       .map((m) => m.content)
       .join(' ')
-    const history = state.chatMessages
+    const history = messages
       .filter((m) => (m.role === 'user' || m.role === 'assistant') && !m.error)
       .slice(-8)
       .map(({ role, content }) => ({ role, content }))
@@ -1727,9 +1820,7 @@ export async function sendChatMessage(rawQuestion) {
     const needsAiTitle =
       !sessionBefore || !(sessionBefore.title || '').trim() || sessionBefore.title === '新对话'
     const userId = await api.addChatMessage(sid, 'user', question, [])
-    if (sid === state.chatCurrentId) {
-      state.chatMessages.push({ id: userId, role: 'user', content: question, sources: [] })
-    }
+    messages.push({ id: userId, role: 'user', content: question, sources: [] })
     await refreshChatSessions()
     if (needsAiTitle) {
       nameChatSession(sid, question, true).catch(() => {})
@@ -1763,7 +1854,7 @@ export async function sendChatMessage(rawQuestion) {
     let streamMsg = null
     const maxRounds = 6
     for (let round = 0; round < maxRounds; round++) {
-      const roundStream = pushStreamMessage(state.chatMessages)
+      const roundStream = pushStreamMessage(messages)
       let res
       try {
         res = await api.aiChatTools(
@@ -1777,9 +1868,9 @@ export async function sendChatMessage(rawQuestion) {
           }
         )
       } catch (err) {
-        removeStreamMessage(state.chatMessages, roundStream.id)
+        removeStreamMessage(messages, roundStream.id)
         if (round === 0) {
-          const fallback = pushStreamMessage(state.chatMessages)
+          const fallback = pushStreamMessage(messages)
           try {
             answer = await api.aiChat(
               baseMessages,
@@ -1791,7 +1882,7 @@ export async function sendChatMessage(rawQuestion) {
               }
             )
           } catch (fallbackErr) {
-            removeStreamMessage(state.chatMessages, fallback.id)
+            removeStreamMessage(messages, fallback.id)
             throw fallbackErr
           }
           streamMsg = fallback
@@ -1808,7 +1899,7 @@ export async function sendChatMessage(rawQuestion) {
           !toolState.saveAttempted &&
           !nudged
         ) {
-          removeStreamMessage(state.chatMessages, roundStream.id)
+          removeStreamMessage(messages, roundStream.id)
           if (res?.content) working.push({ role: 'assistant', content: res.content })
           let nudge =
             '请将你上面的内容写入应用内笔记：新建笔记用 create_note，若用户指定了已有笔记则用 append_note 或 overwrite_note。写入前会由用户确认；写入成功后简要说明保存到哪篇笔记，不要只在对话里输出全文。'
@@ -1825,7 +1916,7 @@ export async function sendChatMessage(rawQuestion) {
         streamMsg = roundStream
         break
       }
-      removeStreamMessage(state.chatMessages, roundStream.id)
+      removeStreamMessage(messages, roundStream.id)
       const assistantMsg = {
         role: 'assistant',
         tool_calls: calls.map((c) => ({
@@ -1838,12 +1929,12 @@ export async function sendChatMessage(rawQuestion) {
       if (res.content) assistantMsg.content = res.content
       working.push(assistantMsg)
       for (const call of calls) {
-        const result = await executeToolCall(call, sources, toolState)
+        const result = await executeToolCall(call, sources, toolState, messages)
         working.push({ role: 'tool', tool_call_id: call.id, content: result })
       }
     }
     if (!answer && !degraded) {
-      const finalMsg = pushStreamMessage(state.chatMessages)
+      const finalMsg = pushStreamMessage(messages)
       try {
         const finalRes = await api.aiChatTools(
           working,
@@ -1858,7 +1949,7 @@ export async function sendChatMessage(rawQuestion) {
         answer = finalRes?.content || finalMsg.content || ''
         streamMsg = finalMsg
       } catch {
-        removeStreamMessage(state.chatMessages, finalMsg.id)
+        removeStreamMessage(messages, finalMsg.id)
       }
     }
     if (degraded) {
@@ -1866,20 +1957,18 @@ export async function sendChatMessage(rawQuestion) {
     }
     if (!answer) answer = '操作已完成。'
     const assistantId = await api.addChatMessage(sid, 'assistant', answer, sources)
-    if (sid === state.chatCurrentId) {
-      finalizeStreamMessage(state.chatMessages, streamMsg, {
-        id: assistantId,
-        role: 'assistant',
-        content: answer,
-        sources
-      })
-    }
+    finalizeStreamMessage(messages, streamMsg, {
+      id: assistantId,
+      role: 'assistant',
+      content: answer,
+      sources
+    })
     await refreshChatSessions()
     return true
   } catch (e) {
-    if (sid === state.chatCurrentId) {
-      state.chatMessages = state.chatMessages.filter((m) => !m.streaming)
-      state.chatMessages.push({
+    if (messages) {
+      removeMessagesWhere(messages, (m) => m.streaming)
+      messages.push({
         id: `err-${Date.now()}`,
         role: 'assistant',
         content: '出错了：' + String(e),
@@ -1890,7 +1979,7 @@ export async function sendChatMessage(rawQuestion) {
     await refreshChatSessions()
     return true
   } finally {
-    state.chatLoading = false
+    endChatSession(sid)
   }
 }
 
@@ -1906,6 +1995,7 @@ export async function refreshStudySessions() {
     state.studySession = null
     state.studyMessages = []
     state.studyHiddenNotice = ''
+    syncStudyLoading()
   }
   const current = state.studySessions.find((s) => s.id === state.studyCurrentId)
   if (current) state.studySession = current
@@ -1925,9 +2015,11 @@ export async function openStudyNote(id) {
   }
   if (seq !== openSeq) return false
   if (!note) {
-    state.note = null
-    state.currentId = null
-    state.backlinks = []
+    if (state.currentId === id) {
+      state.note = null
+      state.currentId = null
+      state.backlinks = []
+    }
     return false
   }
   if (!findNote(id)) {
@@ -1970,26 +2062,42 @@ export async function newStudyNote(parentId = null) {
 }
 
 export async function selectStudySession(id) {
-  if (state.studyLoading) return false
   const session = state.studySessions.find((s) => s.id === id)
   if (!session) return false
   if (!(await flushPending())) return false
   const seq = ++studySeq
-  let msgs
-  try {
-    msgs = await api.listStudyMessages(id)
-  } catch (e) {
-    if (seq === studySeq) await alertDialog({ title: '加载学习记录失败', message: String(e) })
-    return false
+  const prevId = state.studyCurrentId
+  const prevMessages = state.studyMessages
+  if (prevId != null && activeStudySessions.has(prevId)) {
+    studyLiveMessages.set(prevId, prevMessages)
   }
-  if (seq !== studySeq) return false
+  const cached = studyLiveMessages.get(id)
+  let msgs
+  if (cached) {
+    msgs = cached
+  } else {
+    try {
+      msgs = await api.listStudyMessages(id)
+    } catch (e) {
+      if (seq === studySeq) await alertDialog({ title: '加载学习记录失败', message: String(e) })
+      return false
+    }
+    if (seq !== studySeq) return false
+  }
   const opened = await openStudyNote(session.root_note_id)
   if (seq !== studySeq) return false
-  if (!opened) return false
+  if (!opened && findNote(session.root_note_id)) return false
+  if (!opened) {
+    openSeq++
+    state.note = null
+    state.currentId = null
+    state.backlinks = []
+  }
   state.studyCurrentId = id
   state.studySession = state.studySessions.find((s) => s.id === id) || session
   state.studyMessages = msgs
   state.studyHiddenNotice = ''
+  syncStudyLoading()
   return true
 }
 
@@ -2076,7 +2184,7 @@ export async function renameStudySession(id, title) {
 }
 
 export async function deleteStudySession(id) {
-  if (state.studyLoading) return false
+  if (activeStudySessions.has(id)) return false
   const wasCurrent = state.studyCurrentId === id
   if (wasCurrent && !(await flushPending())) return false
   try {
@@ -2091,6 +2199,7 @@ export async function deleteStudySession(id) {
     state.studySession = null
     state.studyMessages = []
     state.studyHiddenNotice = ''
+    syncStudyLoading()
     const next = state.studySessions[0]
     if (next) await selectStudySession(next.id)
   }
@@ -2158,7 +2267,7 @@ function buildStudyRequest({ session, notesContext, webResults, history, userCon
   ]
 }
 
-async function studyAiReply({ session, sid, history, userContent, searchQuery }) {
+async function studyAiReply({ session, sid, history, userContent, searchQuery, messages }) {
   let notesContext = ''
   let rootHidden = false
   try {
@@ -2181,27 +2290,27 @@ async function studyAiReply({ session, sid, history, userContent, searchQuery })
   try {
     webResults = await api.webSearch(searchQuery)
   } catch {}
-  const messages = buildStudyRequest({
+  const requestMessages = buildStudyRequest({
     session,
     notesContext,
     webResults,
     history,
     userContent
   })
-  const streamMsg = state.studyCurrentId === sid ? pushStreamMessage(state.studyMessages) : null
+  const streamMsg = pushStreamMessage(messages)
   let answer
   try {
     answer = await api.aiChat(
-      messages,
+      requestMessages,
       (delta) => {
-        if (streamMsg) streamMsg.content += delta
+        streamMsg.content += delta
       },
       (delta) => {
-        if (streamMsg) streamMsg.reasoning += delta
+        streamMsg.reasoning += delta
       }
     )
   } catch (e) {
-    if (streamMsg) removeStreamMessage(state.studyMessages, streamMsg.id)
+    removeStreamMessage(messages, streamMsg.id)
     throw e
   }
   const sources = (webResults || [])
@@ -2217,13 +2326,16 @@ export async function startStudy() {
   if (!session || state.studyLoading) return false
   if (await blockHiddenStudy(session)) return false
   if (state.studyMessages.some((m) => !m.error)) return false
-  state.studyLoading = true
+  const sid = session.id
+  const messages = state.studyMessages
+  activeStudySessions.add(sid)
+  studyLiveMessages.set(sid, messages)
+  syncStudyLoading()
   if (!(await flushPending())) {
-    state.studyLoading = false
+    endStudySession(sid)
     return false
   }
-  const sid = session.id
-  state.studyMessages = state.studyMessages.filter((m) => !m.error)
+  removeMessagesWhere(messages, (m) => m.error)
   try {
     const userContent = `请开始本次学习。主题：${session.title}。${
       session.goal ? `我的目标：${session.goal}。` : ''
@@ -2233,33 +2345,30 @@ export async function startStudy() {
       sid,
       history: [],
       userContent,
-      searchQuery: `${session.title} ${session.goal || ''}`.trim()
+      searchQuery: `${session.title} ${session.goal || ''}`.trim(),
+      messages
     })
-    if (state.studyCurrentId === sid) {
-      finalizeStreamMessage(state.studyMessages, streamMsg, {
-        id: assistantId,
-        role: 'assistant',
-        content: answer,
-        sources
-      })
-    }
+    finalizeStreamMessage(messages, streamMsg, {
+      id: assistantId,
+      role: 'assistant',
+      content: answer,
+      sources
+    })
     await refreshStudySessions()
     return true
   } catch (e) {
-    if (state.studyCurrentId === sid) {
-      state.studyMessages = state.studyMessages.filter((m) => !m.streaming)
-      state.studyMessages.push({
-        id: `err-${Date.now()}`,
-        role: 'assistant',
-        content: '出错了：' + String(e),
-        error: true,
-        sources: []
-      })
-    }
+    removeMessagesWhere(messages, (m) => m.streaming)
+    messages.push({
+      id: `err-${Date.now()}`,
+      role: 'assistant',
+      content: '出错了：' + String(e),
+      error: true,
+      sources: []
+    })
     await refreshStudySessions()
     return true
   } finally {
-    state.studyLoading = false
+    endStudySession(sid)
   }
 }
 
@@ -2269,7 +2378,8 @@ export async function recallStudyMessage(messageId) {
   if (index < 0 || state.studyMessages[index].role !== 'user') return false
   if (state.studyMessages.slice(index + 1).some((m) => m.role === 'user')) return false
   const sid = state.studyCurrentId
-  state.studyLoading = true
+  activeStudySessions.add(sid)
+  syncStudyLoading()
   let ok = false
   try {
     await api.truncateStudyMessages(sid, messageId)
@@ -2281,7 +2391,7 @@ export async function recallStudyMessage(messageId) {
   } catch (e) {
     await alertDialog({ title: '撤回失败', message: String(e) })
   } finally {
-    state.studyLoading = false
+    endStudySession(sid)
   }
   return ok
 }
@@ -2294,7 +2404,8 @@ export async function editStudyMessage(messageId, rawContent) {
   if (index < 0 || state.studyMessages[index].role !== 'user') return false
   if (!(await flushPending())) return false
   const sid = state.studyCurrentId
-  state.studyLoading = true
+  activeStudySessions.add(sid)
+  syncStudyLoading()
   try {
     await api.truncateStudyMessages(sid, messageId)
     if (state.studyCurrentId === sid && state.studyMessages[index]?.id === messageId) {
@@ -2305,7 +2416,7 @@ export async function editStudyMessage(messageId, rawContent) {
     await alertDialog({ title: '修改失败', message: String(e) })
     return false
   } finally {
-    state.studyLoading = false
+    endStudySession(sid)
   }
   if (state.studyCurrentId !== sid) return false
   return await sendStudyMessage(content)
@@ -2315,53 +2426,51 @@ export async function sendStudyMessage(rawText) {
   const content = (rawText || '').trim()
   if (!content || state.studyLoading || !state.studySession) return false
   if (await blockHiddenStudy(state.studySession)) return false
-  state.studyLoading = true
-  if (!(await flushPending())) {
-    state.studyLoading = false
-    return false
-  }
   const session = state.studySession
   const sid = state.studyCurrentId
-  state.studyMessages = state.studyMessages.filter((m) => !m.error)
-  const history = state.studyMessages.slice(-16).map(({ role, content }) => ({ role, content }))
+  const messages = state.studyMessages
+  activeStudySessions.add(sid)
+  studyLiveMessages.set(sid, messages)
+  syncStudyLoading()
+  if (!(await flushPending())) {
+    endStudySession(sid)
+    return false
+  }
+  removeMessagesWhere(messages, (m) => m.error)
+  const history = messages.slice(-16).map(({ role, content }) => ({ role, content }))
   try {
     const userId = await api.addStudyMessage(sid, 'user', content, [])
-    if (state.studyCurrentId === sid) {
-      state.studyMessages.push({ id: userId, role: 'user', content, sources: [] })
-    }
+    messages.push({ id: userId, role: 'user', content, sources: [] })
     const searchQuery = `${session.title} ${content}`.trim()
     const { assistantId, answer, sources, streamMsg } = await studyAiReply({
       session,
       sid,
       history,
       userContent: content,
-      searchQuery
+      searchQuery,
+      messages
     })
-    if (state.studyCurrentId === sid) {
-      finalizeStreamMessage(state.studyMessages, streamMsg, {
-        id: assistantId,
-        role: 'assistant',
-        content: answer,
-        sources
-      })
-    }
+    finalizeStreamMessage(messages, streamMsg, {
+      id: assistantId,
+      role: 'assistant',
+      content: answer,
+      sources
+    })
     await refreshStudySessions()
     return true
   } catch (e) {
-    if (state.studyCurrentId === sid) {
-      state.studyMessages = state.studyMessages.filter((m) => !m.streaming)
-      state.studyMessages.push({
-        id: `err-${Date.now()}`,
-        role: 'assistant',
-        content: '出错了：' + String(e),
-        error: true,
-        sources: []
-      })
-    }
+    removeMessagesWhere(messages, (m) => m.streaming)
+    messages.push({
+      id: `err-${Date.now()}`,
+      role: 'assistant',
+      content: '出错了：' + String(e),
+      error: true,
+      sources: []
+    })
     await refreshStudySessions()
     return true
   } finally {
-    state.studyLoading = false
+    endStudySession(sid)
   }
 }
 

@@ -88,6 +88,12 @@ function onColumnKey(e, col) {
   startColumnRename(col, 'main')
 }
 
+function onColumnRenameEnter(e, col) {
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  commitColumnRename(col)
+}
+
 function dragStart(e, cardId) {
   hidePreview()
   if (state.boardBatchMode) return
@@ -163,7 +169,7 @@ async function removeCard(id) {
               :value="state.renameColumnDraft"
               @input="state.renameColumnDraft = $event.target.value"
               @keydown.stop
-              @keydown.enter="commitColumnRename(col)"
+              @keydown.enter="onColumnRenameEnter($event, col)"
               @keydown.esc.prevent="cancelColumnRename"
               @blur="commitColumnRename(col)"
               @click.stop

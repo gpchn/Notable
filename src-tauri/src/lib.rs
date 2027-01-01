@@ -19,6 +19,20 @@ pub struct AppState {
     pub db: Mutex<Connection>,
     pub mcp: Arc<mcp::McpState>,
     pub pending_cli_open: Mutex<Option<String>>,
+    pub db_locked: Mutex<Option<String>>,
+    pub db_key: Mutex<String>,
+    pub db_path: Mutex<PathBuf>,
+}
+
+impl AppState {
+    pub fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        let locked = self.db_locked.lock().map_err(|e| e.to_string())?;
+        if let Some(msg) = locked.as_ref() {
+            return Err(msg.clone());
+        }
+        drop(locked);
+        self.db.lock().map_err(|e| e.to_string())
+    }
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -40,6 +54,8 @@ struct DataLocationInfo {
 
 const KEY_SERVICE: &str = "notable";
 const EXA_KEY_USER: &str = "exa_api_key";
+const DB_KEY_USER: &str = "db_encryption_key";
+const DB_LOCKED_PREFIX: &str = "数据库已锁定";
 const DEFAULT_AI_PROVIDER: &str = "deepseek";
 const DEFAULT_AI_BASE: &str = "https://api.deepseek.com/v1";
 const DEFAULT_AI_MODEL: &str = "deepseek-chat";
@@ -68,6 +84,55 @@ fn key_entry_for(user: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(KEY_SERVICE, user).map_err(|e| e.to_string())
 }
 
+fn stored_db_key() -> Option<String> {
+    db_key_entry()
+        .ok()
+        .and_then(|entry| entry.get_password().ok())
+        .and_then(|key| db::normalize_key_hex(&key).ok())
+}
+
+fn db_key_entry() -> Result<keyring::Entry, String> {
+    key_entry_for(DB_KEY_USER)
+}
+
+fn store_db_key(key: &str) -> Result<(), String> {
+    db_key_entry()?
+        .set_password(key)
+        .map_err(|e| e.to_string())
+}
+
+fn open_secure_database(path: &Path) -> Result<(Connection, String), String> {
+    let kind = db::detect_file_kind(path);
+    let key = match kind {
+        db::DbFileKind::Encrypted => stored_db_key().ok_or_else(|| {
+            format!("{DB_LOCKED_PREFIX}：未找到数据库密钥，请输入恢复密钥解锁。")
+        })?,
+        db::DbFileKind::Missing | db::DbFileKind::Plaintext => match stored_db_key() {
+            Some(key) => key,
+            None => {
+                let key = db::generate_key_hex()?;
+                store_db_key(&key)?;
+                key
+            }
+        },
+    };
+    if kind == db::DbFileKind::Plaintext {
+        db::encrypt_plaintext_database(path, &key)?;
+    }
+    match db::open_encrypted(path, &key) {
+        Ok(conn) => Ok((conn, key)),
+        Err(err) => {
+            if kind == db::DbFileKind::Encrypted {
+                Err(format!(
+                    "{DB_LOCKED_PREFIX}：数据库密钥无效或凭据不可用，请输入恢复密钥解锁。（{err}）"
+                ))
+            } else {
+                Err(err.to_string())
+            }
+        }
+    }
+}
+
 fn ai_key_entry(provider: &str) -> Result<keyring::Entry, String> {
     key_entry_for(&format!("ai_api_key_{provider}"))
 }
@@ -80,8 +145,48 @@ fn ai_key(provider: &str) -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
-fn exa_key_entry() -> Result<keyring::Entry, String> {
-    key_entry_for(EXA_KEY_USER)
+fn normalize_search_provider(provider: &str) -> Result<String, String> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "bing" | "exa" | "tavily" | "brave" | "serper" | "searxng" => {
+            Ok(provider.trim().to_ascii_lowercase())
+        }
+        other => Err(format!("不支持的搜索提供商：{other}")),
+    }
+}
+
+fn search_key_required(provider: &str) -> bool {
+    matches!(provider, "exa" | "tavily" | "brave" | "serper")
+}
+
+fn search_key_entry(provider: &str) -> Result<keyring::Entry, String> {
+    let provider = normalize_search_provider(provider)?;
+    let user = if provider == "exa" {
+        EXA_KEY_USER.to_string()
+    } else {
+        format!("search_api_key_{provider}")
+    };
+    key_entry_for(&user)
+}
+
+fn search_api_key(provider: &str) -> Option<String> {
+    search_key_entry(provider)
+        .ok()
+        .and_then(|entry| entry.get_password().ok())
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+}
+
+fn current_search_provider(conn: &Connection) -> String {
+    if let Some(provider) = db::get_setting(conn, "search_provider") {
+        if let Ok(provider) = normalize_search_provider(&provider) {
+            return provider;
+        }
+    }
+    if db::get_setting(conn, "exa_search_enabled").as_deref() == Some("1") {
+        "exa".to_string()
+    } else {
+        "bing".to_string()
+    }
 }
 
 // 统一处理数据库加锁和 rusqlite 错误转换，各 command 只声明参数与调用。
@@ -89,7 +194,7 @@ macro_rules! cmd {
     ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$conn:ident| $body:expr) => {
         #[tauri::command]
         fn $name(state: State<AppState>, $($arg: $ty),*) -> Result<$ret, String> {
-            let $conn = state.db.lock().map_err(|e| e.to_string())?;
+            let $conn = state.conn()?;
             $body.map_err(|e| e.to_string())
         }
     };
@@ -491,6 +596,180 @@ async fn exa_search(
     Ok(parse_exa_results(&payload))
 }
 
+fn parse_text_results(
+    value: &serde_json::Value,
+    path: &[&str],
+    url_key: &str,
+    title_key: &str,
+    text_keys: &[&str],
+) -> Vec<WebSource> {
+    let mut current = value;
+    for key in path {
+        let Some(next) = current.get(*key) else {
+            return Vec::new();
+        };
+        current = next;
+    }
+    let Some(items) = current.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let url = item[url_key].as_str().unwrap_or("").trim();
+        if !is_allowed_external_url(url) {
+            continue;
+        }
+        let title = item[title_key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(url);
+        let text = text_keys
+            .iter()
+            .find_map(|key| {
+                item.get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
+        out.push(WebSource {
+            title: truncate_chars(title, 200),
+            url: url.to_string(),
+            snippet: truncate_chars(text, 300),
+            content: truncate_chars(text, 1800),
+        });
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+async fn tavily_search(
+    client: &reqwest::Client,
+    query: &str,
+    api_key: &str,
+) -> Result<Vec<WebSource>, String> {
+    let resp = client
+        .post("https://api.tavily.com/search")
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&serde_json::json!({
+            "api_key": api_key,
+            "query": query,
+            "max_results": 4,
+            "search_depth": "basic"
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Tavily 请求失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("Tavily 接口错误 {status}：{text}"));
+    }
+    let payload: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(parse_text_results(
+        &payload,
+        &["results"],
+        "url",
+        "title",
+        &["content", "raw_content"],
+    ))
+}
+
+async fn brave_search(
+    client: &reqwest::Client,
+    query: &str,
+    api_key: &str,
+) -> Result<Vec<WebSource>, String> {
+    let url = format!(
+        "https://api.search.brave.com/res/v1/web/search?q={}&count=4",
+        url_encode(query)
+    );
+    let resp = client
+        .get(&url)
+        .header("X-Subscription-Token", api_key)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Brave 请求失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("Brave 接口错误 {status}：{text}"));
+    }
+    let payload: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(parse_text_results(
+        &payload,
+        &["web", "results"],
+        "url",
+        "title",
+        &["description", "snippet"],
+    ))
+}
+
+async fn serper_search(
+    client: &reqwest::Client,
+    query: &str,
+    api_key: &str,
+) -> Result<Vec<WebSource>, String> {
+    let resp = client
+        .post("https://google.serper.dev/search")
+        .header("X-API-KEY", api_key)
+        .json(&serde_json::json!({ "q": query, "num": 4 }))
+        .send()
+        .await
+        .map_err(|e| format!("Serper 请求失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("Serper 接口错误 {status}：{text}"));
+    }
+    let payload: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(parse_text_results(
+        &payload,
+        &["organic"],
+        "link",
+        "title",
+        &["snippet", "description"],
+    ))
+}
+
+async fn searxng_search(
+    client: &reqwest::Client,
+    query: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<WebSource>, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() || !is_allowed_external_url(base) {
+        return Err("SearXNG 地址无效".into());
+    }
+    let url = format!("{base}/search?q={}&format=json", url_encode(query));
+    let mut req = client.get(&url).header("Accept", "application/json");
+    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+        req = req.bearer_auth(key.trim());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("SearXNG 请求失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("SearXNG 接口错误 {status}：{text}"));
+    }
+    let payload: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(parse_text_results(
+        &payload,
+        &["results"],
+        "url",
+        "title",
+        &["content", "snippet"],
+    ))
+}
+
 #[tauri::command]
 async fn web_search(state: State<'_, AppState>, query: String) -> Result<Vec<WebSource>, String> {
     let query = query.trim();
@@ -498,22 +777,47 @@ async fn web_search(state: State<'_, AppState>, query: String) -> Result<Vec<Web
         return Ok(Vec::new());
     }
     let query = truncate_chars(query, 200);
-    let exa_key = {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
-        if db::get_setting(&conn, "exa_search_enabled").as_deref() == Some("1") {
-            exa_key_entry().ok().and_then(|e| e.get_password().ok())
-        } else {
+    let (provider, base_url, api_key) = {
+        let conn = state.conn()?;
+        let provider = current_search_provider(&conn);
+        let base_url = db::get_setting(&conn, "search_base_url").unwrap_or_default();
+        let api_key = if provider == "bing" {
             None
-        }
+        } else {
+            search_api_key(&provider)
+        };
+        (provider, base_url, api_key)
     };
-    if let Some(key) = exa_key {
+    if provider != "bing" {
         if let Ok(client) = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(20))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
             .build()
         {
-            if let Ok(results) = exa_search(&client, &query, &key).await {
+            let result = match provider.as_str() {
+                "exa" => match api_key.as_deref() {
+                    Some(key) => exa_search(&client, &query, key).await,
+                    None => Err("缺少 Exa API Key".to_string()),
+                },
+                "tavily" => match api_key.as_deref() {
+                    Some(key) => tavily_search(&client, &query, key).await,
+                    None => Err("缺少 Tavily API Key".to_string()),
+                },
+                "brave" => match api_key.as_deref() {
+                    Some(key) => brave_search(&client, &query, key).await,
+                    None => Err("缺少 Brave Search API Key".to_string()),
+                },
+                "serper" => match api_key.as_deref() {
+                    Some(key) => serper_search(&client, &query, key).await,
+                    None => Err("缺少 Serper API Key".to_string()),
+                },
+                "searxng" => {
+                    searxng_search(&client, &query, &base_url, api_key.as_deref()).await
+                }
+                _ => Err("未知搜索提供商".to_string()),
+            };
+            if let Ok(results) = result {
                 if !results.is_empty() {
                     return Ok(results);
                 }
@@ -576,7 +880,7 @@ async fn web_search(state: State<'_, AppState>, query: String) -> Result<Vec<Web
 #[tauri::command]
 fn get_ai_config(state: State<AppState>) -> Result<AiConfig, String> {
     let (provider, base_url, model) =
-        ai_defaults(&*state.db.lock().map_err(|e| e.to_string())?);
+        ai_defaults(&*state.conn()?);
     let has_key = ai_key(&provider).is_some();
     let key_required = ai::requires_key(&provider);
     Ok(AiConfig {
@@ -604,7 +908,7 @@ fn save_ai_config(
     if model.is_empty() {
         return Err("模型不能为空".into());
     }
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = state.conn()?;
     db::set_setting(&conn, "ai_provider", &provider).map_err(|e| e.to_string())?;
     db::set_setting(&conn, "ai_base_url", &base_url).map_err(|e| e.to_string())?;
     db::set_setting(&conn, "ai_model", &model).map_err(|e| e.to_string())
@@ -624,40 +928,58 @@ fn save_api_key(provider: String, key: String) -> Result<(), String> {
 
 #[derive(serde::Serialize)]
 struct SearchConfig {
-    exa_enabled: bool,
-    exa_has_key: bool,
+    provider: String,
+    base_url: String,
+    has_key: bool,
+    key_required: bool,
 }
 
 #[tauri::command]
 fn get_search_config(state: State<AppState>) -> Result<SearchConfig, String> {
-    let exa_enabled = {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
-        db::get_setting(&conn, "exa_search_enabled").as_deref() == Some("1")
+    let (provider, base_url) = {
+        let conn = state.conn()?;
+        (
+            current_search_provider(&conn),
+            db::get_setting(&conn, "search_base_url").unwrap_or_default(),
+        )
     };
-    let exa_has_key = exa_key_entry()
-        .ok()
-        .and_then(|e| e.get_password().ok())
-        .is_some();
+    let key_required = search_key_required(&provider);
+    let has_key = provider != "bing" && search_api_key(&provider).is_some();
     Ok(SearchConfig {
-        exa_enabled,
-        exa_has_key,
+        provider,
+        base_url,
+        has_key,
+        key_required,
     })
 }
 
 #[tauri::command]
-fn save_search_config(state: State<AppState>, exa_enabled: bool) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
-    db::set_setting(
-        &conn,
-        "exa_search_enabled",
-        if exa_enabled { "1" } else { "0" },
-    )
-    .map_err(|e| e.to_string())
+fn save_search_config(
+    state: State<AppState>,
+    provider: String,
+    base_url: String,
+) -> Result<(), String> {
+    let provider = normalize_search_provider(&provider)?;
+    let mut base_url = base_url.trim().trim_end_matches('/').to_string();
+    if provider == "searxng" {
+        if base_url.is_empty() || !is_allowed_external_url(&base_url) {
+            return Err("SearXNG 地址必须是有效的 http/https URL".into());
+        }
+    } else {
+        base_url.clear();
+    }
+    let conn = state.conn()?;
+    db::set_setting(&conn, "search_provider", &provider).map_err(|e| e.to_string())?;
+    db::set_setting(&conn, "search_base_url", &base_url).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn save_exa_api_key(key: String) -> Result<(), String> {
-    let entry = exa_key_entry()?;
+fn save_search_api_key(provider: String, key: String) -> Result<(), String> {
+    let provider = normalize_search_provider(&provider)?;
+    if provider == "bing" {
+        return Err("Bing RSS 不需要 API Key".into());
+    }
+    let entry = search_key_entry(&provider)?;
     if key.trim().is_empty() {
         let _ = entry.delete_credential();
     } else {
@@ -810,7 +1132,11 @@ fn set_data_location(
                 target_db.display()
             ));
         }
-        let mut guard = state.db.lock().map_err(|e| e.to_string())?;
+        let key = state.db_key.lock().map_err(|e| e.to_string())?.clone();
+        if key.is_empty() {
+            return Err("数据库密钥不可用，无法迁移存储位置".into());
+        }
+        let mut guard = state.conn()?;
         guard
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(|e| e.to_string())?;
@@ -825,7 +1151,7 @@ fn set_data_location(
             Ok(())
         };
         if let Err(err) = move_result {
-            match db::open(&source_db) {
+            match db::open_encrypted(&source_db, &key) {
                 Ok(conn) => {
                     *guard = conn;
                     return Err(err);
@@ -836,13 +1162,13 @@ fn set_data_location(
                 }
             }
         }
-        let new_conn = match db::open(&target_db) {
+        let new_conn = match db::open_encrypted(&target_db, &key) {
             Ok(conn) => conn,
             Err(err) => {
                 if had_source && target_db.exists() && !source_db.exists() {
                     let _ = move_database_file(&target_db, &source_db);
                 }
-                match db::open(&source_db) {
+                match db::open_encrypted(&source_db, &key) {
                     Ok(conn) => {
                         *guard = conn;
                         return Err(format!("打开新数据库失败：{err}"));
@@ -864,15 +1190,52 @@ fn set_data_location(
             if had_source && target_db.exists() && !source_db.exists() {
                 let _ = move_database_file(&target_db, &source_db);
             }
-            let restored = db::open(&source_db).map_err(|e| e.to_string())?;
+            let restored = db::open_encrypted(&source_db, &key).map_err(|e| e.to_string())?;
             *guard = restored;
             return Err(format!("保存存储位置设置失败：{err}"));
         }
         drop(guard);
+        *state.db_path.lock().map_err(|e| e.to_string())? = target_db;
     } else if target_location != current_location {
         write_data_location(&app_dir, &target_location)?;
     }
     Ok(data_location_info(&app_dir, &install, &target_location))
+}
+
+#[tauri::command]
+fn unlock_database(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    key: String,
+) -> Result<(), String> {
+    let key = db::normalize_key_hex(&key)?;
+    let path = state.db_path.lock().map_err(|e| e.to_string())?.clone();
+    let conn = db::open_encrypted(&path, &key)
+        .map_err(|_| "恢复密钥无效，无法解锁数据库".to_string())?;
+    db::cleanup_external_notes(&conn).map_err(|e| e.to_string())?;
+    store_db_key(&key)?;
+    *state.db_key.lock().map_err(|e| e.to_string())? = key;
+    *state.db.lock().map_err(|e| e.to_string())? = conn;
+    *state.db_locked.lock().map_err(|e| e.to_string())? = None;
+    if let Err(err) = mcp::init_from_settings(&app) {
+        eprintln!("MCP 初始化失败：{err}");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_database_recovery_key(state: State<AppState>) -> Result<String, String> {
+    {
+        let locked = state.db_locked.lock().map_err(|e| e.to_string())?;
+        if let Some(msg) = locked.as_ref() {
+            return Err(msg.clone());
+        }
+    }
+    let key = state.db_key.lock().map_err(|e| e.to_string())?.clone();
+    if key.is_empty() {
+        return Err("数据库密钥不可用".into());
+    }
+    Ok(key)
 }
 
 fn collect_markdown_notes(paths: &[String]) -> Result<Vec<(String, String)>, String> {
@@ -925,7 +1288,7 @@ async fn export_markdown(
     // 数据库快照在锁内快速取完，随后释放数据库锁并在后台线程写文件，避免大库导出卡住界面。
     let bundle = {
         let state = app.state::<AppState>();
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = state.conn()?;
         package::collect_export_bundle(&conn, exclude_private.unwrap_or(false))?
     };
     let emit_app = app.clone();
@@ -965,7 +1328,7 @@ fn preview_import_package(
     state: State<AppState>,
     source: String,
 ) -> Result<package::ImportPreview, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = state.conn()?;
     package::preview_import(&conn, &PathBuf::from(source))
 }
 
@@ -975,7 +1338,7 @@ fn apply_import_package(
     source: String,
     resolutions: Option<HashMap<String, String>>,
 ) -> Result<package::ImportResult, String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = state.conn()?;
     package::apply_import(
         &conn,
         &PathBuf::from(source),
@@ -986,7 +1349,7 @@ fn apply_import_package(
 #[tauri::command]
 fn import_markdown(state: State<AppState>, paths: Vec<String>) -> Result<usize, String> {
     let notes = collect_markdown_notes(&paths)?;
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = state.conn()?;
     let ids = db::import_notes(&conn, &notes).map_err(|e| e.to_string())?;
     Ok(ids.len())
 }
@@ -1016,7 +1379,7 @@ struct AiSettings {
 
 fn load_ai_settings(state: &State<'_, AppState>) -> Result<AiSettings, String> {
     let (provider, base_url, model) = {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = state.conn()?;
         ai_defaults(&conn)
     };
     let key = ai_key(&provider);
@@ -1296,7 +1659,7 @@ fn update_note(
     title: String,
     content: String,
 ) -> Result<(), String> {
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = state.conn()?;
     if let Some(path) = db::note_external_path(&conn, id).map_err(|e| e.to_string())? {
         let path = Path::new(&path);
         let has_bom = std::fs::read(path)
@@ -1376,7 +1739,7 @@ fn open_external_md(state: State<AppState>, path: String) -> Result<db::Note, St
         .filter(|s| !s.is_empty())
         .unwrap_or("未命名笔记")
         .to_string();
-    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let conn = state.conn()?;
     let id = db::open_or_create_external_note(
         &conn,
         &title,
@@ -1439,28 +1802,56 @@ pub fn run() {
             } else {
                 app_dir.join("notable.db")
             };
-            let conn = match db::open(&target_db) {
-                Ok(conn) => conn,
+            let (conn, key, locked_msg, active_path) = match open_secure_database(&target_db) {
+                Ok((conn, key)) => (conn, key, None, target_db.clone()),
+                Err(err) if err.starts_with(DB_LOCKED_PREFIX) => (
+                    Connection::open_in_memory().map_err(|e| e.to_string())?,
+                    String::new(),
+                    Some(err),
+                    target_db.clone(),
+                ),
                 Err(err) if location == "install" => {
                     let fallback = app_dir.join("notable.db");
-                    let conn = db::open(&fallback)
-                        .map_err(|e| format!("打开安装目录数据库失败：{err}；回退失败：{e}"))?;
-                    let _ = write_data_location(&app_dir, "app");
-                    conn
+                    match open_secure_database(&fallback) {
+                        Ok((conn, key)) => {
+                            let _ = write_data_location(&app_dir, "app");
+                            (conn, key, None, fallback)
+                        }
+                        Err(e) if e.starts_with(DB_LOCKED_PREFIX) => {
+                            let _ = write_data_location(&app_dir, "app");
+                            (
+                                Connection::open_in_memory().map_err(|e| e.to_string())?,
+                                String::new(),
+                                Some(e),
+                                fallback,
+                            )
+                        }
+                        Err(e) => {
+                            return Err(format!("打开安装目录数据库失败：{err}；回退失败：{e}").into())
+                        }
+                    }
                 }
-                Err(err) => return Err(err.to_string().into()),
+                Err(err) => return Err(err.into()),
             };
-            db::cleanup_external_notes(&conn).map_err(|e| e.to_string())?;
+            if locked_msg.is_none() {
+                db::cleanup_external_notes(&conn).map_err(|e| e.to_string())?;
+            }
             let initial_args: Vec<String> = std::env::args().collect();
             let initial_cwd = std::env::current_dir().unwrap_or_default();
             let pending_cli_open = parse_external_md_arg(&initial_args, &initial_cwd);
+            let locked = locked_msg.is_some();
             app.manage(AppState {
                 db: Mutex::new(conn),
                 mcp: mcp::McpState::new(),
                 pending_cli_open: Mutex::new(pending_cli_open),
+                db_locked: Mutex::new(locked_msg),
+                db_key: Mutex::new(key),
+                db_path: Mutex::new(active_path),
             });
-            if let Err(err) = mcp::init_from_settings(app.handle()) {
-                eprintln!("MCP 初始化失败：{err}");
+            if !locked {
+                if let Err(err) = mcp::init_from_settings(app.handle()) {
+                    eprintln!("MCP 初始化失败：{err}");
+                }
             }
             Ok(())
         })
@@ -1503,9 +1894,11 @@ pub fn run() {
             save_api_key,
             get_search_config,
             save_search_config,
-            save_exa_api_key,
+            save_search_api_key,
             get_data_location,
             set_data_location,
+            unlock_database,
+            get_database_recovery_key,
             export_markdown,
             preview_import_package,
             apply_import_package,
@@ -1889,6 +2282,45 @@ mod tests {
         assert!(parse_exa_results(&serde_json::json!({})).is_empty());
     }
 
+    #[test]
+    fn search_providers_normalize_and_parse_common_result_shapes() {
+        for provider in ["bing", "exa", "tavily", "brave", "serper", "searxng"] {
+            assert_eq!(normalize_search_provider(provider).unwrap(), provider);
+        }
+        assert_eq!(normalize_search_provider(" BRAVE ").unwrap(), "brave");
+        assert!(normalize_search_provider("unknown").is_err());
+        assert!(!search_key_required("bing"));
+        assert!(!search_key_required("searxng"));
+        assert!(search_key_required("tavily"));
+        assert!(search_key_required("serper"));
+
+        let brave = serde_json::json!({
+            "web": { "results": [
+                {"title": "Brave", "url": "https://brave.test", "description": "desc"},
+                {"title": "Bad", "url": "ftp://bad.test", "description": "skip"}
+            ]}
+        });
+        let results = parse_text_results(&brave, &["web", "results"], "url", "title", &["description"]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://brave.test");
+        assert_eq!(results[0].snippet, "desc");
+        assert_eq!(results[0].content, "desc");
+
+        let serper = serde_json::json!({
+            "organic": [{"title": "Serper", "link": "https://serper.test", "snippet": "snip"}]
+        });
+        let results = parse_text_results(&serper, &["organic"], "link", "title", &["snippet"]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://serper.test");
+
+        let searxng = serde_json::json!({
+            "results": [{"title": "", "url": "https://searx.test", "content": "searx content"}]
+        });
+        let results = parse_text_results(&searxng, &["results"], "url", "title", &["content"]);
+        assert_eq!(results[0].title, "https://searx.test");
+        assert_eq!(results[0].content, "searx content");
+        assert!(parse_text_results(&serde_json::json!({}), &["results"], "url", "title", &["content"]).is_empty());
+    }
 
     #[test]
     fn external_markdown_import_reads_files_and_rejects_bad_extensions() {

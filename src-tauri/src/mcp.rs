@@ -146,7 +146,7 @@ pub fn init_from_settings(app: &AppHandle) -> Result<(), String> {
     let enabled;
     {
         let state = app.state::<AppState>();
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = state.conn()?;
         enabled = db::get_setting(&conn, "mcp_enabled")
             .map(|v| v == "1")
             .unwrap_or(false);
@@ -170,7 +170,7 @@ pub fn init_from_settings(app: &AppHandle) -> Result<(), String> {
 pub fn get_config(app: &AppHandle) -> Result<McpConfig, String> {
     let state = app.state::<AppState>();
     let (enabled, token) = {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = state.conn()?;
         let token = ensure_token_locked(&conn)?;
         let enabled = db::get_setting(&conn, "mcp_enabled")
             .map(|v| v == "1")
@@ -207,7 +207,7 @@ pub fn get_config(app: &AppHandle) -> Result<McpConfig, String> {
 pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<McpConfig, String> {
     {
         let state = app.state::<AppState>();
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = state.conn()?;
         db::set_setting(&conn, "mcp_enabled", if enabled { "1" } else { "0" })
             .map_err(|e| e.to_string())?;
         let token = ensure_token_locked(&conn)?;
@@ -228,7 +228,7 @@ pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<McpConfig, String> 
 pub fn regenerate_token(app: &AppHandle) -> Result<McpConfig, String> {
     let state = app.state::<AppState>();
     {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = state.conn()?;
         let a = db::new_uid(&conn).map_err(|e| e.to_string())?;
         let b = db::new_uid(&conn).map_err(|e| e.to_string())?;
         let token = format!("{a}{b}").replace('-', "");
@@ -852,7 +852,7 @@ fn call_tool(
     );
     if read_only {
         let state = app.state::<AppState>();
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = state.conn()?;
         return read_tool(&conn, name, args);
     }
     let write_names = [
@@ -874,7 +874,7 @@ fn call_tool(
     }
     let state = app.state::<AppState>();
     let mapped = {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = state.conn()?;
         map_write_args(&conn, name, args)?
     };
     let request_id = format!(
@@ -955,7 +955,7 @@ fn call_tool(
         return Err(err.to_string());
     }
     {
-        let conn = state.db.lock().map_err(|e| e.to_string())?;
+        let conn = state.conn()?;
         map_result_ids_to_uids(&conn, &mut response)?;
     }
     Ok(response)
@@ -1170,7 +1170,7 @@ fn handle_jsonrpc(
             .unwrap_or("MCP client")
             .to_string();
         let session_id = {
-            let conn = state.db.lock().ok()?;
+            let conn = state.conn().ok()?;
             db::new_uid(&conn).ok()?
         };
         if let Ok(mut sessions) = state.mcp.sessions.lock() {

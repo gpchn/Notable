@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   state,
   startStudy,
@@ -8,6 +8,7 @@ import {
   editStudyMessage,
   recallStudyMessage
 } from '../store.js'
+import { useChatScroll } from '../lib/useChatScroll.js'
 import Icon from './Icon.vue'
 import NoteEditor from './NoteEditor.vue'
 import ChatBubble from './ChatBubble.vue'
@@ -15,7 +16,10 @@ import ThinkingTicker from './ThinkingTicker.vue'
 
 const emit = defineEmits(['new-study'])
 const q = ref('')
+const drafts = new Map()
 const chatEl = ref(null)
+const msgsInner = ref(null)
+const { showJump, jumpToBottom, forceBottom } = useChatScroll(chatEl, msgsInner)
 const editorRef = ref(null)
 const splitEl = ref(null)
 const notesEl = ref(null)
@@ -43,27 +47,36 @@ async function onEditStudyMessage(id, content) {
 }
 
 async function onRecallStudyMessage(id) {
+  const sid = state.studyCurrentId
   const target = state.studyMessages.find((m) => m.id === id)
   const ok = await recallStudyMessage(id)
-  if (ok && target) q.value = target.content || ''
+  if (ok && target && state.studyCurrentId === sid) {
+    q.value = target.content || ''
+    drafts.set(sid, q.value)
+  }
 }
+
+watch(
+  () => state.studyCurrentId,
+  (id, prevId) => {
+    if (prevId != null) drafts.set(prevId, q.value)
+    q.value = (id != null && drafts.get(id)) || ''
+  }
+)
 const notesStyle = computed(() => {
   if (noteWidth.value == null) return { flex: '0 0 42%' }
   return { flex: `0 0 ${noteWidth.value}px`, width: `${noteWidth.value}px` }
 })
 
-const scrollBottom = () =>
-  nextTick(() => {
-    if (chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight
-  })
 watch(
-  () => [
-    state.studyMessages.length,
-    state.studyLoading,
-    state.studyCurrentId,
-    state.studyMessages.at(-1)?.content
-  ],
-  scrollBottom
+  () => [state.studyCurrentId, state.studyMessages],
+  forceBottom
+)
+watch(
+  () => state.studyLoading,
+  (loading) => {
+    if (loading) forceBottom()
+  }
 )
 
 function onSend() {
@@ -176,35 +189,51 @@ onBeforeUnmount(() => {
     </div>
     <div v-else ref="splitEl" class="study-work">
       <div class="study-chat">
-        <div ref="chatEl" class="ai-msgs study-msgs">
-          <div v-if="state.studyHiddenNotice" class="study-hidden-notice">
-            <Icon name="eye-off" :size="12" /> {{ state.studyHiddenNotice }}
-          </div>
-          <ChatBubble
-            v-for="(m, i) in state.studyMessages"
-            :key="m.id ?? i"
-            :message="m"
-            :appendable="Boolean(state.note)"
-            :editable="m.role === 'user' && !state.studyLoading"
-            :recallable="m.role === 'user' && !state.studyLoading && m.id === lastStudyUserId"
-            @append="appendToNote"
-            @edit="onEditStudyMessage"
-            @recall="onRecallStudyMessage"
-          />
-          <div
-            v-if="state.studyLoading && !state.studyMessages.some((m) => m.streaming)"
-            class="msg assistant"
-          >
-            <div class="thinking-row">
-              <Icon name="sparkles" :size="12" class="thinking-icon" />
-              <ThinkingTicker text="思考中…" />
+        <div class="ai-scroll-wrap">
+          <div ref="chatEl" class="ai-msgs study-msgs">
+            <div ref="msgsInner" class="ai-msgs-inner">
+              <div v-if="state.studyHiddenNotice" class="study-hidden-notice">
+                <Icon name="eye-off" :size="12" /> {{ state.studyHiddenNotice }}
+              </div>
+              <ChatBubble
+                v-for="(m, i) in state.studyMessages"
+                :key="m.id ?? i"
+                :message="m"
+                :appendable="Boolean(state.note)"
+                :editable="m.role === 'user' && !state.studyLoading"
+                :recallable="
+                  m.role === 'user' && !state.studyLoading && m.id === lastStudyUserId
+                "
+                @append="appendToNote"
+                @edit="onEditStudyMessage"
+                @recall="onRecallStudyMessage"
+              />
+              <div
+                v-if="state.studyLoading && !state.studyMessages.some((m) => m.streaming)"
+                class="msg assistant"
+              >
+                <div class="thinking-row">
+                  <Icon name="sparkles" :size="12" class="thinking-icon" />
+                  <ThinkingTicker text="思考中…" />
+                </div>
+              </div>
+              <div v-if="!state.studyLoading && !hasRealMessages" class="study-start">
+                <button class="primary" @click="onStart">
+                  <Icon name="sparkles" :size="14" /> 开始学习
+                </button>
+              </div>
             </div>
           </div>
-          <div v-if="!state.studyLoading && !hasRealMessages" class="study-start">
-            <button class="primary" @click="onStart">
-              <Icon name="sparkles" :size="14" /> 开始学习
-            </button>
-          </div>
+          <button
+            v-if="showJump"
+            type="button"
+            class="chat-jump-btn icon-btn"
+            title="跳到末尾"
+            aria-label="跳到末尾"
+            @click="jumpToBottom"
+          >
+            <Icon name="chevron-down" :size="16" />
+          </button>
         </div>
         <div class="ai-input study-input">
           <input

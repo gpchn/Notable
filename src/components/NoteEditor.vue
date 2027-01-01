@@ -185,6 +185,17 @@ async function flushForClose() {
   return true
 }
 
+function waitForSaving() {
+  if (!saving) return null
+  return (async () => {
+    while (saving) {
+      const current = saving
+      await current
+      if (saving === current) saving = null
+    }
+  })()
+}
+
 function syncFromEditor() {
   if (!ready || !vditor || !state.note || state.note.id !== renderedId) return
   const value = withNewline(vditor.getValue())
@@ -220,12 +231,19 @@ function discardPending() {
 
 function loadValue() {
   if (!ready || !vditor) return
-  clearAutoSave()
+  const keepPending = Boolean(pending && state.note && pending.id === state.note.id)
+  if (!keepPending) clearAutoSave()
   vditor.setValue(state.note?.content || '', true)
   renderedId = state.note?.id ?? null
+  if (keepPending) {
+    // 编辑器就绪前已经发生的编辑仍待保存，不能用当前内容覆盖已保存基线。
+    state.saveState = '未保存'
+    if (state.autoSave) scheduleAutoSave()
+    return
+  }
   baseline = state.note ? withNewline(vditor.getValue()) : ''
   baselineTitle = state.note?.title ?? ''
-  if (!pending && !saving) state.saveState = '已保存'
+  if (!saving) state.saveState = '已保存'
 }
 
 function insertLink(n) {
@@ -374,66 +392,77 @@ function onEditorClick(e) {
   }
 }
 
-onMounted(async () => {
-  setFlusher(flushForClose, hasPendingChanges, discardPending)
-  window.addEventListener('keydown', onKey)
-  await new Promise((resolve) => {
-    let done = false
-    const finish = () => {
-      if (done) return
-      done = true
-      resolve()
-    }
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(finish)
-    setTimeout(finish, 50)
-  })
-  if (unmounted) return
-  let Vditor
+const editorError = ref(false)
+let loadingEditor = false
+
+async function initEditor() {
+  if (loadingEditor || unmounted || vditor) return
+  loadingEditor = true
+  editorError.value = false
   try {
-    Vditor = await loadVditor()
-  } catch (e) {
-    if (!unmounted) await alertDialog({ title: '编辑器加载失败', message: String(e) })
-    return
-  }
-  if (unmounted || !editorEl.value) return
-  vditor = new Vditor(editorEl.value, {
-    mode: 'ir',
-    theme: 'dark',
-    cdn: '/vditor',
-    height: 'auto',
-    toolbar: [
-      'undo',
-      'redo',
-      'bold',
-      'italic',
-      'strike',
-      'list',
-      'ordered-list',
-      'quote',
-      'inline-code'
-    ],
-    cache: { enable: false },
-    preview: {
-      theme: { current: 'dark' },
-      hljs: { style: 'atom-one-dark' },
-      markdown: { sanitize: false }
-    },
-    link: {
-      isOpen: false,
-      click: (marker) => {
-        openHref((marker?.textContent || '').trim())
+    await new Promise((resolve) => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        resolve()
       }
-    },
-    value: state.note?.content || '',
-    input: syncFromEditor,
-    after: () => {
-      ready = true
-      loadValue()
-      editorReady.value = true
-      // 空笔记不抢焦点，避免打开后立刻进入编辑状态。
-      if ((state.note?.content || '').trim()) vditor?.focus()
-    }
-  })
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(finish)
+      setTimeout(finish, 50)
+    })
+    if (unmounted) return
+    const Vditor = await loadVditor()
+    if (unmounted || !editorEl.value) return
+    vditor = new Vditor(editorEl.value, {
+      mode: 'ir',
+      theme: 'dark',
+      cdn: '/vditor',
+      height: 'auto',
+      toolbar: [
+        'undo',
+        'redo',
+        'bold',
+        'italic',
+        'strike',
+        'list',
+        'ordered-list',
+        'quote',
+        'inline-code'
+      ],
+      cache: { enable: false },
+      preview: {
+        theme: { current: 'dark' },
+        hljs: { style: 'atom-one-dark' },
+        markdown: { sanitize: false }
+      },
+      link: {
+        isOpen: false,
+        click: (marker) => {
+          openHref((marker?.textContent || '').trim())
+        }
+      },
+      value: state.note?.content || '',
+      input: syncFromEditor,
+      after: () => {
+        ready = true
+        loadValue()
+        editorReady.value = true
+        // 空笔记不抢焦点，避免打开后立刻进入编辑状态。
+        if ((state.note?.content || '').trim()) vditor?.focus()
+      }
+    })
+  } catch (e) {
+    editorError.value = true
+    if (!unmounted) await alertDialog({ title: '编辑器加载失败', message: String(e) })
+  } finally {
+    loadingEditor = false
+  }
+}
+
+onMounted(() => {
+  setFlusher(flushForClose, hasPendingChanges, discardPending, waitForSaving)
+  window.addEventListener('keydown', onKey)
+  initEditor()
 })
 
 watch(
@@ -602,7 +631,13 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div class="editor-body" @click.self="focusEditorEnd">
-      <pre v-if="!editorReady" class="editor-loading">{{ state.note.content || '' }}</pre>
+      <template v-if="!editorReady">
+        <pre class="editor-loading">{{ state.note.content || '' }}</pre>
+        <div v-if="editorError" class="editor-error">
+          <span>编辑器加载失败</span>
+          <button class="primary" type="button" @click="initEditor">重试</button>
+        </div>
+      </template>
       <div
         class="vditor-wrap"
         ref="editorEl"

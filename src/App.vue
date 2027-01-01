@@ -51,7 +51,10 @@ import {
   refreshGraph,
   handleMcpWriteRequest,
   cancelMcpWriteRequest,
-  openExternalFile
+  openExternalFile,
+  cancelPendingNoteOpen,
+  isChatSessionBusy,
+  isStudySessionBusy
 } from './store.js'
 import * as api from './lib/api.js'
 import { computeGraphView } from './lib/graph.js'
@@ -60,7 +63,12 @@ import TreeItem from './components/TreeItem.vue'
 import NoteEditor from './components/NoteEditor.vue'
 import AppDialog from './components/AppDialog.vue'
 import { confirmDialog, promptDialog, alertDialog, saveChoiceDialog } from './dialog.js'
-import { flushPending, hasPendingChanges, discardPending } from './lib/saveBridge.js'
+import {
+  flushPending,
+  hasPendingChanges,
+  discardPending,
+  waitForSaving
+} from './lib/saveBridge.js'
 
 const BoardView = defineAsyncComponent(() => import('./components/BoardView.vue'))
 const AiPanel = defineAsyncComponent(() => import('./components/AiPanel.vue'))
@@ -380,9 +388,13 @@ async function dropCardOnColumn(e, boardId, columnId) {
 }
 
 async function openBoardNote(boardId, id) {
+  cancelPendingNoteOpen()
+  const seq = ++viewSeq
   if (!(await flushPending())) return
+  if (seq !== viewSeq) return
   setBoardBatchMode(false)
   if (!(await loadBoard(boardId))) return
+  if (seq !== viewSeq) return
   await openNote(id, true)
 }
 
@@ -493,42 +505,43 @@ async function batchRemoveSidebarCards() {
 }
 
 async function pickChat(id) {
-  if (state.chatLoading) return
   await selectChatSession(id)
 }
 
 async function newChat() {
-  if (state.chatLoading) return
   await newChatSession()
 }
 
 async function renameChat(s) {
-  if (state.chatLoading) return
   const name = await promptDialog({ title: '重命名对话', value: s.title || '新对话', placeholder: '对话名称' })
   if (!name || name === s.title) return
   await renameChatSession(s.id, name)
 }
 
 async function removeChat(s) {
-  if (state.chatLoading) return
+  if (isChatSessionBusy(s.id)) {
+    await alertDialog({ title: '无法删除对话', message: '该对话正在生成回复，请等待完成或取消后重试。' })
+    return
+  }
   const ok = await confirmDanger('删除对话', '这条对话记录将被永久删除。', '删除')
   if (ok) await deleteChatSession(s.id)
 }
 
 async function pickStudy(id) {
-  if (state.studyLoading) return
   await selectStudySession(id)
 }
 
 async function renameStudy(s) {
-  if (state.studyLoading) return
   const name = await promptDialog({ title: '重命名学习', value: s.title || '', placeholder: '学习主题' })
   if (!name || name === s.title) return
   await renameStudySession(s.id, name)
 }
 
 async function removeStudy(s) {
-  if (state.studyLoading) return
+  if (isStudySessionBusy(s.id)) {
+    await alertDialog({ title: '无法删除学习记录', message: '该学习记录正在生成回复，请等待完成或取消后重试。' })
+    return
+  }
   const ok = await confirmDanger(
     '删除学习记录',
     '学习记录和对话会被删除，关联的笔记不会被删除。',
@@ -635,6 +648,8 @@ const toggleMaximize = () => appWindow.toggleMaximize().catch(() => {})
 
 async function closeWindow() {
   try {
+    const waiting = waitForSaving()
+    if (waiting) await waiting
     if (hasPendingChanges()) {
       const choice = await saveChoiceDialog()
       if (!choice || choice === 'cancel') return
@@ -703,6 +718,7 @@ function nudge(step) {
 }
 
 async function setView(v) {
+  cancelPendingNoteOpen()
   const seq = ++viewSeq
   const leavesStudy = state.mode === 'study' && v !== 'study'
   const unmountsEditor =
@@ -821,6 +837,7 @@ async function setView(v) {
 }
 
 async function openBoard(id) {
+  cancelPendingNoteOpen()
   const seq = ++viewSeq
   // 从“看板里的笔记”切回看板会卸载编辑器，先落盘。
   if (state.mode !== 'boards' && !(await flushPending())) return
@@ -927,6 +944,12 @@ function onColumnKey(e, col) {
   startColumnRename(col, 'sidebar')
 }
 
+function onColumnRenameEnter(e, col) {
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  commitColumnRename(col)
+}
+
 function renameColumnFromMenu() {
   const col = colMenu.value?.col
   const surface = colMenu.value?.surface || 'sidebar'
@@ -941,6 +964,7 @@ async function deleteColumnFromMenu() {
 }
 
 async function focusBoardColumn(boardId, columnId) {
+  cancelPendingNoteOpen()
   const seq = ++viewSeq
   if (!(await flushPending())) return
   if (seq !== viewSeq) return
@@ -1021,6 +1045,10 @@ async function onCloseRequested(event) {
     }
     const confirmed = closeConfirmed
     closeConfirmed = false
+    if (!confirmed) {
+      const waiting = waitForSaving()
+      if (waiting) await waiting
+    }
     if (!confirmed && hasPendingChanges()) {
       const choice = await saveChoiceDialog()
       if (!choice || choice === 'cancel') {
@@ -1040,12 +1068,40 @@ async function onCloseRequested(event) {
   }
 }
 
+async function initWithRecovery() {
+  for (;;) {
+    try {
+      await init()
+      return
+    } catch (e) {
+      const message = String(e)
+      if (!message.includes('数据库已锁定')) {
+        await alertDialog({ title: '启动失败', message })
+        return
+      }
+      const key = await promptDialog({
+        title: '解锁数据库',
+        message,
+        placeholder: '输入恢复密钥',
+        confirmText: '解锁'
+      })
+      if (!key) {
+        await alertDialog({ title: '数据库未解锁', message: '未输入恢复密钥，无法打开数据库。' })
+        return
+      }
+      try {
+        await api.unlockDatabase(key)
+      } catch (err) {
+        await alertDialog({ title: '解锁失败', message: String(err) })
+      }
+    }
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('resize', refreshMaximized)
   window.addEventListener('keydown', onKeydown)
-  const initPromise = init().catch(async (e) => {
-    await alertDialog({ title: '启动失败', message: String(e) })
-  })
+  const initPromise = initWithRecovery()
   const run = (fn) => Promise.resolve().then(fn)
   await Promise.allSettled([
     run(() => appWindow.onCloseRequested(onCloseRequested)).then((fn) => {
@@ -1399,7 +1455,7 @@ onBeforeUnmount(() => {
                       :value="state.renameColumnDraft"
                       @input="state.renameColumnDraft = $event.target.value"
                       @keydown.stop
-                      @keydown.enter="commitColumnRename(col)"
+                      @keydown.enter="onColumnRenameEnter($event, col)"
                       @keydown.esc.prevent="cancelColumnRename"
                       @blur="commitColumnRename(col)"
                       @click.stop
@@ -1630,7 +1686,6 @@ onBeforeUnmount(() => {
                 class="icon-btn"
                 title="新建对话"
                 aria-label="新建对话"
-                :disabled="state.chatLoading"
                 @click="newChat"
               >
                 <Icon name="plus" :size="14" />

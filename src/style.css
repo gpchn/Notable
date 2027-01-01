@@ -786,6 +786,15 @@ input, textarea, select,
   color: var(--ink-2);
 }
 .editor.embedded .editor-loading { padding: 16px 40px 20px; }
+.editor-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 72px 16px;
+  color: var(--danger);
+  font-size: 12px;
+}
+.editor.embedded .editor-error { padding: 0 40px 12px; }
 .vditor-wrap { flex: 0 0 auto; width: 100%; min-width: 0; min-height: 0; }
 .vditor-wrap .vditor {
   height: auto;
@@ -958,7 +967,30 @@ input, textarea, select,
   flex-direction: column;
   min-height: 0;
 }
-.ai-msgs { flex: 1; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.ai-msgs { flex: 1; overflow: auto; padding: 12px; display: flex; flex-direction: column; }
+.ai-msgs-inner {
+  flex: 0 0 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ai-scroll-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.chat-jump-btn {
+  position: absolute;
+  right: 18px;
+  bottom: 12px;
+  z-index: 3;
+  background: var(--panel-2);
+  box-shadow: var(--shadow-md);
+}
+.chat-jump-btn:hover { background: var(--panel-3); }
 .msg { display: flex; flex-direction: column; gap: 6px; }
 .msg.user { align-items: flex-end; }
 .msg.user:not(:first-child) { margin-top: 16px; }
@@ -1143,7 +1175,27 @@ input, textarea, select,
   font-size: 11.5px;
   line-height: 22px;
 }
-.thinking-icon { flex: 0 0 auto; color: var(--accent-ink); opacity: 0.85; }
+.thinking-icon {
+  flex: 0 0 auto;
+  color: var(--accent-ink);
+  opacity: 0.85;
+  animation: thinking-pulse 1.2s ease-in-out infinite;
+}
+@keyframes thinking-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85) rotate(0deg);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12) rotate(18deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .thinking-icon { animation: none; }
+  .thinking-content { transition: none; }
+}
 .thinking-viewport {
   flex: 1;
   height: 22px;
@@ -1895,6 +1947,15 @@ button.danger:hover {
 .settings-field { display: flex; flex-direction: column; gap: 6px; }
 .settings-field > input:not([type="checkbox"]):not([type="radio"]),
 .settings-field > select { width: 100%; }
+.settings-page input.setting-modified,
+.settings-page select.setting-modified {
+  border-color: var(--accent);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.settings-check.setting-modified .settings-check-box { border-color: var(--accent); }
+.settings-radio-grid.setting-modified .settings-radio:has(input:checked) {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
 .settings-field label { margin: 0; font-size: 12px; color: var(--ink-2); }
 .settings-row { display: flex; align-items: center; gap: 10px; }
 .settings-row .settings-btn { margin-left: auto; }

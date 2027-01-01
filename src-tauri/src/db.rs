@@ -523,10 +523,122 @@ fn promote_orphan_board_notes(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DbFileKind {
+    Missing,
+    Plaintext,
+    Encrypted,
+}
+
+pub fn detect_file_kind(path: &std::path::Path) -> DbFileKind {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return DbFileKind::Missing;
+    };
+    let mut header = [0u8; 16];
+    let mut read = 0;
+    while read < header.len() {
+        match std::io::Read::read(&mut file, &mut header[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(_) => return DbFileKind::Encrypted,
+        }
+    }
+    if read == 0 {
+        return DbFileKind::Missing;
+    }
+    if read == header.len() && &header == SQLITE_HEADER {
+        DbFileKind::Plaintext
+    } else {
+        DbFileKind::Encrypted
+    }
+}
+
+pub fn generate_key_hex() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn normalize_key_hex(input: &str) -> Result<String, String> {
+    let key: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(key)
+    } else {
+        Err("恢复密钥格式无效".into())
+    }
+}
+
+fn sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+fn remove_db_files(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(sidecar(path, "-wal"));
+    let _ = std::fs::remove_file(sidecar(path, "-shm"));
+}
+
+fn apply_key(conn: &Connection, key_hex: &str) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))
+}
+
+pub fn open_encrypted(path: &std::path::Path, key_hex: &str) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
+    apply_key(&conn, key_hex)?;
     prepare(&conn)?;
     Ok(conn)
+}
+
+pub fn encrypt_plaintext_database(path: &std::path::Path, key_hex: &str) -> Result<(), String> {
+    let tmp = sidecar(path, ".enc.tmp");
+    remove_db_files(&tmp);
+    let result = (|| -> Result<(), String> {
+        let source = Connection::open(path).map_err(|e| e.to_string())?;
+        source
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| e.to_string())?;
+        let escaped_path = tmp.to_string_lossy().replace('\'', "''");
+        source
+            .execute_batch(&format!(
+                "ATTACH DATABASE '{escaped_path}' AS encrypted KEY \"x'{key_hex}'\";"
+            ))
+            .map_err(|e| e.to_string())?;
+        source
+            .execute_batch("SELECT sqlcipher_export('encrypted'); DETACH DATABASE encrypted;")
+            .map_err(|e| e.to_string())?;
+        drop(source);
+
+        let check = open_encrypted(&tmp, key_hex).map_err(|e| e.to_string())?;
+        let check_result: String = check
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        drop(check);
+        if check_result != "ok" {
+            return Err(format!("加密数据库校验失败：{check_result}"));
+        }
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(sidecar(&tmp, suffix));
+        }
+
+        // 原 WAL 已检查点合入主文件，先清残留再覆盖
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(sidecar(path, suffix));
+        }
+        std::fs::rename(&tmp, path).map_err(|e| format!("替换为加密数据库失败：{e}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        remove_db_files(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
