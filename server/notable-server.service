@@ -10,7 +10,7 @@ WorkingDirectory=/opt/notable-server
 ExecStart=/opt/notable-server/notable-server
 Environment=NOTABLE_BIND=127.0.0.1:8787
 Environment=NOTABLE_DATA_DIR=/opt/notable-server/data
-# 可选：配置 AI 代理上游（OpenAI 兼容接口）
+# 可选：仅首次启动时初始化 AI 代理上游（OpenAI 兼容接口），之后以 /admin 设置为准
 # Environment=NOTABLE_AI_BASE_URL=https://api.deepseek.com/v1
 # Environment=NOTABLE_AI_API_KEY=sk-...
 Restart=on-failure

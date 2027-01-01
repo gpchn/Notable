@@ -12,5 +12,6 @@ services:
       NOTABLE_SNAPSHOT_RETENTION: "10"
       # 管理后台 /admin 的访问令牌；不设置时会自动生成并打印在启动日志中
       # NOTABLE_ADMIN_TOKEN: change-me
+      # 仅首次启动初始化 AI 上游，之后以 /admin 设置为准
       # NOTABLE_AI_BASE_URL: https://api.deepseek.com/v1
       # NOTABLE_AI_API_KEY: sk-...

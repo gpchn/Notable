@@ -248,7 +248,7 @@ Notable.exe "C:\path\to\note.md"
 
 最短路径（单文件 Linux 静态二进制，无需运行时依赖）：
 
-1. 在 Linux 或 WSL 中构建 `x86_64-unknown-linux-musl` 静态二进制（也可直接用 `server/Dockerfile` / `docker compose` 源码构建）；本地 Windows 可使用仓库根目录的 `update-server.ps1`，默认通过 WSL Fedora 构建并部署。
+1. 在 Linux 或 WSL 中构建 `x86_64-unknown-linux-musl` 静态二进制（也可直接用 `server/Dockerfile` / `docker compose` 源码构建）。
 2. 服务器上创建 `notable` 系统用户和 `/opt/notable-server/data`，把二进制安装到 `/opt/notable-server/notable-server` 并 `chown -R notable:notable /opt/notable-server`。
 3. 安装 `notable-server.service` 到 `/etc/systemd/system/`，执行 `sudo systemctl enable --now notable-server`，用 `curl http://127.0.0.1:8787/health` 验证。
 4. 用 Caddy 或 Nginx 把 `https://你的域名` 反向代理到 `127.0.0.1:8787`（Nginx 注意 `client_max_body_size 100m` 和 `proxy_buffering off`），防火墙只开放 80/443。
