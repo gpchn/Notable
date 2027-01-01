@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="Notable" width="112" height="112">
+</p>
+
 # Notable
 
 [![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/gpchn/Notable)
