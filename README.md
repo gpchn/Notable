@@ -1,16 +1,12 @@
-<p align="center">
-  <img src="assets/logo.svg" alt="Notable" width="112" height="112">
-</p>
+<h1><span style="color:#61afef;">Notable</span></h1>
 
-# Notable
-
-[![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/gpchn/Notable)
+[![Version](https://img.shields.io/badge/version-0.4.0-61afef)](https://github.com/gpchn/Notable)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)](#install)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB)](https://tauri.app)
 [![Vue](https://img.shields.io/badge/Vue-3-42b883)](https://vuejs.org)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Notable 是一个面向 Windows 的本地优先个人知识工作台，把 Markdown 笔记树、双向链接、看板、知识图谱、内置 AI 助手与 AI 导学、外部 MCP 连接和可往返的 Markdown 数据包放在同一个应用里；数据全部保存在本机 SQLite，没有账号、没有遥测、没有云同步。
+<span style="color:#61afef; font-weight:600;">Notable</span> 是一个面向 Windows 的<span style="color:#8cc8f8; font-weight:600;">本地优先个人知识工作台</span>，把 Markdown 笔记树、双向链接、看板、知识图谱、内置 AI 助手与 AI 导学、外部 MCP 连接和可往返的 Markdown 数据包放在同一个应用里；数据全部保存在本机 SQLite，没有账号、没有遥测、没有云同步。
 
 ## Table of Contents
 
