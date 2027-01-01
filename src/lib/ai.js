@@ -2,12 +2,38 @@ import * as api from './api.js'
 import { extractTerms } from './terms.js'
 import { matchSnippet } from './snippet.js'
 
+const PURE_FOLLOW_UP =
+  /^(?:(?:继续|然后|接着|还有|再来|往下|接下来|下一步|详细|具体|展开|简单|深入|再)(?:吧|呢|啊|呀|吗|讲|说|写|看|一下|一点|一些|点|下去|讲讲|说说|解释|说明|详细|具体|展开|深入)*|(?:为什么|为啥|怎么说|怎么理解|什么意思|啥意思|解释一下|举个例子|举例说明)(?:呢|啊|呀|吗)?|(?:还是)?(?:没懂|不懂|不明白|没明白|不理解)(?:呢|啊|呀|吗)?|再(?:详细|具体|展开)?(?:一点|一些|点点|说说|讲讲|说说吧|讲讲吧)?)$/i
+
+const ANAPHORA = /它|它们|这个|那个|这种|那种|这些|那些|上述|前面|上面|该笔记|这篇|那篇/
+
+function compactText(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+}
+
+function isFollowUp(q) {
+  const compact = compactText(q)
+  if (!compact) return false
+  if (compact.length <= 12 && PURE_FOLLOW_UP.test(compact)) return true
+  return compact.length <= 20 && ANAPHORA.test(compact)
+}
+
+export const isFollowUpQuery = isFollowUp
+
 export async function retrieve(q, previous = '') {
-  let terms = extractTerms(q)
-  // 追问很短（“还有呢”“然后呢”）时，用上一问的检索词兜底。
-  const short = (q || '').replace(/\s/g, '').length <= 8
-  if ((short || terms.length < 2) && previous) {
-    terms = extractTerms(`${previous} ${q}`)
+  const question = String(q || '').trim()
+  if (!question) return []
+  const followUp = Boolean(previous) && isFollowUp(question)
+  const anaphora = Boolean(previous) && ANAPHORA.test(question)
+  let terms
+  if (followUp && !anaphora) {
+    terms = extractTerms(previous)
+  } else if (anaphora) {
+    terms = extractTerms(`${previous} ${question}`)
+  } else {
+    terms = extractTerms(question)
   }
   if (!terms.length) return []
   const hits = await api.retrieveNotesForAi(terms)

@@ -26,11 +26,11 @@ test('extractTerms: strips punctuation between tokens and skips long raw Chinese
   assert.ok(long.includes('一二三'))
 })
 
-test('extractTerms: empty input and single-character fallback', () => {
+test('extractTerms: empty input and stop-word-only queries produce no terms', () => {
   assert.deepEqual(extractTerms(''), [])
   assert.deepEqual(extractTerms(null), [])
-  assert.deepEqual(extractTerms('的'), ['的'])
-  assert.deepEqual(extractTerms('??'), ['??'])
+  assert.deepEqual(extractTerms('的'), [])
+  assert.deepEqual(extractTerms('??'), [])
 })
 
 test('extractTerms: long questions keep a term from the middle and cap at 40 unique terms', () => {
@@ -75,12 +75,28 @@ test('matchSnippet: case-insensitive matching', () => {
   assert.ok(snippet.toLowerCase().includes('world'))
 })
 
-test('extractTerms: only stop words or punctuation falls back to raw query', () => {
-  assert.deepEqual(extractTerms('的'), ['的'])
-  assert.deepEqual(extractTerms('  ???  '), ['???'])
-  assert.ok(extractTerms('的了吗').includes('的了吗'))
+test('extractTerms: drops stop words and edge particles instead of raw fallback', () => {
+  assert.deepEqual(extractTerms('的'), [])
+  assert.deepEqual(extractTerms('  ???  '), [])
+  assert.deepEqual(extractTerms('的了吗'), [])
   assert.ok(extractTerms('项目 的 复盘').includes('项目'))
   assert.ok(!extractTerms('项目的复盘').includes('的'))
+  const stripped = extractTerms('帮我写个周报')
+  assert.ok(stripped.includes('周报'))
+  assert.ok(!stripped.includes('帮我'))
+  const ownership = extractTerms('它的所有权')
+  assert.ok(ownership.includes('所有权'))
+  assert.ok(ownership.includes('所有'))
+  assert.ok(ownership.includes('有权'))
+  const mixed = extractTerms('为什么Rust的所有权')
+  assert.ok(mixed.includes('rust'))
+  assert.ok(mixed.includes('所有权'))
+  assert.ok(mixed.includes('所有'))
+  assert.ok(mixed.includes('有权'))
+  for (const word of ['了解', '在线', '和平', '目的']) {
+    assert.ok(extractTerms(word).includes(word), `missing lexical word ${word}`)
+  }
+  assert.ok(extractTerms('不了解').includes('了解'))
 })
 
 test('matchSnippet: ignores empty terms and keeps first match when counts tie', () => {

@@ -15,6 +15,7 @@ import { PhysicalPosition, PhysicalSize } from '@tauri-apps/api/dpi'
 import {
   state,
   init,
+  initCloudSync,
   openNote,
   newNote,
   moveNote,
@@ -1141,6 +1142,7 @@ onMounted(async () => {
   ])
   refreshMaximized()
   await initPromise
+  initCloudSync().catch(() => {})
   requestAnimationFrame(() => {
     refreshBoards().catch(() => {})
   })

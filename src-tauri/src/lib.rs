@@ -4,6 +4,7 @@ mod ai;
 mod cloud;
 mod db;
 mod package;
+mod sync_merge;
 mod mcp;
 
 use ai::{AiToolResponse, ChatMessage};
@@ -23,6 +24,7 @@ pub struct AppState {
     pub db_locked: Mutex<Option<String>>,
     pub db_key: Mutex<String>,
     pub db_path: Mutex<PathBuf>,
+    pub cloud_sync_busy: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -1382,6 +1384,21 @@ struct AiSettings {
     base_url: String,
     model: String,
     key: Option<String>,
+    omit_model: bool,
+}
+
+fn build_ai_body(
+    settings: &AiSettings,
+    messages: &[ChatMessage],
+    tools: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = ai::build_request_body(settings.protocol, &settings.model, messages, tools);
+    if settings.omit_model {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("model");
+        }
+    }
+    body
 }
 
 fn load_ai_settings(state: &State<'_, AppState>) -> Result<AiSettings, String> {
@@ -1401,6 +1418,7 @@ fn load_ai_settings(state: &State<'_, AppState>) -> Result<AiSettings, String> {
         base_url,
         model,
         key,
+        omit_model: provider == "notable",
     })
 }
 
@@ -1461,10 +1479,7 @@ async fn stream_chat_completion(
     tools: Option<&serde_json::Value>,
 ) -> Result<(AiToolResponse, bool), (String, bool)> {
     let url = ai::stream_endpoint(settings.protocol, &settings.base_url, &settings.model);
-    let body = ai::build_stream_body(
-        settings.protocol,
-        ai::build_request_body(settings.protocol, &settings.model, messages, tools),
-    );
+    let body = ai::build_stream_body(settings.protocol, build_ai_body(settings, messages, tools));
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
@@ -1551,12 +1566,7 @@ async fn chat_completion(
         // 部分兼容接口不支持流式，静默回退到普通请求。
     }
     let url = ai::request_endpoint(settings.protocol, &settings.base_url, &settings.model);
-    let body = ai::build_request_body(
-        settings.protocol,
-        &settings.model,
-        &messages,
-        tools.as_ref(),
-    );
+    let body = build_ai_body(&settings, &messages, tools.as_ref());
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
@@ -1857,6 +1867,7 @@ pub fn run() {
                 db_locked: Mutex::new(locked_msg),
                 db_key: Mutex::new(key),
                 db_path: Mutex::new(active_path),
+                cloud_sync_busy: std::sync::atomic::AtomicBool::new(false),
             });
             if !locked {
                 if let Err(err) = mcp::init_from_settings(app.handle()) {
@@ -1914,10 +1925,11 @@ pub fn run() {
             cloud::cloud_login,
             cloud::cloud_logout,
             cloud::cloud_get_token,
-            cloud::cloud_upload_snapshot,
+            cloud::cloud_get_backup_key,
+            cloud::cloud_import_backup_key,
             cloud::cloud_list_snapshots,
             cloud::cloud_delete_snapshot,
-            cloud::cloud_prepare_restore,
+            cloud::cloud_sync,
             cloud::get_ai_quota,
             export_markdown,
             preview_import_package,

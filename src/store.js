@@ -7,7 +7,13 @@ import {
   waitForSaving
 } from './lib/saveBridge.js'
 import { topLevelIds } from './lib/selection.js'
-import { retrieve, SYSTEM_PROMPT, STUDY_SYSTEM_PROMPT, cleanNoteTitle } from './lib/ai.js'
+import {
+  retrieve,
+  isFollowUpQuery,
+  SYSTEM_PROMPT,
+  STUDY_SYSTEM_PROMPT,
+  cleanNoteTitle
+} from './lib/ai.js'
 import {
   ASSISTANT_TOOLS,
   MUTATING_TOOLS,
@@ -84,6 +90,16 @@ export const state = reactive({
   selectedSidebarCardIds: [],
   trash: [],
   aiConfig: { provider: 'notable', base_url: '', model: '', has_key: false, key_required: true },
+  cloudSync: {
+    logged_in: false,
+    server_url: '',
+    email: '',
+    last_backup_at: 0,
+    status: 'idle',
+    error: '',
+    dirty: false,
+    conflicts: 0
+  },
   chatSessions: [],
   chatCurrentId: null,
   chatMessages: [],
@@ -202,7 +218,9 @@ export async function refreshTree() {
   try {
     ;[flat, trash] = await Promise.all([api.listTree(), api.listTrash()])
   } catch (e) {
-    await alertDialog({ title: '加载笔记失败', message: String(e) })
+    const message = String(e)
+    if (message.includes('数据库已锁定')) throw e
+    await alertDialog({ title: '加载笔记失败', message })
     return false
   }
   state.flat = flat
@@ -391,6 +409,7 @@ export async function closeTab(id) {
 export async function reloadCurrentNote() {
   const id = state.currentId
   if (id == null) return null
+  if (hasPendingChanges()) return state.note
   const backlinksPromise = api.backlinks(id).catch(() => [])
   let note
   try {
@@ -399,6 +418,7 @@ export async function reloadCurrentNote() {
     return null
   }
   if (state.currentId !== id) return null
+  if (hasPendingChanges()) return state.note
   if (!note) {
     state.note = null
     state.currentId = null
@@ -1807,11 +1827,11 @@ export async function sendChatMessage(rawQuestion) {
     chatLiveMessages.set(sid, messages)
     syncChatLoading()
     removeMessagesWhere(messages, (m) => m.error)
-    const previous = messages
-      .filter((m) => m.role === 'user')
-      .slice(-2)
-      .map((m) => m.content)
-      .join(' ')
+    const priorUserMessages = messages.filter((m) => m.role === 'user').map((m) => m.content)
+    let previous = priorUserMessages[priorUserMessages.length - 1] || ''
+    if (previous && isFollowUpQuery(previous) && priorUserMessages.length > 1) {
+      previous = priorUserMessages.slice(-2).join(' ')
+    }
     const history = messages
       .filter((m) => (m.role === 'user' || m.role === 'assistant') && !m.error)
       .slice(-8)
@@ -1827,10 +1847,21 @@ export async function sendChatMessage(rawQuestion) {
     }
 
     const hits = await retrieve(question, previous)
-    const noteSources = hits.map((h) => ({ id: h.id, title: h.title }))
+    const MAX_CHAT_CONTEXT_CHARS = 6000
+    const includedHits = []
+    let contextChars = 0
+    for (const h of hits) {
+      const body = h.snippet || (h.content || '').slice(0, 1800)
+      const remainingChars = MAX_CHAT_CONTEXT_CHARS - contextChars
+      if (remainingChars <= 0) break
+      const snippet = body.length > remainingChars ? body.slice(0, remainingChars) : body
+      includedHits.push({ ...h, snippet })
+      contextChars += snippet.length + (h.title || '').length + 16
+    }
+    const noteSources = includedHits.map((h) => ({ id: h.id, title: h.title }))
     let userContent = question
-    if (hits.length) {
-      const ctx = hits
+    if (includedHits.length) {
+      const ctx = includedHits
         .map(
           (h, i) =>
             `【${i + 1}】${h.title || '未命名笔记'}\n${h.snippet || (h.content || '').slice(0, 1800)}`
@@ -2496,6 +2527,182 @@ export async function init() {
   }
   if (state.flat.length) await openNote(state.flat[0].id)
 }
+
+const CLOUD_DIRTY_KEY = 'notable.cloudDirty'
+let cloudSyncInitialized = false
+let cloudBackupTimer = null
+let cloudRetryTimer = null
+let cloudInitTimer = null
+let cloudInterval = null
+let cloudSyncing = false
+let cloudPending = false
+let cloudRevision = 0
+let cloudSession = 0
+let cloudSessionKey = ''
+
+function readCloudDirty() {
+  try {
+    return localStorage.getItem(CLOUD_DIRTY_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeCloudDirty(dirty) {
+  state.cloudSync.dirty = Boolean(dirty)
+  try {
+    if (dirty) localStorage.setItem(CLOUD_DIRTY_KEY, '1')
+    else localStorage.removeItem(CLOUD_DIRTY_KEY)
+  } catch {}
+}
+
+function scheduleCloudBackup(delay = 2500) {
+  if (!state.cloudSync.logged_in) return
+  clearTimeout(cloudBackupTimer)
+  cloudBackupTimer = setTimeout(() => {
+    cloudBackupTimer = null
+    runCloudBackup()
+  }, delay)
+}
+
+function ensureCloudBackground() {
+  if (!cloudInterval) {
+    cloudInterval = setInterval(() => {
+      if (state.cloudSync.logged_in) runCloudBackup()
+    }, 60 * 1000)
+  }
+  if (typeof window !== 'undefined' && !ensureCloudBackground.bound) {
+    ensureCloudBackground.bound = true
+    window.addEventListener('online', () => {
+      if (state.cloudSync.logged_in) runCloudBackup()
+    })
+    window.addEventListener('focus', () => {
+      if (state.cloudSync.logged_in) runCloudBackup()
+    })
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && state.cloudSync.logged_in) runCloudBackup()
+    })
+  }
+}
+
+export function markCloudDirty() {
+  cloudRevision++
+  writeCloudDirty(true)
+  if (state.cloudSync.logged_in) scheduleCloudBackup()
+}
+
+export async function refreshCloudSync() {
+  try {
+    const status = await api.cloudStatus()
+    state.cloudSync.logged_in = Boolean(status.logged_in)
+    state.cloudSync.server_url = status.server_url || ''
+    state.cloudSync.email = status.email || ''
+    state.cloudSync.last_backup_at = status.last_backup_at || 0
+    const nextSessionKey = status.logged_in
+      ? `${state.cloudSync.server_url}|${state.cloudSync.email}`
+      : ''
+    if (nextSessionKey !== cloudSessionKey) {
+      cloudSessionKey = nextSessionKey
+      cloudSession++
+      cloudPending = false
+    }
+    if (!status.logged_in) {
+      state.cloudSync.status = 'idle'
+      state.cloudSync.error = ''
+      state.cloudSync.conflicts = 0
+      clearTimeout(cloudBackupTimer)
+      cloudBackupTimer = null
+      clearTimeout(cloudRetryTimer)
+      cloudRetryTimer = null
+    } else {
+      ensureCloudBackground()
+      scheduleCloudBackup(1500)
+    }
+    return status
+  } catch (e) {
+    state.cloudSync.error = String(e)
+    return null
+  }
+}
+
+export async function initCloudSync() {
+  if (cloudSyncInitialized) return
+  writeCloudDirty(readCloudDirty())
+  const status = await refreshCloudSync()
+  if (status) {
+    cloudSyncInitialized = true
+    clearTimeout(cloudInitTimer)
+    cloudInitTimer = null
+    return
+  }
+  clearTimeout(cloudInitTimer)
+  cloudInitTimer = setTimeout(() => {
+    cloudInitTimer = null
+    initCloudSync()
+  }, 15000)
+}
+
+export async function runCloudBackup(manual = false) {
+  if (!state.cloudSync.logged_in) {
+    if (manual) state.cloudSync.error = '请先登录云服务'
+    return false
+  }
+  if (cloudSyncing) {
+    cloudPending = true
+    return false
+  }
+  if (hasPendingChanges()) {
+    if (!manual) {
+      scheduleCloudBackup(5000)
+      return false
+    }
+    if (!(await flushPending())) {
+      state.cloudSync.status = 'error'
+      state.cloudSync.error = '当前笔记保存失败，无法同步'
+      return false
+    }
+  }
+  cloudSyncing = true
+  const revision = cloudRevision
+  const session = cloudSession
+  state.cloudSync.status = 'syncing'
+  state.cloudSync.error = ''
+  clearTimeout(cloudRetryTimer)
+  cloudRetryTimer = null
+  try {
+    const result = await api.cloudSync(manual)
+    if (session !== cloudSession) return false
+    state.cloudSync.last_backup_at = result.last_backup_at || Date.now()
+    state.cloudSync.conflicts = result.conflicts || 0
+    if (cloudRevision === revision) writeCloudDirty(false)
+    if (result.applied) {
+      await refreshTree()
+      await refreshBoards()
+      if (!hasPendingChanges()) await reloadCurrentNote()
+      if (session !== cloudSession) return false
+    }
+    state.cloudSync.status = 'synced'
+    if (cloudRevision !== revision) cloudPending = true
+    return true
+  } catch (e) {
+    if (session !== cloudSession) return false
+    state.cloudSync.status = 'error'
+    state.cloudSync.error = String(e)
+    cloudRetryTimer = setTimeout(() => {
+      cloudRetryTimer = null
+      if (state.cloudSync.logged_in) runCloudBackup()
+    }, 30000)
+    return false
+  } finally {
+    cloudSyncing = false
+    if (cloudPending) {
+      cloudPending = false
+      if (cloudRevision !== revision || state.cloudSync.dirty) scheduleCloudBackup(500)
+    }
+  }
+}
+
+api.setContentMutationListener(markCloudDirty)
 
 watch(
   () => state.openTabs.join(',') + '|' + state.currentId,

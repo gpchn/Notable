@@ -2,6 +2,19 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
 let aiStreamSeq = 0
+let contentMutationListener = null
+
+export function setContentMutationListener(listener) {
+  contentMutationListener = listener
+}
+
+async function invokeMutation(cmd, payload) {
+  const result = await invoke(cmd, payload)
+  try {
+    contentMutationListener?.()
+  } catch {}
+  return result
+}
 
 const canStream = () =>
   typeof window !== 'undefined' &&
@@ -33,19 +46,20 @@ export const listTreeForAi = () => invoke('list_tree_for_ai')
 export const getNote = (id) => invoke('get_note', { id })
 export const getNoteForAi = (id) => invoke('get_note_for_ai', { id })
 export const setNoteAiVisibility = (id, visibility) =>
-  invoke('set_note_ai_visibility', { id, visibility })
+  invokeMutation('set_note_ai_visibility', { id, visibility })
 export const createNote = (parentId, title, content = '') =>
-  invoke('create_note', { parentId: parentId ?? null, title, content })
-export const createBoardNote = (columnId) => invoke('create_board_note', { columnId })
+  invokeMutation('create_note', { parentId: parentId ?? null, title, content })
+export const createBoardNote = (columnId) => invokeMutation('create_board_note', { columnId })
 export const updateNote = (id, title, content) =>
-  invoke('update_note', { id, title, content })
-export const renameNote = (id, title) => invoke('rename_note', { id, title })
-export const moveNote = (id, parentId) => invoke('move_note', { id, parentId: parentId ?? null })
-export const deleteNote = (id) => invoke('delete_note', { id })
+  invokeMutation('update_note', { id, title, content })
+export const renameNote = (id, title) => invokeMutation('rename_note', { id, title })
+export const moveNote = (id, parentId) =>
+  invokeMutation('move_note', { id, parentId: parentId ?? null })
+export const deleteNote = (id) => invokeMutation('delete_note', { id })
 export const listTrash = () => invoke('list_trash')
-export const restoreNote = (id) => invoke('restore_note', { id })
-export const deleteForever = (id) => invoke('delete_forever', { id })
-export const emptyTrash = () => invoke('empty_trash')
+export const restoreNote = (id) => invokeMutation('restore_note', { id })
+export const deleteForever = (id) => invokeMutation('delete_forever', { id })
+export const emptyTrash = () => invokeMutation('empty_trash')
 export const searchNotes = (q) => invoke('search_notes', { q })
 export const searchNotesForAi = (q) => invoke('search_notes_for_ai', { q })
 export const retrieveNotes = (terms) => invoke('retrieve_notes', { terms })
@@ -53,18 +67,18 @@ export const retrieveNotesForAi = (terms) => invoke('retrieve_notes_for_ai', { t
 export const backlinks = (id) => invoke('backlinks', { id })
 export const backlinksForAi = (id) => invoke('backlinks_for_ai', { id })
 export const listBoards = () => invoke('list_boards')
-export const createBoard = (name) => invoke('create_board', { name })
-export const renameBoard = (id, name) => invoke('rename_board', { id, name })
-export const deleteBoard = (id) => invoke('delete_board', { id })
+export const createBoard = (name) => invokeMutation('create_board', { name })
+export const renameBoard = (id, name) => invokeMutation('rename_board', { id, name })
+export const deleteBoard = (id) => invokeMutation('delete_board', { id })
 export const boardData = (boardId) => invoke('board_data', { boardId })
 export const boardDataForAi = (boardId) => invoke('board_data_for_ai', { boardId })
-export const createColumn = (boardId, name) => invoke('create_column', { boardId, name })
-export const renameColumn = (id, name) => invoke('rename_column', { id, name })
-export const deleteColumn = (id) => invoke('delete_column', { id })
-export const createCard = (columnId, noteId) => invoke('create_card', { columnId, noteId })
+export const createColumn = (boardId, name) => invokeMutation('create_column', { boardId, name })
+export const renameColumn = (id, name) => invokeMutation('rename_column', { id, name })
+export const deleteColumn = (id) => invokeMutation('delete_column', { id })
+export const createCard = (columnId, noteId) => invokeMutation('create_card', { columnId, noteId })
 export const moveCard = (cardId, columnId, beforeCardId = null) =>
-  invoke('move_card', { cardId, columnId, beforeCardId })
-export const deleteCard = (id) => invoke('delete_card', { id })
+  invokeMutation('move_card', { cardId, columnId, beforeCardId })
+export const deleteCard = (id) => invokeMutation('delete_card', { id })
 export const getAiConfig = () => invoke('get_ai_config')
 export const saveAiConfig = (provider, baseUrl, model) =>
   invoke('save_ai_config', { provider, baseUrl, model })
@@ -79,24 +93,25 @@ export const setDataLocation = (location) => invoke('set_data_location', { locat
 export const unlockDatabase = (key) => invoke('unlock_database', { key })
 export const getDatabaseRecoveryKey = () => invoke('get_database_recovery_key')
 export const cloudStatus = () => invoke('cloud_status')
-export const cloudRegister = (serverUrl, email, password) =>
-  invoke('cloud_register', { serverUrl, email, password })
+export const cloudRegister = (serverUrl, email, password, code = '') =>
+  invoke('cloud_register', { serverUrl, email, password, code })
 export const cloudLogin = (serverUrl, email, password) =>
   invoke('cloud_login', { serverUrl, email, password })
 export const cloudLogout = () => invoke('cloud_logout')
 export const cloudGetToken = () => invoke('cloud_get_token')
-export const cloudUploadSnapshot = () => invoke('cloud_upload_snapshot')
+export const cloudGetBackupKey = () => invoke('cloud_get_backup_key')
+export const cloudImportBackupKey = (key) => invoke('cloud_import_backup_key', { key })
 export const cloudListSnapshots = () => invoke('cloud_list_snapshots')
 export const cloudDeleteSnapshot = (id) => invoke('cloud_delete_snapshot', { id })
-export const cloudPrepareRestore = (id) => invoke('cloud_prepare_restore', { id })
+export const cloudSync = (force = false) => invoke('cloud_sync', { force })
 export const getAiQuota = (provider) => invoke('get_ai_quota', { provider })
 export const pickOpenPath = (options) => invoke('plugin:dialog|open', { options })
 export const exportMarkdown = (destination, excludePrivate = false) =>
   invoke('export_markdown', { destination, excludePrivate })
 export const previewImportPackage = (source) => invoke('preview_import_package', { source })
 export const applyImportPackage = (source, resolutions = {}) =>
-  invoke('apply_import_package', { source, resolutions })
-export const importMarkdown = (paths) => invoke('import_markdown', { paths })
+  invokeMutation('apply_import_package', { source, resolutions })
+export const importMarkdown = (paths) => invokeMutation('import_markdown', { paths })
 export const aiChat = (messages, onDelta, onReasoning) =>
   invokeStreaming('ai_chat', { messages }, onDelta, onReasoning)
 export const aiChatTools = (messages, tools = [], onDelta, onReasoning) =>

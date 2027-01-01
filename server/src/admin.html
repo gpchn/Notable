@@ -3,65 +3,183 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>Notable Server 管理</title>
 <style>
-:root{--bg:#282c34;--panel:#21252b;--panel-2:#2c313a;--input:#1e2227;--ink:#d7dae0;--muted:#7f848e;--border:#3a3f4b;--accent:#61afef;--danger:#e06c75;--ok:#98c379}
+:root{
+  --bg:#282c34;--panel:#21252b;--panel-2:#2c313a;--panel-3:#333944;
+  --input:#1e2227;--ink:#d7dae0;--ink-2:#abb2bf;--muted:#7f848e;--faint:#5c6370;
+  --border:#3a3f4b;--border-strong:#4b5263;--accent:#61afef;--accent-hover:#7cc0f7;
+  --accent-soft:rgba(97,175,239,.14);--danger:#e06c75;--danger-soft:rgba(224,108,117,.12);
+  --ok:#98c379;
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}
-a{color:var(--accent)}
-.wrap{max-width:1080px;margin:0 auto;padding:24px}
-.head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
-.head h1{margin:0;font-size:20px;font-weight:600}
-button{background:var(--panel-2);color:var(--ink);border:1px solid var(--border);padding:8px 14px;cursor:pointer;font:inherit}
-button:hover{border-color:var(--accent)}
-button.primary{background:var(--accent);border-color:var(--accent);color:#1e2227;font-weight:600}
-button.danger{color:var(--danger)}
-input,select{background:var(--input);border:1px solid var(--border);color:var(--ink);padding:8px 10px;font:inherit;width:100%}
-input:focus{outline:none;border-color:var(--accent)}
-label{display:block;color:var(--muted);font-size:12px;margin-bottom:4px}
-.panel{background:var(--panel);border:1px solid var(--border);padding:16px;margin-bottom:16px}
-.panel h2{margin:0 0 14px;font-size:15px;font-weight:600}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
-.stat{background:var(--panel);border:1px solid var(--border);padding:14px}
+html,body{min-height:100%}
+body{
+  margin:0;background:var(--bg);color:var(--ink);
+  font:14px/1.55 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+button,input,select{font:inherit}
+.hidden{display:none !important}
+.wrap{max-width:1040px;margin:0 auto;padding:28px 24px 56px}
+
+/* header */
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:24px}
+.topbar h1{margin:0;font-size:18px;font-weight:600}
+.top-actions{display:flex;gap:6px;flex-shrink:0}
+
+/* buttons */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  height:36px;padding:0 14px;background:transparent;color:var(--ink);
+  border:1px solid var(--border);border-radius:0;cursor:pointer;font-size:13px;
+  white-space:nowrap;transition:background .15s,border-color .15s,color .15s;
+}
+.btn:hover{border-color:var(--border-strong);background:var(--panel-2)}
+.btn:disabled{opacity:.5;cursor:default}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#1e2227;font-weight:600}
+.btn.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
+.btn.ghost{height:32px;border-color:transparent;padding:0 10px;color:var(--ink-2)}
+.btn.ghost:hover{background:var(--panel-2);color:var(--ink);border-color:transparent}
+.btn.ghost.danger{color:var(--danger)}
+.btn.ghost.danger:hover{background:var(--danger-soft);color:#f08a92}
+.btn.ghost.active{border-color:var(--danger);background:var(--danger-soft);color:var(--danger)}
+.btn.sm{height:32px;padding:0 10px;font-size:12px}
+
+/* overview metrics */
+.stats{
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+  background:var(--panel);border:1px solid var(--border);margin-bottom:20px;
+}
+.stat{padding:16px 20px;min-width:0}
+.stat + .stat{border-left:1px solid var(--border)}
 .stat .label{color:var(--muted);font-size:12px}
-.stat .value{font-size:22px;font-weight:600;margin-top:4px}
-.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;align-items:end}
-.check{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:14px;margin-top:6px}
-.check input{width:auto}
-.actions{display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
-th{color:var(--muted);font-weight:500}
-td.mono{font-family:"Cascadia Code",Consolas,monospace}
-.msg{font-size:13px;color:var(--muted)}
-.msg.error{color:var(--danger)}
+.stat .value{font-size:24px;font-weight:600;line-height:1.25;margin-top:5px;font-variant-numeric:tabular-nums}
+
+/* panels */
+.panel{background:var(--panel);border:1px solid var(--border);padding:20px;margin-bottom:20px}
+.panel-head{margin:0 0 16px;padding-bottom:12px;border-bottom:1px solid var(--border)}
+.panel-head.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.panel-head h2{margin:0;font-size:14px;font-weight:600;color:var(--ink)}
+
+/* form */
+.form-stack{display:flex;flex-direction:column;gap:16px}
+.form-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+.form-grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;align-items:start}
+.field{min-width:0}
+.field > label:not(.switch),.label-row label{display:block;color:var(--ink-2);font-size:13px;margin-bottom:6px}
+.label-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.label-row label{margin-bottom:6px}
+.badge{
+  display:inline-flex;align-items:center;height:20px;padding:0 7px;margin-bottom:6px;
+  border:1px solid var(--border);color:var(--muted);font-size:11px;line-height:1;
+}
+.badge.on{border-color:rgba(152,195,121,.45);color:var(--ok);background:rgba(152,195,121,.1)}
+input[type=text],input[type=password],input[type=number],input:not([type]),select{
+  width:100%;height:36px;padding:0 10px;background:var(--input);color:var(--ink);
+  border:1px solid var(--border);border-radius:0;outline:none;
+  transition:border-color .15s;
+}
+input[type=text]:focus,input[type=password]:focus,input[type=number]:focus,input:not([type]):focus,select:focus{border-color:var(--accent)}
+input::placeholder{color:var(--faint)}
+input:disabled{opacity:.6;cursor:not-allowed}
+input[type=number]{font-variant-numeric:tabular-nums}
+.key-row{display:flex;align-items:center;gap:8px}
+.key-row input{flex:1;min-width:0}
+.key-row .btn{flex-shrink:0;height:36px}
+
+/* switch */
+.switch{display:inline-flex;align-items:center;gap:10px;height:36px;margin:0;cursor:pointer;user-select:none;color:var(--ink);position:relative}
+.switch input{position:absolute;opacity:0;width:0;height:0;margin:0;pointer-events:none}
+.switch-track{
+  display:inline-block;position:relative;width:36px;height:20px;flex-shrink:0;border:1px solid var(--border);
+  background:var(--input);transition:border-color .15s,background .15s;
+}
+.switch-thumb{
+  position:absolute;left:2px;top:2px;width:14px;height:14px;background:var(--muted);
+  transition:transform .16s,background .15s;
+}
+.switch input:checked + .switch-track{border-color:var(--accent);background:var(--accent-soft)}
+.switch input:checked + .switch-track .switch-thumb{transform:translateX(16px);background:var(--accent)}
+.switch input:focus-visible + .switch-track{outline:1px solid var(--accent);outline-offset:2px}
+.switch-text{font-size:13px;color:var(--ink-2)}
+
+.form-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.msg{font-size:13px;min-height:18px}
 .msg.ok{color:var(--ok)}
-.hidden{display:none}
-.login{max-width:420px;margin:80px auto}
-.login .panel{display:flex;flex-direction:column;gap:12px}
-@media(max-width:720px){table{display:block;overflow-x:auto}}
+.msg.error{color:var(--danger)}
+
+/* inline form */
+.inline-form{
+  margin-bottom:16px;padding:16px;border:1px solid var(--border);background:rgba(255,255,255,.015);
+  display:flex;flex-direction:column;gap:14px;
+}
+
+/* table */
+.table-wrap{overflow-x:auto;margin:0 -4px}
+table{width:100%;border-collapse:collapse;font-size:13px;min-width:840px}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--border);white-space:nowrap}
+th{color:var(--muted);font-size:12px;font-weight:500}
+tbody tr:last-child td{border-bottom:none}
+tbody tr:hover{background:rgba(255,255,255,.022)}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+td.id{color:var(--muted);font-family:"Cascadia Code","SFMono-Regular",Consolas,monospace}
+td.email{color:var(--ink)}
+td.time{color:var(--ink-2)}
+td.actions,th.actions{text-align:right}
+.row-actions{display:inline-flex;gap:2px;justify-content:flex-end}
+.empty{padding:20px 12px;text-align:center;color:var(--muted)}
+
+/* modal */
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:24px;z-index:20}
+.modal-card{width:100%;max-width:520px;max-height:80vh;overflow:auto;background:var(--panel);border:1px solid var(--border-strong);padding:20px}
+.modal-head{margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px}
+.modal-head h2{margin:0;font-size:14px;font-weight:600}
+.snapshot-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border)}
+.snapshot-item:last-child{border-bottom:none}
+.snapshot-meta{display:flex;flex-direction:column;gap:2px;min-width:0}
+.snapshot-meta small{color:var(--muted);font-size:12px}
+
+/* login */
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.login-card{width:100%;max-width:380px;background:var(--panel);border:1px solid var(--border);padding:24px}
+.login-card h2{margin:0 0 18px;font-size:17px;font-weight:600}
+.login-card .field{margin-bottom:14px}
+.login-card .btn{width:100%}
+.login-card .msg{margin-top:10px;text-align:center}
+
+@media (max-width:760px){
+  .wrap{padding:18px 14px 40px}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stat + .stat{border-left:none}
+  .stat:nth-child(even){border-left:1px solid var(--border)}
+  .stat:nth-child(n+3){border-top:1px solid var(--border)}
+  .form-grid-2,.form-grid-3{grid-template-columns:1fr}
+  .panel{padding:16px}
+  .topbar{flex-wrap:wrap}
+}
 </style>
 </head>
 <body>
-<div id="login" class="wrap login">
-  <div class="panel">
+<div id="login" class="login-wrap hidden">
+  <div class="login-card">
     <h2>Notable Server 管理</h2>
-    <div>
+    <div class="field">
       <label for="token">管理令牌</label>
-      <input id="token" type="password" autocomplete="off" placeholder="NOTABLE_ADMIN_TOKEN 或启动日志中的 token">
+      <input id="token" type="password" autocomplete="off" placeholder="输入管理令牌">
     </div>
-    <button id="loginBtn" class="primary">进入管理</button>
+    <button id="loginBtn" class="btn primary">登录</button>
     <div id="loginMsg" class="msg error"></div>
   </div>
 </div>
 
 <div id="app" class="wrap hidden">
-  <div class="head">
+  <div class="topbar">
     <h1>Notable Server 管理</h1>
-    <div>
-      <button id="refreshBtn">刷新</button>
-      <button id="logoutBtn">退出</button>
+    <div class="top-actions">
+      <button id="refreshBtn" class="btn ghost">刷新</button>
+      <button id="logoutBtn" class="btn ghost">退出</button>
     </div>
   </div>
 
@@ -72,44 +190,163 @@ td.mono{font-family:"Cascadia Code",Consolas,monospace}
     <div class="stat"><div class="label">今日 Token 用量</div><div class="value" id="statTokens">-</div></div>
   </div>
 
-  <div class="panel" style="margin-top:16px">
-    <h2>设置</h2>
-    <div class="form-grid">
-      <div style="grid-column:1/-1">
-        <label for="aiBase">AI 上游地址（OpenAI 兼容根地址，留空关闭 AI 代理）</label>
-        <input id="aiBase" autocomplete="off" placeholder="https://api.deepseek.com/v1">
+  <div class="panel">
+    <div class="panel-head"><h2>设置</h2></div>
+    <div class="form-stack">
+      <div class="field">
+        <label for="aiBase">AI 上游地址</label>
+        <input id="aiBase" type="text" autocomplete="off" placeholder="https://api.deepseek.com/v1（留空关闭 AI 代理）">
       </div>
-      <div>
-        <label for="aiKey">AI 上游 API Key</label>
-        <input id="aiKey" type="password" autocomplete="off" placeholder="输入新 Key">
-        <label class="check"><input id="clearAiKey" type="checkbox"> 清除已保存的 Key</label>
+      <div class="field">
+        <div class="label-row">
+          <label for="aiKey">AI 上游 API Key</label>
+          <span id="keyState" class="badge">未配置</span>
+        </div>
+        <div class="key-row">
+          <input id="aiKey" type="password" autocomplete="off" placeholder="未配置">
+          <button id="clearKeyBtn" class="btn ghost danger sm hidden" type="button">清除已保存的 Key</button>
+        </div>
       </div>
-      <div>
-        <label for="dailyQuota">每用户每日 Token 额度</label>
-        <input id="dailyQuota" type="number" min="1" step="1000">
+      <div class="field">
+        <label for="aiModel">AI 模型</label>
+        <input id="aiModel" type="text" autocomplete="off" placeholder="例如 deepseek-chat（必填，客户端不能覆盖）">
       </div>
-      <div>
-        <label for="retention">每用户快照保留数量</label>
-        <input id="retention" type="number" min="1" step="1">
+      <div class="form-grid-3">
+        <div class="field">
+          <label for="dailyQuota">每用户每日 Token 额度</label>
+          <input id="dailyQuota" type="number" min="1" step="1000">
+        </div>
+        <div class="field">
+          <label for="retention">每用户快照保留数量</label>
+          <input id="retention" type="number" min="1" step="1">
+        </div>
+        <div class="field">
+          <label>注册</label>
+          <label class="switch">
+            <input id="allowRegistration" type="checkbox">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-text">允许新用户注册</span>
+          </label>
+        </div>
       </div>
-      <div>
-        <label>注册</label>
-        <label class="check"><input id="allowRegistration" type="checkbox"> 允许新用户注册</label>
+      <div class="form-actions">
+        <button id="saveBtn" class="btn primary">保存设置</button>
+        <span id="settingsMsg" class="msg"></span>
       </div>
-    </div>
-    <div class="actions">
-      <button id="saveBtn" class="primary">保存设置</button>
-      <span id="settingsMsg" class="msg"></span>
     </div>
   </div>
 
   <div class="panel">
-    <h2>用户</h2>
-    <table>
-      <thead><tr><th>ID</th><th>邮箱</th><th>创建时间</th><th>设备</th><th>快照</th><th>今日 Tokens</th><th>今日请求</th><th>操作</th></tr></thead>
-      <tbody id="usersBody"></tbody>
-    </table>
+    <div class="panel-head"><h2>邮箱验证</h2></div>
+    <div class="form-stack">
+      <div class="field">
+        <label>注册邮箱验证</label>
+        <label class="switch">
+          <input id="emailVerificationEnabled" type="checkbox">
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="switch-text">注册时要求邮箱验证码</span>
+        </label>
+      </div>
+      <div class="form-grid-2">
+        <div class="field">
+          <label for="smtpHost">SMTP 服务器</label>
+          <input id="smtpHost" type="text" autocomplete="off" placeholder="smtp.qq.com">
+        </div>
+        <div class="field">
+          <label for="smtpPort">端口</label>
+          <input id="smtpPort" type="number" min="1" max="65535" placeholder="465">
+        </div>
+      </div>
+      <div class="form-grid-3">
+        <div class="field">
+          <label for="smtpSecurity">加密方式</label>
+          <select id="smtpSecurity">
+            <option value="tls">SSL/TLS（465）</option>
+            <option value="starttls">STARTTLS（587）</option>
+            <option value="none">无加密</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="smtpUser">用户名</label>
+          <input id="smtpUser" type="text" autocomplete="off" placeholder="通常为邮箱地址">
+        </div>
+        <div class="field">
+          <label for="smtpFrom">发件人地址</label>
+          <input id="smtpFrom" type="text" autocomplete="off" placeholder="留空使用用户名">
+        </div>
+      </div>
+      <div class="field">
+        <div class="label-row">
+          <label for="smtpPass">SMTP 密码 / 授权码</label>
+          <span id="smtpPassState" class="badge">未配置</span>
+        </div>
+        <div class="key-row">
+          <input id="smtpPass" type="password" autocomplete="off" placeholder="未配置">
+          <button id="clearSmtpPassBtn" class="btn ghost danger sm hidden" type="button">清除已保存的密码</button>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button id="saveSmtpBtn" class="btn primary">保存邮箱验证设置</button>
+        <span id="smtpMsg" class="msg"></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head row">
+      <h2>用户</h2>
+      <button id="newUserBtn" class="btn sm">新建用户</button>
+    </div>
+    <div id="newUserForm" class="inline-form hidden">
+      <div class="form-grid-3">
+        <div class="field">
+          <label for="newUserEmail">邮箱</label>
+          <input id="newUserEmail" type="text" autocomplete="off" placeholder="user@example.com">
+        </div>
+        <div class="field">
+          <label for="newUserPassword">密码</label>
+          <input id="newUserPassword" type="password" autocomplete="new-password" placeholder="至少 8 位">
+        </div>
+        <div class="field">
+          <label for="newUserQuota">每日 Token 额度</label>
+          <input id="newUserQuota" type="number" min="1" step="1000" placeholder="留空使用默认">
+        </div>
+      </div>
+      <div class="form-actions">
+        <button id="createUserBtn" class="btn primary sm">创建用户</button>
+        <button id="cancelNewUserBtn" class="btn ghost sm">取消</button>
+        <span id="newUserMsg" class="msg"></span>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>邮箱</th>
+            <th>创建时间</th>
+            <th class="num">设备</th>
+            <th class="num">快照</th>
+            <th class="num">每日额度</th>
+            <th class="num">今日 Tokens</th>
+            <th class="num">今日请求</th>
+            <th class="actions">操作</th>
+          </tr>
+        </thead>
+        <tbody id="usersBody"></tbody>
+      </table>
+    </div>
     <div id="usersMsg" class="msg" style="margin-top:10px"></div>
+  </div>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="modalTitle">编辑</h2>
+      <button id="modalCloseBtn" class="btn ghost sm">关闭</button>
+    </div>
+    <div id="modalBody"></div>
   </div>
 </div>
 
@@ -117,6 +354,10 @@ td.mono{font-family:"Cascadia Code",Consolas,monospace}
 const tokenKey = 'notable_admin_token'
 const $ = (id) => document.getElementById(id)
 let state = null
+let clearKey = false
+let clearSmtpPass = false
+let editingUserId = null
+let snapshotUserId = null
 
 function getToken() { return localStorage.getItem(tokenKey) || '' }
 function setToken(token) { token ? localStorage.setItem(tokenKey, token) : localStorage.removeItem(tokenKey) }
@@ -125,10 +366,10 @@ function esc(value) {
 }
 function fmtTime(ms) {
   if (!ms) return '-'
-  return new Date(ms).toLocaleString()
+  return new Date(ms).toLocaleString('zh-CN')
 }
 function fmtNum(n) {
-  return Number(n || 0).toLocaleString()
+  return Number(n || 0).toLocaleString('zh-CN')
 }
 
 async function api(path, options = {}) {
@@ -155,6 +396,7 @@ async function api(path, options = {}) {
 }
 
 function showLogin(message = '') {
+  closeModal()
   $('login').classList.remove('hidden')
   $('app').classList.add('hidden')
   $('loginMsg').textContent = message
@@ -163,33 +405,79 @@ function showApp() {
   $('login').classList.add('hidden')
   $('app').classList.remove('hidden')
 }
+function closeModal() {
+  $('modal').classList.add('hidden')
+  $('modalBody').innerHTML = ''
+  editingUserId = null
+  snapshotUserId = null
+}
+function openModal(title, html) {
+  $('modalTitle').textContent = title
+  $('modalBody').innerHTML = html
+  $('modal').classList.remove('hidden')
+}
+
+function setKeyUi(hasKey) {
+  $('keyState').textContent = hasKey ? '已配置' : '未配置'
+  $('keyState').classList.toggle('on', hasKey)
+  $('clearKeyBtn').classList.toggle('hidden', !hasKey)
+  $('clearKeyBtn').classList.toggle('active', clearKey)
+  $('clearKeyBtn').textContent = clearKey ? '取消清除' : '清除已保存的 Key'
+  $('aiKey').disabled = clearKey
+  $('aiKey').value = ''
+  $('aiKey').placeholder = clearKey ? '保存后将清除已保存的 Key' : hasKey ? '已配置，留空保持不变' : '未配置'
+}
+
+function setSmtpPassUi(hasPass) {
+  $('smtpPassState').textContent = hasPass ? '已配置' : '未配置'
+  $('smtpPassState').classList.toggle('on', hasPass)
+  $('clearSmtpPassBtn').classList.toggle('hidden', !hasPass)
+  $('clearSmtpPassBtn').classList.toggle('active', clearSmtpPass)
+  $('clearSmtpPassBtn').textContent = clearSmtpPass ? '取消清除' : '清除已保存的密码'
+  $('smtpPass').disabled = clearSmtpPass
+  $('smtpPass').value = ''
+  $('smtpPass').placeholder = clearSmtpPass ? '保存后将清除密码' : hasPass ? '已配置，留空保持不变' : '未配置'
+}
 
 function render(data) {
   state = data
+  clearKey = false
+  clearSmtpPass = false
   $('statUsers').textContent = fmtNum(data.stats.users)
   $('statDevices').textContent = fmtNum(data.stats.devices)
   $('statSnapshots').textContent = fmtNum(data.stats.snapshots)
   $('statTokens').textContent = fmtNum(data.stats.tokens_today)
   const s = data.settings
   $('aiBase').value = s.ai_base_url || ''
-  $('aiKey').value = ''
-  $('aiKey').placeholder = s.has_ai_api_key ? '已配置，留空保持不变' : '未配置'
-  $('clearAiKey').checked = false
+  $('aiModel').value = s.ai_model || ''
   $('dailyQuota').value = s.daily_token_quota
   $('retention').value = s.snapshot_retention
   $('allowRegistration').checked = Boolean(s.allow_registration)
+  setKeyUi(Boolean(s.has_ai_api_key))
+  $('emailVerificationEnabled').checked = Boolean(s.email_verification_enabled)
+  $('smtpHost').value = s.smtp_host || ''
+  $('smtpPort').value = s.smtp_port || 465
+  $('smtpSecurity').value = s.smtp_security || 'tls'
+  $('smtpUser').value = s.smtp_user || ''
+  $('smtpFrom').value = s.smtp_from || ''
+  setSmtpPassUi(Boolean(s.has_smtp_pass))
   const rows = (data.users || []).map((u) => `
     <tr>
-      <td>${esc(u.id)}</td>
-      <td>${esc(u.email)}</td>
-      <td>${esc(fmtTime(u.created_at))}</td>
-      <td>${fmtNum(u.devices)}</td>
-      <td>${fmtNum(u.snapshots)}</td>
-      <td>${fmtNum(u.tokens_today)}</td>
-      <td>${fmtNum(u.requests_today)}</td>
-      <td><button class="danger" data-delete="${esc(u.id)}" data-email="${esc(u.email)}">删除</button></td>
+      <td class="id">${esc(u.id)}</td>
+      <td class="email">${esc(u.email)}</td>
+      <td class="time">${esc(fmtTime(u.created_at))}</td>
+      <td class="num">${fmtNum(u.devices)}</td>
+      <td class="num">${fmtNum(u.snapshots)}</td>
+      <td class="num">${u.daily_token_quota ? fmtNum(u.daily_token_quota) : '默认'}</td>
+      <td class="num">${fmtNum(u.tokens_today)}</td>
+      <td class="num">${fmtNum(u.requests_today)}</td>
+      <td class="actions"><span class="row-actions">
+        <button class="btn ghost sm" data-edit="${esc(u.id)}">编辑</button>
+        <button class="btn ghost sm" data-snapshots="${esc(u.id)}" data-email="${esc(u.email)}">快照</button>
+        <button class="btn ghost danger sm" data-delete="${esc(u.id)}" data-email="${esc(u.email)}">删除</button>
+      </span></td>
     </tr>`).join('')
-  $('usersBody').innerHTML = rows || '<tr><td colspan="8" class="msg">暂无用户</td></tr>'
+  $('usersBody').innerHTML = rows || '<tr><td colspan="9" class="empty">暂无用户</td></tr>'
 }
 
 async function loadOverview() {
@@ -211,16 +499,30 @@ $('loginBtn').addEventListener('click', async () => {
 $('token').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('loginBtn').click() })
 $('logoutBtn').addEventListener('click', () => { setToken(''); showLogin() })
 $('refreshBtn').addEventListener('click', loadOverview)
+$('modalCloseBtn').addEventListener('click', closeModal)
+$('modal').addEventListener('click', (e) => { if (e.target === $('modal')) closeModal() })
+
+$('clearKeyBtn').addEventListener('click', () => {
+  clearKey = !clearKey
+  setKeyUi(Boolean(state?.settings?.has_ai_api_key))
+})
+$('clearSmtpPassBtn').addEventListener('click', () => {
+  clearSmtpPass = !clearSmtpPass
+  setSmtpPassUi(Boolean(state?.settings?.has_smtp_pass))
+})
 
 $('saveBtn').addEventListener('click', async () => {
   const msg = $('settingsMsg')
+  const btn = $('saveBtn')
   msg.className = 'msg'
   msg.textContent = '保存中…'
+  btn.disabled = true
   try {
     const body = {
       ai_base_url: $('aiBase').value.trim(),
+      ai_model: $('aiModel').value.trim(),
       ai_api_key: $('aiKey').value.trim() || null,
-      clear_ai_api_key: $('clearAiKey').checked,
+      clear_ai_api_key: clearKey,
       daily_token_quota: Number($('dailyQuota').value),
       snapshot_retention: Number($('retention').value),
       allow_registration: $('allowRegistration').checked
@@ -233,10 +535,159 @@ $('saveBtn').addEventListener('click', async () => {
   } catch (e) {
     msg.className = 'msg error'
     msg.textContent = e.message
+  } finally {
+    btn.disabled = false
   }
 })
 
+$('saveSmtpBtn').addEventListener('click', async () => {
+  const msg = $('smtpMsg')
+  const btn = $('saveSmtpBtn')
+  msg.className = 'msg'
+  msg.textContent = '保存中…'
+  btn.disabled = true
+  try {
+    const port = Number($('smtpPort').value)
+    const body = {
+      email_verification_enabled: $('emailVerificationEnabled').checked,
+      smtp_host: $('smtpHost').value.trim(),
+      smtp_port: port || 465,
+      smtp_security: $('smtpSecurity').value,
+      smtp_user: $('smtpUser').value.trim(),
+      smtp_from: $('smtpFrom').value.trim(),
+      smtp_pass: $('smtpPass').value.trim() || null,
+      clear_smtp_pass: clearSmtpPass
+    }
+    const data = await api('/admin/api/settings', { method: 'PUT', body: JSON.stringify(body) })
+    render(data)
+    msg.className = 'msg ok'
+    msg.textContent = '已保存'
+    setTimeout(() => { msg.textContent = '' }, 2500)
+  } catch (e) {
+    msg.className = 'msg error'
+    msg.textContent = e.message
+  } finally {
+    btn.disabled = false
+  }
+})
+
+$('newUserBtn').addEventListener('click', () => {
+  $('newUserForm').classList.remove('hidden')
+  $('newUserEmail').focus()
+})
+$('cancelNewUserBtn').addEventListener('click', () => {
+  $('newUserForm').classList.add('hidden')
+  $('newUserEmail').value = ''
+  $('newUserPassword').value = ''
+  $('newUserQuota').value = ''
+  $('newUserMsg').textContent = ''
+})
+$('createUserBtn').addEventListener('click', async () => {
+  const msg = $('newUserMsg')
+  msg.className = 'msg'
+  msg.textContent = '创建中…'
+  try {
+    const quotaValue = $('newUserQuota').value.trim()
+    const body = {
+      email: $('newUserEmail').value.trim(),
+      password: $('newUserPassword').value,
+      daily_token_quota: quotaValue ? Number(quotaValue) : null
+    }
+    const data = await api('/admin/api/users', { method: 'POST', body: JSON.stringify(body) })
+    render(data)
+    $('newUserForm').classList.add('hidden')
+    $('newUserEmail').value = ''
+    $('newUserPassword').value = ''
+    $('newUserQuota').value = ''
+    msg.textContent = ''
+    showUserMsg('已创建用户')
+  } catch (e) {
+    msg.className = 'msg error'
+    msg.textContent = e.message
+  }
+})
+
+function showUserMsg(text) {
+  const msg = $('usersMsg')
+  msg.className = 'msg ok'
+  msg.textContent = text
+  setTimeout(() => { if (msg.textContent === text) msg.textContent = '' }, 2500)
+}
+
+function openEditUser(user) {
+  editingUserId = user.id
+  openModal('编辑用户', `
+    <div class="form-stack">
+      <div class="field">
+        <label for="editUserEmail">邮箱</label>
+        <input id="editUserEmail" type="text" autocomplete="off" value="${esc(user.email)}">
+      </div>
+      <div class="field">
+        <label for="editUserPassword">重置密码</label>
+        <input id="editUserPassword" type="password" autocomplete="new-password" placeholder="留空保持不变">
+      </div>
+      <div class="field">
+        <label for="editUserQuota">每日 Token 额度</label>
+        <input id="editUserQuota" type="number" min="1" step="1000" placeholder="留空使用全局默认" value="${user.daily_token_quota ? esc(user.daily_token_quota) : ''}">
+      </div>
+      <div class="form-actions">
+        <button id="saveUserBtn" class="btn primary">保存</button>
+        <span id="editUserMsg" class="msg"></span>
+      </div>
+    </div>`)
+  $('saveUserBtn').addEventListener('click', async () => {
+    const msg = $('editUserMsg')
+    msg.className = 'msg'
+    msg.textContent = '保存中…'
+    try {
+      const quotaValue = $('editUserQuota').value.trim()
+      const body = {
+        email: $('editUserEmail').value.trim(),
+        password: $('editUserPassword').value || null,
+        daily_token_quota: quotaValue ? Number(quotaValue) : 0
+      }
+      const data = await api('/admin/api/users/' + editingUserId, { method: 'PUT', body: JSON.stringify(body) })
+      render(data)
+      closeModal()
+      showUserMsg('已更新用户')
+    } catch (e) {
+      msg.className = 'msg error'
+      msg.textContent = e.message
+    }
+  })
+}
+
+async function openSnapshotsModal(user, keepOpen = false) {
+  snapshotUserId = user.id
+  try {
+    const data = await api('/admin/api/users/' + user.id + '/snapshots')
+    const items = (data.snapshots || []).map((snap) => `
+      <div class="snapshot-item">
+        <span class="snapshot-meta">
+          <strong>${esc(fmtTime(snap.created_at))}</strong>
+          <small>${(snap.size_bytes / 1024).toFixed(1)} KB · ${esc(snap.sha256.slice(0, 12))}</small>
+        </span>
+        <button class="btn ghost danger sm" data-delete-snapshot="${esc(snap.id)}">删除</button>
+      </div>`).join('')
+    openModal(`用户快照 · ${user.email}`, items || '<div class="empty">暂无快照</div>')
+  } catch (e) {
+    if (!keepOpen) openModal('用户快照', `<div class="msg error">${esc(e.message)}</div>`)
+  }
+}
+
 $('usersBody').addEventListener('click', async (e) => {
+  const editBtn = e.target.closest('[data-edit]')
+  if (editBtn) {
+    const user = state.users.find((u) => String(u.id) === editBtn.dataset.edit)
+    if (user) openEditUser(user)
+    return
+  }
+  const snapBtn = e.target.closest('[data-snapshots]')
+  if (snapBtn) {
+    const user = state.users.find((u) => String(u.id) === snapBtn.dataset.snapshots)
+    if (user) openSnapshotsModal(user)
+    return
+  }
   const btn = e.target.closest('[data-delete]')
   if (!btn) return
   const id = btn.dataset.delete
@@ -248,12 +699,24 @@ $('usersBody').addEventListener('click', async (e) => {
   try {
     await api('/admin/api/users/' + encodeURIComponent(id), { method: 'DELETE' })
     await loadOverview()
-    msg.className = 'msg ok'
-    msg.textContent = '已删除'
-    setTimeout(() => { msg.textContent = '' }, 2500)
+    showUserMsg('已删除用户')
   } catch (e) {
     msg.className = 'msg error'
     msg.textContent = e.message
+  }
+})
+
+$('modalBody').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-delete-snapshot]')
+  if (!btn || !snapshotUserId) return
+  if (!confirm('删除该加密快照？此操作不可恢复。')) return
+  try {
+    await api('/admin/api/snapshots/' + encodeURIComponent(btn.dataset.deleteSnapshot), { method: 'DELETE' })
+    await loadOverview()
+    const user = state.users.find((u) => String(u.id) === String(snapshotUserId))
+    if (user) await openSnapshotsModal(user, true)
+  } catch (err) {
+    openModal('用户快照', `<div class="msg error">${esc(err.message)}</div>`)
   }
 })
 

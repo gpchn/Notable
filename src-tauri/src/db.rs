@@ -199,6 +199,18 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes(
            key TEXT PRIMARY KEY,
            value TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS sync_tombstones(
+           kind TEXT NOT NULL,
+           uid TEXT NOT NULL,
+           deleted_at INTEGER NOT NULL,
+           PRIMARY KEY(kind, uid)
+         );
+         CREATE TABLE IF NOT EXISTS sync_base(
+           kind TEXT NOT NULL,
+           uid TEXT NOT NULL,
+           hash TEXT NOT NULL,
+           PRIMARY KEY(kind, uid)
+         );
          CREATE TABLE IF NOT EXISTS chat_sessions(
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            title TEXT NOT NULL DEFAULT '',
@@ -315,6 +327,20 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 
 // 新增需要迁移的 schema 变更时递增。
 const SCHEMA_VERSION: i64 = 1;
+const SYNC_PROTOCOL_VERSION: &str = "3";
+
+fn reset_legacy_sync_state(conn: &Connection) -> rusqlite::Result<()> {
+    if get_setting(conn, "sync_protocol_version").as_deref() == Some(SYNC_PROTOCOL_VERSION) {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DELETE FROM sync_base;
+         DELETE FROM sync_tombstones;
+         DELETE FROM settings WHERE key IN ('cloud_sync_version', 'cloud_last_backup_at');",
+    )?;
+    set_setting(conn, "sync_protocol_version", SYNC_PROTOCOL_VERSION)?;
+    Ok(())
+}
 
 fn prepare(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
@@ -324,6 +350,7 @@ fn prepare(conn: &Connection) -> rusqlite::Result<()> {
         migrate(conn)?;
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     }
+    reset_legacy_sync_state(conn)?;
     conn.execute(
         "DELETE FROM cards WHERE note_id NOT IN (SELECT id FROM notes)",
         [],
@@ -994,15 +1021,49 @@ pub fn move_note(conn: &Connection, id: i64, new_parent: Option<i64>) -> Result<
     Ok(())
 }
 
-pub fn delete_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+fn record_tombstone(
+    conn: &Connection,
+    kind: &str,
+    uid: &str,
+    deleted_at: i64,
+) -> rusqlite::Result<()> {
+    if uid.is_empty() {
+        return Ok(());
+    }
     conn.execute(
+        "INSERT INTO sync_tombstones(kind, uid, deleted_at) VALUES(?1, ?2, ?3)
+         ON CONFLICT(kind, uid) DO UPDATE SET deleted_at=excluded.deleted_at",
+        params![kind, uid, deleted_at],
+    )?;
+    Ok(())
+}
+
+pub fn delete_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    let now = now_ms();
+    let uids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE sub(id) AS (
+               SELECT id FROM notes WHERE id=?1 AND deleted_at IS NULL
+               UNION ALL
+               SELECT n.id FROM notes n JOIN sub s ON n.parent_id = s.id WHERE n.deleted_at IS NULL)
+             SELECT uid FROM notes WHERE id IN (SELECT id FROM sub)",
+        )?;
+        let rows = stmt.query_map(params![id], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<String>>>()?
+    };
+    let changed = conn.execute(
         "WITH RECURSIVE sub(id) AS (
         SELECT id FROM notes WHERE id=?1 AND deleted_at IS NULL
         UNION ALL
         SELECT n.id FROM notes n JOIN sub s ON n.parent_id = s.id WHERE n.deleted_at IS NULL)
       UPDATE notes SET deleted_at=?2, trash_root=?1 WHERE id IN (SELECT id FROM sub)",
-        params![id, now_ms()],
+        params![id, now],
     )?;
+    if changed > 0 {
+        for uid in uids {
+            record_tombstone(conn, "note", &uid, now)?;
+        }
+    }
     Ok(())
 }
 
@@ -1013,15 +1074,32 @@ pub fn list_trash(conn: &Connection) -> rusqlite::Result<Vec<NoteMeta>> {
 }
 
 pub fn restore_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    let uids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE sub(id) AS (
+               SELECT id FROM notes WHERE trash_root=?1
+               UNION ALL
+               SELECT n.id FROM notes n JOIN sub s ON n.parent_id = s.id WHERE n.trash_root=?1)
+             SELECT uid FROM notes WHERE id IN (SELECT id FROM sub)",
+        )?;
+        let rows = stmt.query_map(params![id], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<String>>>()?
+    };
     // 如果父级还在回收站，先把这个根挂到根级，避免之后清空回收站时级联删掉它。
     conn.execute("WITH RECURSIVE sub(id) AS (
         SELECT id FROM notes WHERE trash_root=?1
         UNION ALL
         SELECT n.id FROM notes n JOIN sub s ON n.parent_id = s.id WHERE n.trash_root=?1)
-      UPDATE notes SET deleted_at=NULL, trash_root=NULL,
+      UPDATE notes SET deleted_at=NULL, trash_root=NULL, updated_at=?2,
         parent_id=CASE WHEN parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM sub)
           AND parent_id IN (SELECT id FROM notes WHERE deleted_at IS NOT NULL) THEN NULL ELSE parent_id END
-      WHERE id IN (SELECT id FROM sub)", params![id])?;
+      WHERE id IN (SELECT id FROM sub)", params![id, now_ms()])?;
+    for uid in uids {
+        conn.execute(
+            "DELETE FROM sync_tombstones WHERE kind='note' AND uid=?1",
+            params![uid],
+        )?;
+    }
     Ok(())
 }
 
@@ -1036,6 +1114,22 @@ fn purge_orphan_cards(conn: &Connection) -> rusqlite::Result<()> {
 pub fn delete_forever(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     // 物理删除，外键级联清掉整棵子树和出链；子树里其他回收站根先挂到根级。
     let tx = conn.unchecked_transaction()?;
+    let now = now_ms();
+    {
+        let mut stmt = tx.prepare(
+            "WITH RECURSIVE sub(id) AS (
+               SELECT id FROM notes WHERE id=?1
+               UNION ALL
+               SELECT n.id FROM notes n JOIN sub s ON n.parent_id=s.id)
+             SELECT uid FROM notes WHERE id IN (SELECT id FROM sub)",
+        )?;
+        let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+        let uids: Vec<String> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for uid in uids {
+            record_tombstone(&tx, "note", &uid, now)?;
+        }
+    }
     tx.execute(
         "WITH RECURSIVE sub(id) AS (
         SELECT id FROM notes WHERE id=?1
@@ -1056,6 +1150,18 @@ pub fn delete_forever(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 
 pub fn empty_trash(conn: &Connection) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
+    let now = now_ms();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT uid, COALESCE(deleted_at, ?1) FROM notes WHERE deleted_at IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let items: Vec<(String, i64)> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (uid, deleted_at) in items {
+            record_tombstone(&tx, "note", &uid, deleted_at)?;
+        }
+    }
     tx.execute(
         "DELETE FROM notes WHERE deleted_at IS NOT NULL AND id=trash_root",
         [],
@@ -1066,6 +1172,37 @@ pub fn empty_trash(conn: &Connection) -> rusqlite::Result<()> {
         [],
     )?;
     tx.commit()
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncTombstone {
+    pub kind: String,
+    pub uid: String,
+    pub deleted_at: i64,
+}
+
+pub fn list_sync_tombstones(conn: &Connection) -> rusqlite::Result<Vec<SyncTombstone>> {
+    let mut stmt = conn.prepare(
+        "SELECT kind, uid, deleted_at FROM sync_tombstones
+         WHERE uid <> '' AND kind IN ('note','board') ORDER BY deleted_at, kind, uid",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(SyncTombstone {
+            kind: r.get(0)?,
+            uid: r.get(1)?,
+            deleted_at: r.get(2)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub(crate) fn record_sync_tombstone(
+    conn: &Connection,
+    kind: &str,
+    uid: &str,
+    deleted_at: i64,
+) -> rusqlite::Result<()> {
+    record_tombstone(conn, kind, uid, deleted_at)
 }
 
 pub fn search(conn: &Connection, q: &str) -> rusqlite::Result<Vec<SearchHit>> {
@@ -1181,7 +1318,15 @@ fn retrieve_filtered(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     // 只按“是否命中”计分，再乘以 IDF；不再按出现次数累加。
-    let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+    let mut seen = HashSet::new();
+    let terms: Vec<String> = terms
+        .iter()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+        .collect();
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut df = vec![0usize; terms.len()];
     let mut candidates: Vec<(i64, i64, Vec<bool>, Vec<bool>)> = Vec::new();
     let mut total = 0usize;
@@ -1190,10 +1335,12 @@ fn retrieve_filtered(
             continue;
         }
         total += 1;
-        let content = if hide_hidden {
-            redact_hidden_links_with_set(content, &hidden)
+        let redacted;
+        let content = if hide_hidden && !hidden.is_empty() {
+            redacted = redact_hidden_links_with_set(content, &hidden);
+            redacted.as_str()
         } else {
-            content.clone()
+            content.as_str()
         };
         let lower_title = title.to_lowercase();
         let lower_content = content.to_lowercase();
@@ -1203,8 +1350,8 @@ fn retrieve_filtered(
             false,
         );
         for (i, term) in terms.iter().enumerate() {
-            let in_body = !term.is_empty() && lower_content.contains(term.as_str());
-            let in_head = !term.is_empty() && lower_title.contains(term.as_str());
+            let in_body = lower_content.contains(term.as_str());
+            let in_head = lower_title.contains(term.as_str());
             if in_body || in_head {
                 df[i] += 1;
                 any = true;
@@ -1217,19 +1364,25 @@ fn retrieve_filtered(
         }
     }
     let total = total as f64;
-    let mut scored: Vec<(f64, i64, i64)> = candidates
+    let mut scored: Vec<(f64, i64, i64, usize, bool, usize)> = candidates
         .into_iter()
         .map(|(id, updated_at, present, in_title)| {
+            let mut matched = 0usize;
+            let mut matched_len = 0usize;
+            let mut title_match = false;
             let score = present
                 .iter()
                 .enumerate()
                 .filter(|(_, hit)| **hit)
                 .map(|(i, _)| {
+                    matched += 1;
+                    matched_len = matched_len.max(terms[i].chars().count());
+                    title_match |= in_title[i];
                     (((total + 1.0) / (df[i] as f64 + 1.0)).ln() + 1.0)
                         * if in_title[i] { 1.5 } else { 1.0 }
                 })
                 .sum();
-            (score, updated_at, id)
+            (score, updated_at, id, matched, title_match, matched_len)
         })
         .collect();
     scored.sort_by(|a, b| {
@@ -1237,9 +1390,14 @@ fn retrieve_filtered(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.1.cmp(&a.1))
     });
+    // 长问题里只命中一个极短的非标题词，通常是“总结/一下”之类的噪声。
+    scored.retain(|row| !(terms.len() > 3 && row.3 == 1 && !row.4 && row.5 <= 2));
+    let max_score = scored.first().map(|row| row.0).unwrap_or(0.0);
+    let min_score = max_score * 0.35;
+    scored.retain(|row| row.0 >= min_score);
     scored.truncate(limit);
     let mut result = Vec::new();
-    for (_, _, id) in scored {
+    for (_, _, id, _, _, _) in scored {
         let note = if hide_hidden {
             get_note_for_ai(conn, id)?
         } else {
@@ -1342,6 +1500,13 @@ pub fn rename_board(conn: &Connection, id: i64, name: &str) -> rusqlite::Result<
 
 pub fn delete_board(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
+    let board_uid: Option<String> = tx
+        .query_row("SELECT uid FROM boards WHERE id=?1", params![id], |r| r.get(0))
+        .optional()?;
+    let Some(board_uid) = board_uid else {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    };
+    record_tombstone(&tx, "board", &board_uid, now_ms())?;
     if tx.execute("DELETE FROM boards WHERE id=?1", params![id])? == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }

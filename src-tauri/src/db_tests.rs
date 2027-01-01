@@ -362,6 +362,35 @@ fn retrieve_ties_break_by_updated_at_desc() {
 }
 
 #[test]
+fn retrieve_filters_single_short_noise_term_from_multi_term_query() {
+    let conn = mem();
+    let relevant =
+        create_note(&conn, None, "Rust 所有权", "Rust 的所有权规则与借用检查").unwrap();
+    let noise = create_note(&conn, None, "周报模板", "记录一些总结").unwrap();
+    let terms: Vec<String> = ["总结", "所有", "有权", "所有权", "rust", "借用"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let hits = retrieve(&conn, &terms, 6).unwrap();
+    assert!(hits.iter().any(|h| h.id == relevant));
+    assert!(!hits.iter().any(|h| h.id == noise));
+}
+
+#[test]
+fn retrieve_keeps_single_title_match_but_drops_unrelated_noise() {
+    let conn = mem();
+    let title_hit = create_note(&conn, None, "SQLite 指南", "说明").unwrap();
+    let noise = create_note(&conn, None, "周报", "总结一下最近的工作").unwrap();
+    let terms: Vec<String> = ["sqlite", "索引", "优化", "总结"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let hits = retrieve(&conn, &terms, 6).unwrap();
+    assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![title_hit]);
+    assert!(!hits.iter().any(|h| h.id == noise));
+}
+
+#[test]
 fn backlinks_dedup_update_removes_and_ignores_deleted_sources() {
     let conn = mem();
     let target = mk(&conn, "目标", None);

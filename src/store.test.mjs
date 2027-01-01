@@ -693,7 +693,7 @@ test('graph refresh, stale responses and persisted settings', async () => {
 test('chat sessions create, persist, title, rename, select and delete', async () => {
   const id = await newChatSession()
   assert.ok(id)
-  await sendChatMessage('你好')
+  await sendChatMessage('测试查询')
   await tick()
   assert.equal(state.chatLoading, false)
   assert.equal(state.chatMessages.length, 2)

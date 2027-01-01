@@ -103,12 +103,43 @@ test('ai retrieve: extracts terms, fetches hits and attaches centered snippet', 
   assert.ok(hits[0].snippet.length <= 1800)
 })
 
-test('ai retrieve: short follow-up merges previous question', async () => {
+test('ai retrieve: pure follow-up uses previous question terms only', async () => {
   await retrieve('然后呢', '项目复盘')
   assert.equal(calls.length, 1)
   const terms = calls[0].args.terms
   assert.ok(terms.includes('项目复盘'))
-  assert.ok(terms.includes('然后'))
+  assert.ok(!terms.includes('然后'))
+})
+
+test('ai retrieve: unrelated short new question does not inherit previous question', async () => {
+  await retrieve('帮我写个周报', '项目复盘')
+  assert.equal(calls.length, 1)
+  const terms = calls[0].args.terms
+  assert.ok(terms.includes('周报'))
+  assert.ok(!terms.includes('项目复盘'))
+  assert.ok(!terms.includes('项目'))
+})
+
+test('ai retrieve: anaphora follow-up combines previous question and current terms', async () => {
+  await retrieve('它有什么缺点', '项目复盘')
+  assert.equal(calls.length, 1)
+  const terms = calls[0].args.terms
+  assert.ok(terms.includes('项目复盘'))
+  assert.ok(terms.includes('缺点'))
+})
+
+test('ai retrieve: greeting does not search notes or inherit previous question', async () => {
+  assert.deepEqual(await retrieve('你好', '项目复盘'), [])
+  assert.equal(calls.length, 0)
+})
+
+test('ai retrieve: conversational short continuations reuse previous question', async () => {
+  for (const reply of ['没懂', '还是不懂', '再详细一点', '再展开讲讲', '为什么呢']) {
+    calls = []
+    await retrieve(reply, '项目复盘')
+    assert.equal(calls.length, 1, reply)
+    assert.ok(calls[0].args.terms.includes('项目复盘'), reply)
+  }
 })
 
 test('ai retrieve: long question with enough terms ignores previous question', async () => {
@@ -119,11 +150,11 @@ test('ai retrieve: long question with enough terms ignores previous question', a
   assert.ok(!calls[0].args.terms.includes('previousword'))
 })
 
-test('ai retrieve: long question with fewer than two terms still uses previous question', async () => {
+test('ai retrieve: standalone single-term new question does not inherit previous question', async () => {
   await retrieve('zzzzzzzzzz', '旧问题')
   assert.equal(calls.length, 1)
-  assert.ok(calls[0].args.terms.includes('旧问题'))
-  assert.ok(calls[0].args.terms.includes('zzzzzzzzzz'))
+  assert.deepEqual(calls[0].args.terms, ['zzzzzzzzzz'])
+  assert.ok(!calls[0].args.terms.includes('旧问题'))
 })
 
 test('aiTools: tool registry has unique names and mutating tools are registered', () => {

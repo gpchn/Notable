@@ -1,10 +1,18 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { listen } from '@tauri-apps/api/event'
-import { state, refreshTree, refreshBoards, reloadCurrentNote } from '../store.js'
+import {
+  state,
+  refreshTree,
+  refreshBoards,
+  reloadCurrentNote,
+  refreshCloudSync,
+  runCloudBackup
+} from '../store.js'
 import * as api from '../lib/api.js'
-import { confirmDialog } from '../dialog.js'
+import { confirmDialog, promptDialog } from '../dialog.js'
 import { AI_PROVIDERS, findProvider, providerRequiresKey } from '../lib/aiProviders.js'
+import { QUOTA_PROVIDERS, buildQuotaView } from '../lib/quota.js'
 import { SEARCH_PROVIDERS, findSearchProvider } from '../lib/searchProviders.js'
 import Icon from './Icon.vue'
 
@@ -82,28 +90,31 @@ const mcpConfig = ref({ enabled: false, port: 0, token: '', http_url: '', stdio_
 const mcpEnabled = ref(false)
 const mcpBusy = ref(false)
 const cloud = ref({ server_url: '', email: '', logged_in: false, last_backup_at: 0 })
-const cloudServerUrl = ref('https://notable.252123.xyz')
+const cloudServerUrl = ref('')
 const cloudEmail = ref('')
 const cloudPassword = ref('')
 const cloudSnapshots = ref([])
 const cloudBusy = ref(false)
+let cloudSnapshotSeq = 0
+let pendingVerification = null
 const quota = ref(null)
 const quotaLoading = ref(false)
 const quotaError = ref('')
-const quotaSupported = computed(() =>
-  ['notable', 'deepseek', 'siliconflow'].includes(provider.value)
-)
+const quotaSupported = computed(() => QUOTA_PROVIDERS.includes(provider.value))
+const quotaView = computed(() => buildQuotaView(quota.value))
 let quotaSeq = 0
 
 async function loadQuota() {
   const target = provider.value
-  if (!['notable', 'deepseek', 'siliconflow'].includes(target)) {
+  if (!QUOTA_PROVIDERS.includes(target)) {
+    quotaSeq++
     quota.value = null
     quotaError.value = ''
     quotaLoading.value = false
     return
   }
   const seq = ++quotaSeq
+  if (quota.value && quota.value.provider !== target) quota.value = null
   quotaLoading.value = true
   quotaError.value = ''
   try {
@@ -118,8 +129,6 @@ async function loadQuota() {
     if (seq === quotaSeq) quotaLoading.value = false
   }
 }
-
-const formatQuotaNumber = (value) => Number(value || 0).toLocaleString()
 let noticeTimer = null
 let unlistenExport = null
 const exportIndeterminate = computed(() => exportProgress.value.total <= 0)
@@ -286,23 +295,52 @@ onMounted(async () => {
 
 async function loadCloudStatus() {
   try {
-    const status = await api.cloudStatus()
+    const status = await refreshCloudSync()
+    if (!status) {
+      if (!error.value && state.cloudSync.error) error.value = state.cloudSync.error
+      return
+    }
     cloud.value = status
-    if (!cloudServerUrl.value) cloudServerUrl.value = status.server_url || ''
+    cloudServerUrl.value = status.server_url || 'https://notable.252123.xyz'
     if (!cloudEmail.value) cloudEmail.value = status.email || ''
     if (status.logged_in) await loadCloudSnapshots()
-    else cloudSnapshots.value = []
+    else {
+      cloudSnapshotSeq++
+      cloudSnapshots.value = []
+    }
   } catch (e) {
     if (!error.value) error.value = String(e)
   }
 }
 
+watch(
+  () => state.cloudSync.last_backup_at,
+  (value) => {
+    if (!value) return
+    cloud.value.last_backup_at = value
+    if (cloud.value.logged_in) loadCloudSnapshots()
+  }
+)
+
 async function loadCloudSnapshots() {
+  if (!state.cloudSync.logged_in) return
+  const seq = ++cloudSnapshotSeq
+  const sessionKey = `${state.cloudSync.server_url}|${state.cloudSync.email}`
   try {
-    cloudSnapshots.value = await api.cloudListSnapshots()
+    const list = await api.cloudListSnapshots()
+    if (
+      seq !== cloudSnapshotSeq ||
+      !state.cloudSync.logged_in ||
+      `${state.cloudSync.server_url}|${state.cloudSync.email}` !== sessionKey
+    ) {
+      return
+    }
+    cloudSnapshots.value = list
   } catch (e) {
-    cloudSnapshots.value = []
-    error.value = String(e)
+    if (seq === cloudSnapshotSeq && state.cloudSync.logged_in) {
+      cloudSnapshots.value = []
+      error.value = String(e)
+    }
   }
 }
 
@@ -312,14 +350,54 @@ async function refreshAiConfigState() {
   } catch {}
 }
 
+async function promptEmailCode(email) {
+  return await promptDialog({
+    title: '邮箱验证',
+    message: `验证码已发送到 ${email}，请输入邮件中的 6 位验证码。`,
+    placeholder: '6 位验证码',
+    confirmText: '验证并注册'
+  })
+}
+
 async function cloudAuth(register) {
   if (cloudBusy.value) return
   cloudBusy.value = true
   error.value = ''
   try {
-    const fn = register ? api.cloudRegister : api.cloudLogin
-    cloud.value = await fn(cloudServerUrl.value, cloudEmail.value, cloudPassword.value)
+    const server = cloudServerUrl.value
+    const email = cloudEmail.value
+    let result
+    if (register) {
+      const pending =
+        pendingVerification &&
+        pendingVerification.server === server &&
+        pendingVerification.email === email
+      if (pending) {
+        const code = await promptEmailCode(email)
+        if (!code) return
+        result = await api.cloudRegister(server, email, cloudPassword.value, code.trim())
+      } else {
+        result = await api.cloudRegister(server, email, cloudPassword.value)
+        if (result.verification_required) {
+          pendingVerification = { server, email }
+          const code = await promptEmailCode(email)
+          if (!code) {
+            showNotice('验证码已发送，再次点击注册并输入验证码')
+            return
+          }
+          result = await api.cloudRegister(server, email, cloudPassword.value, code.trim())
+        }
+      }
+      if (!result.logged_in) throw new Error('邮箱验证未完成，请重新点击注册')
+      pendingVerification = null
+    } else {
+      result = await api.cloudLogin(server, email, cloudPassword.value)
+    }
+    if (!result.logged_in) throw new Error('登录未完成')
+    cloud.value = result
+    cloudServerUrl.value = result.server_url || server
     cloudPassword.value = ''
+    await refreshCloudSync()
     await loadCloudSnapshots()
     await refreshAiConfigState()
     await loadQuota()
@@ -336,11 +414,18 @@ const cloudLoginNow = () => cloudAuth(false)
 
 async function cloudLogoutNow() {
   if (cloudBusy.value) return
+  if (state.cloudSync.status === 'syncing') {
+    showNotice('正在同步，请稍候再退出')
+    return
+  }
   cloudBusy.value = true
   error.value = ''
   try {
+    cloudSnapshotSeq++
+    pendingVerification = null
     cloud.value = await api.cloudLogout()
     cloudSnapshots.value = []
+    await refreshCloudSync()
     await refreshAiConfigState()
     await loadQuota()
     showNotice('已退出云服务')
@@ -361,15 +446,50 @@ async function cloudCopyToken() {
   }
 }
 
+async function cloudCopyBackupKey() {
+  try {
+    const key = await api.cloudGetBackupKey()
+    await navigator.clipboard.writeText(key)
+    showNotice('已复制云同步密钥')
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+
+async function cloudImportBackupKey() {
+  const key = await promptDialog({
+    title: '导入云同步密钥',
+    message: '粘贴另一台设备保存的云同步密钥，用于解密并同步云端数据。',
+    placeholder: '64 位十六进制密钥',
+    confirmText: '导入'
+  })
+  if (!key) return
+  try {
+    await api.cloudImportBackupKey(key)
+    showNotice('已导入云同步密钥')
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+
 async function cloudBackupNow() {
   if (cloudBusy.value) return
+  if (state.cloudSync.status === 'syncing') {
+    showNotice('正在同步，请稍候')
+    return
+  }
   cloudBusy.value = true
   error.value = ''
   try {
-    await api.cloudUploadSnapshot()
+    const ok = await runCloudBackup(true)
+    if (!ok) throw new Error(state.cloudSync.error || '同步失败')
     cloud.value = await api.cloudStatus()
     await loadCloudSnapshots()
-    showNotice('已上传加密快照')
+    showNotice(
+      state.cloudSync.conflicts
+        ? `同步完成，保留了 ${state.cloudSync.conflicts} 个冲突副本`
+        : '已同步'
+    )
   } catch (e) {
     error.value = String(e)
   } finally {
@@ -412,22 +532,6 @@ async function prepareImportPreview(source) {
   importSource.value = source
   importPreview.value = preview
   importResolutions.value = resolutions
-}
-
-async function cloudRestoreNow(snapshot) {
-  if (cloudBusy.value) return
-  cloudBusy.value = true
-  error.value = ''
-  try {
-    const source = await api.cloudPrepareRestore(snapshot.id)
-    await prepareImportPreview(source)
-    showNotice('快照已解密，请在“导入导出”分组确认恢复')
-    setTimeout(() => document.querySelector('.import-preview')?.scrollIntoView({ block: 'start' }), 0)
-  } catch (e) {
-    error.value = String(e)
-  } finally {
-    cloudBusy.value = false
-  }
 }
 
 async function loadMcpConfig() {
@@ -827,7 +931,7 @@ async function openDataDir() {
               >{{ aiStatusLabel }}</span
             >
           </div>
-          <div class="settings-grid-2">
+          <div class="settings-grid-2" :class="{ 'single-col': provider === 'notable' }">
             <div class="settings-field">
               <label for="ai-provider">接口提供商</label>
               <select
@@ -850,7 +954,7 @@ async function openDataDir() {
                 </option>
               </select>
             </div>
-            <div class="settings-field">
+            <div v-if="provider !== 'notable'" class="settings-field">
               <label for="ai-model">模型</label>
               <input
                 id="ai-model"
@@ -895,30 +999,60 @@ async function openDataDir() {
               </button>
             </div>
           </template>
-          <div v-if="quotaSupported" class="settings-row ai-quota-row">
-            <span class="settings-field-label">
-              <template v-if="quotaLoading">查询额度中…</template>
-              <template v-else-if="quotaError">额度查询失败：{{ quotaError }}</template>
-              <template v-else-if="quota">
-                <template v-if="quota.kind === 'tokens'">
-                  {{ quota.provider === 'notable' ? 'Notable AI' : quota.provider }} 今日额度：剩余
-                  {{ formatQuotaNumber(quota.remaining) }} /
-                  {{ formatQuotaNumber(quota.limit) }} tokens（已用
-                  {{ formatQuotaNumber(quota.used) }}）
-                </template>
-                <template v-else>
-                  {{ quota.provider === 'deepseek' ? 'DeepSeek' : '硅基流动' }} 余额：{{
-                    quota.currency
-                  }}
-                  {{ quota.balance
-                  }}<template v-if="quota.detail">（{{ quota.detail }}）</template>
-                </template>
-              </template>
-              <template v-else>尚未查询额度</template>
-            </span>
-            <button class="settings-btn" :disabled="quotaLoading" @click="loadQuota">
-              <Icon name="restore" :size="13" /> {{ quotaLoading ? '查询中…' : '刷新额度' }}
-            </button>
+          <div
+            v-if="quotaSupported"
+            class="ai-quota-card"
+            :class="`tone-${quotaView?.tone || 'normal'}`"
+          >
+            <div class="ai-quota-head">
+              <span class="ai-quota-kind">{{
+                quotaView?.kindLabel || (provider === 'notable' ? '每日额度' : '账户余额')
+              }}</span>
+              <button
+                class="ai-quota-refresh"
+                :disabled="quotaLoading"
+                title="刷新额度"
+                aria-label="刷新额度"
+                @click="loadQuota"
+              >
+                <Icon name="restore" :size="13" class="icon" />
+                <span v-if="quotaLoading">刷新中…</span>
+              </button>
+            </div>
+            <div v-if="quotaLoading && !quotaView" class="ai-quota-state">正在查询额度…</div>
+            <div v-else-if="quotaError" class="ai-quota-state error">
+              额度查询失败：{{ quotaError }}
+            </div>
+            <template v-else-if="quotaView">
+              <div class="ai-quota-main">
+                <span class="ai-quota-main-label">{{ quotaView.mainLabel }}</span>
+                <div class="ai-quota-main-line">
+                  <strong class="ai-quota-main-value">{{ quotaView.mainValue }}</strong>
+                  <span v-if="quotaView.mainUnit" class="ai-quota-main-unit">{{
+                    quotaView.mainUnit
+                  }}</span>
+                </div>
+              </div>
+              <div
+                v-if="quotaView.percent !== null && quotaView.percent !== undefined"
+                class="ai-quota-progress-row"
+              >
+                <div class="ai-quota-progress-track">
+                  <div
+                    class="ai-quota-progress-fill"
+                    :style="{ width: `${quotaView.percent}%` }"
+                  ></div>
+                </div>
+                <span class="ai-quota-progress-percent">{{ quotaView.percent }}%</span>
+              </div>
+              <div v-if="quotaView.facts.length" class="ai-quota-facts">
+                <span v-for="item in quotaView.facts" :key="item.label" class="ai-quota-fact">
+                  <span>{{ item.label }}</span>
+                  <strong>{{ item.value }}</strong>
+                </span>
+              </div>
+            </template>
+            <div v-else class="ai-quota-state">暂无额度数据</div>
           </div>
         </div>
 
@@ -1315,8 +1449,15 @@ async function openDataDir() {
             </div>
             <div class="settings-row">
               <span class="settings-row-buttons">
-                <button class="settings-btn primary" :disabled="cloudBusy" @click="cloudBackupNow">
-                  <Icon name="save" :size="13" /> {{ cloudBusy ? '处理中…' : '立即备份' }}
+                <button
+                  class="settings-btn primary"
+                  :disabled="cloudBusy || state.cloudSync.status === 'syncing'"
+                  @click="cloudBackupNow"
+                >
+                  <Icon name="save" :size="13" />
+                  {{
+                    cloudBusy || state.cloudSync.status === 'syncing' ? '处理中…' : '立即同步'
+                  }}
                 </button>
                 <button
                   class="settings-btn"
@@ -1333,9 +1474,30 @@ async function openDataDir() {
                 </button>
               </span>
             </div>
-            <div v-if="cloud.last_backup_at" class="settings-row">
+            <div class="settings-row">
               <span class="settings-field-label">
-                上次备份：{{ new Date(cloud.last_backup_at).toLocaleString() }}
+                <template v-if="state.cloudSync.status === 'syncing'">正在同步…</template>
+                <template v-else-if="state.cloudSync.status === 'error'">
+                  同步失败：{{ state.cloudSync.error }}
+                </template>
+                <template v-else-if="state.cloudSync.dirty">等待同步…</template>
+                <template v-else-if="state.cloudSync.last_backup_at">
+                  已自动同步<span v-if="state.cloudSync.conflicts"
+                    >（保留 {{ state.cloudSync.conflicts }} 个冲突副本）</span
+                  >
+                  · 上次 {{ new Date(state.cloudSync.last_backup_at).toLocaleString() }}
+                </template>
+                <template v-else>自动同步已开启</template>
+              </span>
+            </div>
+            <div class="settings-row">
+              <span class="settings-row-buttons">
+                <button class="settings-btn" :disabled="cloudBusy" @click="cloudCopyBackupKey">
+                  <Icon name="link" :size="13" /> 复制同步密钥
+                </button>
+                <button class="settings-btn" :disabled="cloudBusy" @click="cloudImportBackupKey">
+                  <Icon name="folder" :size="13" /> 导入同步密钥
+                </button>
               </span>
             </div>
             <div v-if="cloudSnapshots.length" class="cloud-snapshots">
@@ -1345,9 +1507,6 @@ async function openDataDir() {
                   <small>{{ (s.size_bytes / 1024).toFixed(1) }} KB · {{ s.sha256.slice(0, 8) }}</small>
                 </span>
                 <span class="settings-row-buttons">
-                  <button class="settings-btn" :disabled="cloudBusy" @click="cloudRestoreNow(s)">
-                    恢复
-                  </button>
                   <button
                     class="settings-btn danger"
                     :disabled="cloudBusy"

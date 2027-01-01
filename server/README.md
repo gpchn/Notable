@@ -1,8 +1,8 @@
 # notable-server（实验）
 
-Notable 的云端实验服务：多用户账号/设备、端到端加密快照备份和 OpenAI 兼容 AI 代理。
+Notable 的云端实验服务：多用户账号/设备、端到端加密双向同步/快照备份和 OpenAI 兼容 AI 代理。
 
-服务端只保存客户端加密后的不透明快照 blob，不保存数据库密钥，也不解析快照内容；AI 代理会转发请求内容，因此 AI 代理和云备份可以分别按需启用。
+服务端只保存客户端加密后的不透明同步快照 blob 与同步版本号，不保存数据库/同步密钥，也不解析快照内容；AI 代理会转发请求内容，因此 AI 代理和云同步可以分别按需启用。
 
 ## 一、Linux 服务器部署（推荐：单文件静态二进制）
 
@@ -152,9 +152,8 @@ sudo ufw allow 443/tcp
 1. 打开 Notable → 设置 → **云服务（实验）**。
 2. 服务器地址默认已填 `https://notable.252123.xyz`，部署自己的服务器时改成你的地址 `https://api.example.com`（本地测试可填 `http://127.0.0.1:8787`）。
 3. 填写邮箱和密码（至少 8 位），点击 **注册**；已有账号点击 **登录**。
-4. 登录后点击 **立即备份** 上传第一份加密快照；列表里会显示快照时间、大小和哈希。
-5. 需要恢复时点击某条快照的 **恢复**：客户端会下载并解密快照，然后自动填入“导入导出”分组的导入预览，确认冲突处理后再点“确认导入”。
-6. 点击 **复制访问令牌** 可得到云访问令牌，用于下面的 AI 代理。
+4. 登录后双向同步即开启：笔记/看板改动会防抖自动上传为加密增量变更批次，应用启动、每分钟、窗口聚焦或联网恢复时会按游标自动拉取云端变更并合并；累计变更较多或点击 **立即同步** 时会生成加密同步检查点快照并清理旧变更日志；两端同时修改同一笔记/看板时会保留本地并生成“冲突副本”，删除与修改冲突时优先保留修改内容。列表里显示快照时间、大小和哈希。
+5. 点击 **复制访问令牌** 可得到云访问令牌，用于下面的 AI 代理；点击 **复制同步密钥** 可复制用于解密云端同步数据的密钥，在新设备上登录云账号后通过 **导入同步密钥** 导入同一密钥即可自动合并旧设备的云端数据。
 
 ### 6. 可选：启用 AI 代理
 
@@ -298,12 +297,17 @@ server/target/x86_64-unknown-linux-musl/release/notable-server
 ### 管理功能
 
 - 查看统计：用户数、设备数、快照数、今日 Token 总用量
-- AI 上游配置：`AI 上游地址`（OpenAI 兼容根地址，留空即关闭 AI 代理）和 `AI 上游 API Key`（支持覆盖或清除已保存的 Key）
-- 设置每用户每日 Token 额度（默认 `1,000,000` tokens/天，超出后 AI 代理返回 429 并提示额度用完；流式请求解析上游 `usage`，缺失时按请求/响应长度估算）
+- AI 上游配置：`AI 上游地址`（OpenAI 兼容根地址，留空即关闭 AI 代理）、`AI 模型`（必填；服务端始终使用这里配置的模型，忽略客户端请求中的模型名）和 `AI 上游 API Key`（支持覆盖或清除已保存的 Key）
+- 邮箱验证：开启后新用户注册需要邮箱验证码（10 分钟有效、60 秒发送间隔）；支持配置 SMTP 服务器、端口、加密方式（SSL/TLS、STARTTLS、无加密）、用户名、密码/授权码和发件人地址
+- 设置默认每用户每日 Token 额度（默认 `1,000,000` tokens/天，超出后 AI 代理返回 429 并提示额度用完；流式请求解析上游 `usage`，缺失时按请求/响应长度估算）
 - 设置每用户快照保留数量（默认 10）、是否允许新用户注册
-- 用户列表：邮箱、创建时间、设备数、快照数、今日用量，支持删除用户（同时删除设备、快照文件和用量记录）
+- 用户管理：
+  - 新建用户（邮箱、密码、可选单独每日 Token 额度）
+  - 编辑用户：修改邮箱、重置密码、单独设置每日 Token 额度（留空使用全局默认）
+  - 查看并删除指定用户的加密快照
+  - 删除用户（同时删除设备、快照文件和用量记录）
 
-管理接口位于 `/admin/api/overview`、`/admin/api/settings`（PUT）、`/admin/api/users/:id`（DELETE），均要求 `Authorization: Bearer <管理令牌>`。
+管理接口位于 `/admin/api/overview`、`/admin/api/settings`（PUT）、`/admin/api/users`（POST 新建）、`/admin/api/users/:id`（PUT 修改 / DELETE 删除）、`/admin/api/users/:id/snapshots`（GET）、`/admin/api/snapshots/:id`（DELETE），均要求 `Authorization: Bearer <管理令牌>`。
 
 ## 五、环境变量
 
@@ -325,12 +329,17 @@ server/target/x86_64-unknown-linux-musl/release/notable-server
 - `POST /v1/auth/login` `{ email, password, device_name? }` → `{ user, device_token }`
 - `GET /v1/me`（Bearer token）
 
-备份（Bearer token）：
+同步与快照（Bearer token）：
 
-- `GET /v1/snapshots` → `{ snapshots: [{ id, size_bytes, sha256, created_at }] }`
-- `POST /v1/snapshots`（`application/octet-stream` 请求体为加密 blob）→ 快照元数据
+- `GET /v1/sync/state` → `{ version, snapshot_id, snapshot_seq, updated_at, change_count, change_bytes }`
+- `POST /v1/sync/changes`（`application/octet-stream` 加密变更批次，必须带 `x-base-version`）→ `{ seq, version, size_bytes, sha256, created_at }`；版本不一致返回 409
+- `GET /v1/sync/changes?since=<seq>` → `{ changes: [{ seq, size_bytes, sha256, created_at }] }`（最多 100 条，`seq` 升序）
+- `GET /v1/sync/changes/:seq` → 加密变更 blob
+- 同步协议版本（当前 `3`）变化时首次启动会清空旧 `sync_state` / `sync_changes` / `snapshots` 和 `blobs/`，不做旧同步数据兼容
+- `GET /v1/snapshots` → `{ snapshots: [{ id, size_bytes, sha256, created_at, version }] }`
+- `POST /v1/snapshots`（`application/octet-stream` 请求体为加密同步快照 blob，必须带 `x-base-version`）→ 新版本快照元数据并清理旧变更日志；版本不一致返回 409
 - `GET /v1/snapshots/:id` → 加密 blob
-- `DELETE /v1/snapshots/:id` → 204
+- `DELETE /v1/snapshots/:id` → 204；当前同步快照（`sync_state.snapshot_id`）不可删除，返回 409
 
 AI 代理（Bearer token）：
 
@@ -349,6 +358,6 @@ cargo run
 ```
 
 - 密码使用 Argon2id 哈希；设备令牌只在客户端保存，服务端只保存 SHA-256 哈希。
-- 当前为实验阶段：无邮箱验证/找回密码、无速率限制、SQLite 单实例；公网部署前请务必放在 HTTPS 反向代理后，并限制访问来源；后续可替换为 Postgres + 对象存储并补 OAuth/邮件与限流。
-- 快照格式由客户端决定（`cloud.rs` 中 AES-256-GCM 加密的 tar 包，密钥由客户端数据库恢复密钥派生）；服务端不与客户端共享密钥。客户端丢失恢复密钥后，云端快照也无法解密。
+- 当前为实验阶段：无找回密码、无速率限制、SQLite 单实例；公网部署前请务必放在 HTTPS 反向代理后，并限制访问来源；后续可替换为 Postgres + 对象存储并补 OAuth/限流。
+- 同步快照格式由客户端决定（`cloud.rs` 中 `notable-sync.json` 直接经 AES-256-GCM 加密，密钥为客户端独立生成的 `cloud_backup_key`）；服务端不与客户端共享密钥。客户端丢失同步密钥后，云端同步数据也无法解密。同步协议版本变化时会清空旧同步状态和快照，不做兼容。
 - 测试与检查：`cd server && cargo test && cargo clippy --all-targets -- -D warnings`。

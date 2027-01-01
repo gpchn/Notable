@@ -70,7 +70,12 @@ const cases = [
   [
     () => api.cloudRegister('https://s', 'a@b.c', 'pw'),
     'cloud_register',
-    { serverUrl: 'https://s', email: 'a@b.c', password: 'pw' }
+    { serverUrl: 'https://s', email: 'a@b.c', password: 'pw', code: '' }
+  ],
+  [
+    () => api.cloudRegister('https://s', 'a@b.c', 'pw', '123456'),
+    'cloud_register',
+    { serverUrl: 'https://s', email: 'a@b.c', password: 'pw', code: '123456' }
   ],
   [
     () => api.cloudLogin('https://s', 'a@b.c', 'pw'),
@@ -79,10 +84,12 @@ const cases = [
   ],
   [() => api.cloudLogout(), 'cloud_logout', {}],
   [() => api.cloudGetToken(), 'cloud_get_token', {}],
-  [() => api.cloudUploadSnapshot(), 'cloud_upload_snapshot', {}],
+  [() => api.cloudGetBackupKey(), 'cloud_get_backup_key', {}],
+  [() => api.cloudImportBackupKey('k'), 'cloud_import_backup_key', { key: 'k' }],
   [() => api.cloudListSnapshots(), 'cloud_list_snapshots', {}],
   [() => api.cloudDeleteSnapshot('id1'), 'cloud_delete_snapshot', { id: 'id1' }],
-  [() => api.cloudPrepareRestore('id1'), 'cloud_prepare_restore', { id: 'id1' }],
+  [() => api.cloudSync(), 'cloud_sync', { force: false }],
+  [() => api.cloudSync(true), 'cloud_sync', { force: true }],
   [() => api.getAiQuota('deepseek'), 'get_ai_quota', { provider: 'deepseek' }],
   [() => api.pickOpenPath({ title: 't' }), 'plugin:dialog|open', { options: { title: 't' } }],
   [
