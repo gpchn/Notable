@@ -1,10 +1,10 @@
 # Notable
 
-[![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/gpchn/Notable)
-[![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)](#install)
-[![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB)](https://tauri.app)
-[![Vue](https://img.shields.io/badge/Vue-3-42b883)](https://vuejs.org)
-[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Version](https://img.shields.io/badge/version-0.4.0-61afef)](https://github.com/gpchn/Notable)
+[![Platform](https://img.shields.io/badge/platform-Windows-56b6c2)](#install)
+[![Tauri](https://img.shields.io/badge/Tauri-2-c678dd)](https://tauri.app)
+[![Vue](https://img.shields.io/badge/Vue-3-98c379)](https://vuejs.org)
+[![License](https://img.shields.io/badge/license-MIT-e5c07b)](LICENSE)
 
 Notable 是一个面向 Windows 的本地优先个人知识工作台：用 Markdown 笔记树、双向链接、看板与知识图谱组织长期知识，通过可往返的 Markdown 数据包保持数据可迁移，并在同一个桌面应用里提供受控的 AI 助手、AI 导学和 MCP 外部连接。数据默认保存在本机加密 SQLite 中，不强制登录、没有遥测；端到端加密云同步与 Notable AI 是可选能力，需要时再启用。
 
