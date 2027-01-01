@@ -1,6 +1,7 @@
 // MSVC 链接器会输出“正在创建库 .dll.lib / .exp”，这是 cdylib 的正常产物，不是错误。
 #![allow(linker_messages)]
 mod ai;
+mod cloud;
 mod db;
 mod package;
 mod mcp;
@@ -1899,6 +1900,15 @@ pub fn run() {
             set_data_location,
             unlock_database,
             get_database_recovery_key,
+            cloud::cloud_status,
+            cloud::cloud_register,
+            cloud::cloud_login,
+            cloud::cloud_logout,
+            cloud::cloud_get_token,
+            cloud::cloud_upload_snapshot,
+            cloud::cloud_list_snapshots,
+            cloud::cloud_delete_snapshot,
+            cloud::cloud_prepare_restore,
             export_markdown,
             preview_import_package,
             apply_import_package,

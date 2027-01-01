@@ -80,6 +80,12 @@ const importing = ref(false)
 const mcpConfig = ref({ enabled: false, port: 0, token: '', http_url: '', stdio_config: '' })
 const mcpEnabled = ref(false)
 const mcpBusy = ref(false)
+const cloud = ref({ server_url: '', email: '', logged_in: false, last_backup_at: 0 })
+const cloudServerUrl = ref('')
+const cloudEmail = ref('')
+const cloudPassword = ref('')
+const cloudSnapshots = ref([])
+const cloudBusy = ref(false)
 let noticeTimer = null
 let unlistenExport = null
 const exportIndeterminate = computed(() => exportProgress.value.total <= 0)
@@ -240,7 +246,144 @@ onMounted(async () => {
     if (!error.value) error.value = String(e)
   }
   await loadMcpConfig()
+  await loadCloudStatus()
 })
+
+async function loadCloudStatus() {
+  try {
+    const status = await api.cloudStatus()
+    cloud.value = status
+    if (!cloudServerUrl.value) cloudServerUrl.value = status.server_url || ''
+    if (!cloudEmail.value) cloudEmail.value = status.email || ''
+    if (status.logged_in) await loadCloudSnapshots()
+    else cloudSnapshots.value = []
+  } catch (e) {
+    if (!error.value) error.value = String(e)
+  }
+}
+
+async function loadCloudSnapshots() {
+  try {
+    cloudSnapshots.value = await api.cloudListSnapshots()
+  } catch (e) {
+    cloudSnapshots.value = []
+    error.value = String(e)
+  }
+}
+
+async function cloudAuth(register) {
+  if (cloudBusy.value) return
+  cloudBusy.value = true
+  error.value = ''
+  try {
+    const fn = register ? api.cloudRegister : api.cloudLogin
+    cloud.value = await fn(cloudServerUrl.value, cloudEmail.value, cloudPassword.value)
+    cloudPassword.value = ''
+    await loadCloudSnapshots()
+    showNotice(register ? '注册成功并已登录' : '登录成功')
+  } catch (e) {
+    error.value = String(e)
+  } finally {
+    cloudBusy.value = false
+  }
+}
+
+const cloudRegisterNow = () => cloudAuth(true)
+const cloudLoginNow = () => cloudAuth(false)
+
+async function cloudLogoutNow() {
+  if (cloudBusy.value) return
+  cloudBusy.value = true
+  error.value = ''
+  try {
+    cloud.value = await api.cloudLogout()
+    cloudSnapshots.value = []
+    showNotice('已退出云服务')
+  } catch (e) {
+    error.value = String(e)
+  } finally {
+    cloudBusy.value = false
+  }
+}
+
+async function cloudCopyToken() {
+  try {
+    const token = await api.cloudGetToken()
+    await navigator.clipboard.writeText(token)
+    showNotice('已复制云访问令牌')
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+
+async function cloudBackupNow() {
+  if (cloudBusy.value) return
+  cloudBusy.value = true
+  error.value = ''
+  try {
+    await api.cloudUploadSnapshot()
+    cloud.value = await api.cloudStatus()
+    await loadCloudSnapshots()
+    showNotice('已上传加密快照')
+  } catch (e) {
+    error.value = String(e)
+  } finally {
+    cloudBusy.value = false
+  }
+}
+
+async function cloudDeleteNow(snapshot) {
+  if (cloudBusy.value) return
+  const ok = await confirmDialog({
+    title: '删除云端快照',
+    message: '删除后无法恢复该快照。',
+    confirmText: '删除',
+    danger: true
+  })
+  if (!ok) return
+  cloudBusy.value = true
+  error.value = ''
+  try {
+    await api.cloudDeleteSnapshot(snapshot.id)
+    await loadCloudSnapshots()
+    showNotice('已删除云端快照')
+  } catch (e) {
+    error.value = String(e)
+  } finally {
+    cloudBusy.value = false
+  }
+}
+
+async function prepareImportPreview(source) {
+  const preview = await api.previewImportPackage(source)
+  const resolutions = {}
+  for (const note of preview.notes || []) {
+    if (note.action === 'conflict') resolutions[note.uid] = 'db'
+  }
+  for (const board of preview.boards || []) {
+    if (board.action === 'conflict') resolutions[board.uid] = 'db'
+  }
+  importResult.value = null
+  importSource.value = source
+  importPreview.value = preview
+  importResolutions.value = resolutions
+}
+
+async function cloudRestoreNow(snapshot) {
+  if (cloudBusy.value) return
+  cloudBusy.value = true
+  error.value = ''
+  try {
+    const source = await api.cloudPrepareRestore(snapshot.id)
+    await prepareImportPreview(source)
+    showNotice('快照已解密，请在“导入导出”分组确认恢复')
+    setTimeout(() => document.querySelector('.import-preview')?.scrollIntoView({ block: 'start' }), 0)
+  } catch (e) {
+    error.value = String(e)
+  } finally {
+    cloudBusy.value = false
+  }
+}
 
 async function loadMcpConfig() {
   try {
@@ -555,19 +698,7 @@ async function chooseImportPackage() {
       })
     )
     if (!source) return
-    await run(async () => {
-      const preview = await api.previewImportPackage(source)
-      const resolutions = {}
-      for (const note of preview.notes || []) {
-        if (note.action === 'conflict') resolutions[note.uid] = 'db'
-      }
-      for (const board of preview.boards || []) {
-        if (board.action === 'conflict') resolutions[board.uid] = 'db'
-      }
-      importSource.value = source
-      importPreview.value = preview
-      importResolutions.value = resolutions
-    })
+    await run(() => prepareImportPreview(source))
   } catch (e) {
     error.value = String(e)
   }
@@ -1042,6 +1173,112 @@ async function openDataDir() {
               {{ copyingRecoveryKey ? '复制中…' : '复制恢复密钥' }}
             </button>
           </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="settings-group-head">
+            <span class="settings-group-title">云服务（实验）</span>
+            <span class="status-badge" :class="{ on: cloud.logged_in }">{{
+              cloud.logged_in ? '已登录' : '未登录'
+            }}</span>
+          </div>
+          <template v-if="!cloud.logged_in">
+            <div class="settings-field">
+              <label for="cloud-server">服务器地址</label>
+              <input
+                id="cloud-server"
+                v-model="cloudServerUrl"
+                autocomplete="off"
+                placeholder="http://127.0.0.1:8787"
+              />
+            </div>
+            <div class="settings-field">
+              <label for="cloud-email">邮箱</label>
+              <input
+                id="cloud-email"
+                v-model="cloudEmail"
+                autocomplete="username"
+                placeholder="you@example.com"
+              />
+            </div>
+            <div class="settings-field">
+              <label for="cloud-password">密码</label>
+              <input
+                id="cloud-password"
+                v-model="cloudPassword"
+                type="password"
+                autocomplete="current-password"
+                placeholder="至少 8 位"
+                @keydown.enter.prevent="cloudLoginNow"
+              />
+            </div>
+            <div class="settings-row">
+              <span class="settings-row-buttons">
+                <button class="settings-btn primary" :disabled="cloudBusy" @click="cloudLoginNow">
+                  登录
+                </button>
+                <button class="settings-btn" :disabled="cloudBusy" @click="cloudRegisterNow">
+                  注册
+                </button>
+              </span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="settings-row">
+              <span class="settings-field-label">{{ cloud.email }} @ {{ cloud.server_url }}</span>
+            </div>
+            <div class="settings-row">
+              <span class="settings-field-label">AI 代理地址：{{ cloud.server_url }}/v1/ai</span>
+            </div>
+            <div class="settings-row">
+              <span class="settings-row-buttons">
+                <button class="settings-btn primary" :disabled="cloudBusy" @click="cloudBackupNow">
+                  <Icon name="save" :size="13" /> {{ cloudBusy ? '处理中…' : '立即备份' }}
+                </button>
+                <button
+                  class="settings-btn"
+                  :disabled="cloudBusy"
+                  @click="loadCloudSnapshots"
+                >
+                  <Icon name="restore" :size="13" /> 刷新快照
+                </button>
+                <button class="settings-btn" :disabled="cloudBusy" @click="cloudCopyToken">
+                  <Icon name="link" :size="13" /> 复制访问令牌
+                </button>
+                <button class="settings-btn danger" :disabled="cloudBusy" @click="cloudLogoutNow">
+                  退出登录
+                </button>
+              </span>
+            </div>
+            <div v-if="cloud.last_backup_at" class="settings-row">
+              <span class="settings-field-label">
+                上次备份：{{ new Date(cloud.last_backup_at).toLocaleString() }}
+              </span>
+            </div>
+            <div v-if="cloudSnapshots.length" class="cloud-snapshots">
+              <div v-for="s in cloudSnapshots" :key="s.id" class="cloud-snapshot-row">
+                <span class="cloud-snapshot-meta">
+                  <strong>{{ new Date(s.created_at).toLocaleString() }}</strong>
+                  <small>{{ (s.size_bytes / 1024).toFixed(1) }} KB · {{ s.sha256.slice(0, 8) }}</small>
+                </span>
+                <span class="settings-row-buttons">
+                  <button class="settings-btn" :disabled="cloudBusy" @click="cloudRestoreNow(s)">
+                    恢复
+                  </button>
+                  <button
+                    class="settings-btn danger"
+                    :disabled="cloudBusy"
+                    @click="cloudDeleteNow(s)"
+                  >
+                    删除
+                  </button>
+                </span>
+              </div>
+            </div>
+            <div v-else class="settings-row">
+              <span class="settings-field-label">暂无云端快照</span>
+            </div>
+          </template>
         </div>
 
         <div class="settings-group">

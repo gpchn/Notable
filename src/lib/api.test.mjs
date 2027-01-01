@@ -66,6 +66,23 @@ const cases = [
   [() => api.setDataLocation('install'), 'set_data_location', { location: 'install' }],
   [() => api.unlockDatabase('abc'), 'unlock_database', { key: 'abc' }],
   [() => api.getDatabaseRecoveryKey(), 'get_database_recovery_key', {}],
+  [() => api.cloudStatus(), 'cloud_status', {}],
+  [
+    () => api.cloudRegister('https://s', 'a@b.c', 'pw'),
+    'cloud_register',
+    { serverUrl: 'https://s', email: 'a@b.c', password: 'pw' }
+  ],
+  [
+    () => api.cloudLogin('https://s', 'a@b.c', 'pw'),
+    'cloud_login',
+    { serverUrl: 'https://s', email: 'a@b.c', password: 'pw' }
+  ],
+  [() => api.cloudLogout(), 'cloud_logout', {}],
+  [() => api.cloudGetToken(), 'cloud_get_token', {}],
+  [() => api.cloudUploadSnapshot(), 'cloud_upload_snapshot', {}],
+  [() => api.cloudListSnapshots(), 'cloud_list_snapshots', {}],
+  [() => api.cloudDeleteSnapshot('id1'), 'cloud_delete_snapshot', { id: 'id1' }],
+  [() => api.cloudPrepareRestore('id1'), 'cloud_prepare_restore', { id: 'id1' }],
   [() => api.pickOpenPath({ title: 't' }), 'plugin:dialog|open', { options: { title: 't' } }],
   [
     () => api.exportMarkdown('dir'),

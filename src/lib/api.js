@@ -78,6 +78,17 @@ export const getDataLocation = () => invoke('get_data_location')
 export const setDataLocation = (location) => invoke('set_data_location', { location })
 export const unlockDatabase = (key) => invoke('unlock_database', { key })
 export const getDatabaseRecoveryKey = () => invoke('get_database_recovery_key')
+export const cloudStatus = () => invoke('cloud_status')
+export const cloudRegister = (serverUrl, email, password) =>
+  invoke('cloud_register', { serverUrl, email, password })
+export const cloudLogin = (serverUrl, email, password) =>
+  invoke('cloud_login', { serverUrl, email, password })
+export const cloudLogout = () => invoke('cloud_logout')
+export const cloudGetToken = () => invoke('cloud_get_token')
+export const cloudUploadSnapshot = () => invoke('cloud_upload_snapshot')
+export const cloudListSnapshots = () => invoke('cloud_list_snapshots')
+export const cloudDeleteSnapshot = (id) => invoke('cloud_delete_snapshot', { id })
+export const cloudPrepareRestore = (id) => invoke('cloud_prepare_restore', { id })
 export const pickOpenPath = (options) => invoke('plugin:dialog|open', { options })
 export const exportMarkdown = (destination, excludePrivate = false) =>
   invoke('export_markdown', { destination, excludePrivate })

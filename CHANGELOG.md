@@ -11,6 +11,14 @@ Notable 的版本更新记录。版本号与 `package.json`、`src-tauri/Cargo.t
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### 新增
+
+- 新增实验性云服务 `server/`（Rust axum + SQLite）：支持多用户注册/登录、设备令牌、端到端加密快照的上传/列表/下载/删除，以及可选的 OpenAI 兼容流式 AI 代理（`POST /v1/ai/chat/completions`，通过服务端环境变量配置上游）。
+- 云服务支持便携部署到 Linux：服务端改用 rustls（不依赖系统 OpenSSL/CA），提供 x86_64 Linux musl 静态二进制构建方式、`server/docker-compose.yml` 和 `server/notable-server.service` systemd 单元；`server/README.md` 提供完整 Linux 部署步骤（静态二进制、systemd、HTTPS 反代、AI 代理、备份升级与排障）。
+- 客户端设置页新增“云服务（实验）”分组：支持服务器地址、注册/登录/退出、立即备份、云端快照列表、下载并走现有导入预览恢复、删除快照、复制访问令牌；备份包使用从数据库恢复密钥派生的密钥做 AES-256-GCM 加密并以 tar 打包，服务端只保存密文。
+
 ## [0.3.4] - 2027-01-01
 
 ### 新增

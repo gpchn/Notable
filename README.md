@@ -1,6 +1,6 @@
 # Notable
 
-[![Version](https://img.shields.io/badge/version-0.3.4-blue)](https://github.com/gpchn/Notable)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/gpchn/Notable)
 [![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)](#install)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB)](https://tauri.app)
 [![Vue](https://img.shields.io/badge/Vue-3-42b883)](https://vuejs.org)
@@ -27,6 +27,7 @@ Notable 是一个面向 Windows 的本地优先个人知识工作台，把 Markd
   - [外部 Markdown 临时编辑](#外部-markdown-临时编辑)
   - [AI 配置](#ai-配置)
   - [已知限制](#已知限制)
+- [云服务部署（Linux）](#云服务部署linux)
 - [API](#api)
 - [更新日志](CHANGELOG.md)
 - [Maintainers](#maintainers)
@@ -40,6 +41,7 @@ Notable 是一个面向 Windows 的本地优先个人知识工作台，把 Markd
 - **AI 请求会离开本机**：内置 AI 助手和 AI 导学会把所需上下文发送到你在设置中配置的接口（OpenAI 兼容、Anthropic Messages 或 Gemini 原生协议）；联网搜索默认使用 Bing RSS 并抓取结果页面，也可选 Exa、Tavily、Brave Search、Serper 或自建 SearXNG，所选提供商的请求会发送到其服务地址。
 - **AI 可见性边界**：笔记树的私密子树（`private`）和单笔记 `allow` / `deny` 例外只控制应用内 AI、导学和 MCP 的检索/工具/上下文；磁盘上的数据库整体由 SQLCipher 加密，但同一 Windows 账户下能访问凭据管理器的程序仍可能取得密钥。
 - **MCP 默认关闭**：启用后只监听 `127.0.0.1` 随机端口，要求 Bearer Token 并校验 Host/Origin；写操作必须在 Notable 窗口内逐次确认，不暴露永久删除、清空回收站、导入导出、设置与凭据。
+- **实验性云服务（可选）**：`server/` 提供多用户注册登录、端到端加密快照备份/恢复和 OpenAI 兼容流式 AI 代理；服务端不保存数据库密钥、不解析快照密文，快照密钥由客户端从数据库恢复密钥派生。AI 请求会经服务端转发，云功能默认关闭，详见 `server/README.md`。
 - **外部链接与嵌入内容**：Markdown 中的外部 `http/https` 链接通过系统浏览器打开；笔记支持原样保存和渲染用户编写的 HTML、iframe 等嵌入内容（不做清洗）。
 - **导出数据包不包含凭据**：数据包只导出活跃知识数据，不包含 API Key、机器设置、AI 对话、导学历史或回收站内容；勾选“导出时排除私密区”时会省略对 AI 不可见的笔记并脱敏指向它们的链接。
 
@@ -47,7 +49,7 @@ Notable 是一个面向 Windows 的本地优先个人知识工作台，把 Markd
 
 Notable 的定位是给非开发者的“本地优先、开箱即用”一体化知识工作台：不追求插件生态，不绑定某一个云端 AI，也不做代码 Agent 或复杂编辑器。它把数据可迁移性（Markdown 数据包 + 稳定 UUID + 双向链接还原）、受控 AI 访问（隐藏隔离 + 写操作确认）和外部 Agent 连接（MCP）作为长期的数据层能力来维护。
 
-当前版本：`0.3.4`。更新内容见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：`0.4.0`。更新内容见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## Install
 
@@ -150,6 +152,7 @@ cargo clippy --all-targets -- -D warnings
 - **导入导出**：导出数据包、导入数据包预览、导入外部 `.md`。
 - **本地数据**：应用数据目录 / 安装目录切换、打开数据目录。
 - **数据库加密**：数据库已使用 SQLCipher 加密，可复制恢复密钥用于换机或重装系统后解锁。
+- **云服务（实验）**：服务器地址、注册/登录/退出、立即上传加密快照、查看/恢复/删除云端快照、复制云访问令牌；AI 代理地址为 `<服务器地址>/v1/ai`，可配合“自定义 OpenAI 兼容”提供商使用。
 - **外部连接（MCP）**：启用本地 MCP 服务、复制 stdio 配置、复制 HTTP Token、重新生成 Token。
 
 自动保存关闭时仍可手动保存；切换笔记、切到看板/AI 助手/AI 导学会先 flush 待保存内容，保存失败会停在原笔记；关闭标签或窗口时有未保存修改会弹窗选择“保存并关闭 / 不保存 / 取消”。
@@ -229,6 +232,20 @@ Notable.exe "C:\path\to\note.md"
 - AI 可见性边界不是加密；已有的旧对话会冻结历史但不会自动删除历史内容；私有子树和例外策略只作用于应用内 AI 与 MCP 过滤。
 - 外部 `.md` 临时编辑不会写入笔记链接索引；应用异常退出后，上次的临时记录会在下次启动时清理。
 - MCP HTTP 端点当前对 GET SSE 返回 405；只支持 stdio/HTTP POST JSON-RPC 的客户端可直接使用，强依赖 GET SSE 流的客户端可能需要额外适配。
+
+## 云服务部署（Linux）
+
+实验性云服务代码在 `server/`，完整的分步说明、Caddy/Nginx 配置、systemd、Docker Compose、AI 代理和排障见 **[server/README.md](server/README.md)**。
+
+最短路径（单文件静态二进制，约 6MB，无需运行时依赖）：
+
+1. 在本地把 `server/dist/notable-server-linux-x86_64` 和 `server/notable-server.service` 上传到 Linux 服务器。
+2. 服务器上创建 `notable` 系统用户和 `/opt/notable-server/data`，把二进制安装到 `/opt/notable-server/notable-server` 并 `chown -R notable:notable /opt/notable-server`。
+3. 安装 `notable-server.service` 到 `/etc/systemd/system/`，执行 `sudo systemctl enable --now notable-server`，用 `curl http://127.0.0.1:8787/health` 验证。
+4. 用 Caddy 或 Nginx 把 `https://你的域名` 反向代理到 `127.0.0.1:8787`（Nginx 注意 `client_max_body_size 100m` 和 `proxy_buffering off`），防火墙只开放 80/443。
+5. Notable 设置 → 云服务（实验）填写 `https://你的域名`，注册/登录后即可备份和恢复；启用 AI 代理时在服务器配置 `NOTABLE_AI_BASE_URL` / `NOTABLE_AI_API_KEY`，客户端在 AI 接口选择“自定义（OpenAI 兼容）”，地址填 `https://你的域名/v1/ai`，API Key 填云访问令牌。
+
+数据目录（默认 `/opt/notable-server/data`）包含 `server.db` 和 `blobs/`，备份/迁移需整体复制。
 
 ## API
 
