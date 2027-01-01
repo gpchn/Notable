@@ -8,7 +8,7 @@ import { AI_PROVIDERS, findProvider, providerRequiresKey } from '../lib/aiProvid
 import { SEARCH_PROVIDERS, findSearchProvider } from '../lib/searchProviders.js'
 import Icon from './Icon.vue'
 
-const provider = ref('deepseek')
+const provider = ref('notable')
 const baseUrl = ref('')
 const model = ref('')
 const apiKey = ref('')
@@ -18,6 +18,7 @@ const hasSavedKey = computed(
   () => state.aiConfig.provider === provider.value && state.aiConfig.has_key
 )
 const aiStatusLabel = computed(() => {
+  if (provider.value === 'notable') return hasSavedKey.value ? '已登录' : '未登录'
   if (!keyRequired.value) return '无需 Key'
   return hasSavedKey.value ? '已配置' : '未配置'
 })
@@ -81,11 +82,44 @@ const mcpConfig = ref({ enabled: false, port: 0, token: '', http_url: '', stdio_
 const mcpEnabled = ref(false)
 const mcpBusy = ref(false)
 const cloud = ref({ server_url: '', email: '', logged_in: false, last_backup_at: 0 })
-const cloudServerUrl = ref('')
+const cloudServerUrl = ref('https://notable.252123.xyz')
 const cloudEmail = ref('')
 const cloudPassword = ref('')
 const cloudSnapshots = ref([])
 const cloudBusy = ref(false)
+const quota = ref(null)
+const quotaLoading = ref(false)
+const quotaError = ref('')
+const quotaSupported = computed(() =>
+  ['notable', 'deepseek', 'siliconflow'].includes(provider.value)
+)
+let quotaSeq = 0
+
+async function loadQuota() {
+  const target = provider.value
+  if (!['notable', 'deepseek', 'siliconflow'].includes(target)) {
+    quota.value = null
+    quotaError.value = ''
+    quotaLoading.value = false
+    return
+  }
+  const seq = ++quotaSeq
+  quotaLoading.value = true
+  quotaError.value = ''
+  try {
+    const res = await api.getAiQuota(target)
+    if (seq === quotaSeq) quota.value = res
+  } catch (e) {
+    if (seq === quotaSeq) {
+      quota.value = null
+      quotaError.value = String(e)
+    }
+  } finally {
+    if (seq === quotaSeq) quotaLoading.value = false
+  }
+}
+
+const formatQuotaNumber = (value) => Number(value || 0).toLocaleString()
 let noticeTimer = null
 let unlistenExport = null
 const exportIndeterminate = computed(() => exportProgress.value.total <= 0)
@@ -247,6 +281,7 @@ onMounted(async () => {
   }
   await loadMcpConfig()
   await loadCloudStatus()
+  loadQuota()
 })
 
 async function loadCloudStatus() {
@@ -271,6 +306,12 @@ async function loadCloudSnapshots() {
   }
 }
 
+async function refreshAiConfigState() {
+  try {
+    state.aiConfig = await api.getAiConfig()
+  } catch {}
+}
+
 async function cloudAuth(register) {
   if (cloudBusy.value) return
   cloudBusy.value = true
@@ -280,6 +321,8 @@ async function cloudAuth(register) {
     cloud.value = await fn(cloudServerUrl.value, cloudEmail.value, cloudPassword.value)
     cloudPassword.value = ''
     await loadCloudSnapshots()
+    await refreshAiConfigState()
+    await loadQuota()
     showNotice(register ? '注册成功并已登录' : '登录成功')
   } catch (e) {
     error.value = String(e)
@@ -298,6 +341,8 @@ async function cloudLogoutNow() {
   try {
     cloud.value = await api.cloudLogout()
     cloudSnapshots.value = []
+    await refreshAiConfigState()
+    await loadQuota()
     showNotice('已退出云服务')
   } catch (e) {
     error.value = String(e)
@@ -512,6 +557,7 @@ async function applyAiKey() {
     await api.saveApiKey(provider.value, key)
     apiKey.value = ''
     state.aiConfig = await api.getAiConfig()
+    await loadQuota()
   } catch (e) {
     error.value = String(e)
   }
@@ -605,6 +651,7 @@ const clearKey = () =>
     await api.saveApiKey(provider.value, '')
     apiKey.value = ''
     state.aiConfig = await api.getAiConfig()
+    await loadQuota()
     showNotice('已清除')
   })
 
@@ -620,6 +667,7 @@ function onProviderChange(e) {
   aiTimer = null
   aiDirty = false
   applyAiConfig()
+  loadQuota()
 }
 
 function onSearchProviderChange(e) {
@@ -784,12 +832,20 @@ async function openDataDir() {
               <label for="ai-provider">接口提供商</label>
               <select
                 id="ai-provider"
-                :class="{ 'setting-modified': aiProviderModified }"
+                :class="{
+                  'setting-modified': aiProviderModified,
+                  'provider-notable': provider === 'notable'
+                }"
                 :value="provider"
                 :disabled="saving"
                 @change="onProviderChange"
               >
-                <option v-for="p in AI_PROVIDERS" :key="p.id" :value="p.id">
+                <option
+                  v-for="p in AI_PROVIDERS"
+                  :key="p.id"
+                  :value="p.id"
+                  :class="{ 'provider-option-notable': p.id === 'notable' }"
+                >
                   {{ p.name }}
                 </option>
               </select>
@@ -819,22 +875,49 @@ async function openDataDir() {
               @change="flushAiConfig"
             />
           </div>
-          <div class="settings-field">
-            <label for="ai-key">API Key</label>
-            <input
-              id="ai-key"
-              v-model="apiKey"
-              :class="{ 'setting-modified': aiKeyModified }"
-              type="password"
-              autocomplete="off"
-              :placeholder="keyRequired ? '留空则保持不变' : '本地 / 自定义服务可留空'"
-              @change="applyAiKey"
-              @keydown.enter.prevent="applyAiKey"
-            />
-          </div>
-          <div v-if="hasSavedKey" class="settings-field-actions">
-            <button class="settings-btn danger" :disabled="saving" @click="clearKey">
-              <Icon name="trash" :size="13" /> 清除已保存的 Key
+          <template v-if="provider !== 'notable'">
+            <div class="settings-field">
+              <label for="ai-key">API Key</label>
+              <input
+                id="ai-key"
+                v-model="apiKey"
+                :class="{ 'setting-modified': aiKeyModified }"
+                type="password"
+                autocomplete="off"
+                :placeholder="keyRequired ? '留空则保持不变' : '本地 / 自定义服务可留空'"
+                @change="applyAiKey"
+                @keydown.enter.prevent="applyAiKey"
+              />
+            </div>
+            <div v-if="hasSavedKey" class="settings-field-actions">
+              <button class="settings-btn danger" :disabled="saving" @click="clearKey">
+                <Icon name="trash" :size="13" /> 清除已保存的 Key
+              </button>
+            </div>
+          </template>
+          <div v-if="quotaSupported" class="settings-row ai-quota-row">
+            <span class="settings-field-label">
+              <template v-if="quotaLoading">查询额度中…</template>
+              <template v-else-if="quotaError">额度查询失败：{{ quotaError }}</template>
+              <template v-else-if="quota">
+                <template v-if="quota.kind === 'tokens'">
+                  {{ quota.provider === 'notable' ? 'Notable AI' : quota.provider }} 今日额度：剩余
+                  {{ formatQuotaNumber(quota.remaining) }} /
+                  {{ formatQuotaNumber(quota.limit) }} tokens（已用
+                  {{ formatQuotaNumber(quota.used) }}）
+                </template>
+                <template v-else>
+                  {{ quota.provider === 'deepseek' ? 'DeepSeek' : '硅基流动' }} 余额：{{
+                    quota.currency
+                  }}
+                  {{ quota.balance
+                  }}<template v-if="quota.detail">（{{ quota.detail }}）</template>
+                </template>
+              </template>
+              <template v-else>尚未查询额度</template>
+            </span>
+            <button class="settings-btn" :disabled="quotaLoading" @click="loadQuota">
+              <Icon name="restore" :size="13" /> {{ quotaLoading ? '查询中…' : '刷新额度' }}
             </button>
           </div>
         </div>
@@ -1189,7 +1272,7 @@ async function openDataDir() {
                 id="cloud-server"
                 v-model="cloudServerUrl"
                 autocomplete="off"
-                placeholder="http://127.0.0.1:8787"
+                placeholder="https://notable.252123.xyz"
               />
             </div>
             <div class="settings-field">

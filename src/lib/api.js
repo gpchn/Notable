@@ -89,6 +89,7 @@ export const cloudUploadSnapshot = () => invoke('cloud_upload_snapshot')
 export const cloudListSnapshots = () => invoke('cloud_list_snapshots')
 export const cloudDeleteSnapshot = (id) => invoke('cloud_delete_snapshot', { id })
 export const cloudPrepareRestore = (id) => invoke('cloud_prepare_restore', { id })
+export const getAiQuota = (provider) => invoke('get_ai_quota', { provider })
 export const pickOpenPath = (options) => invoke('plugin:dialog|open', { options })
 export const exportMarkdown = (destination, excludePrivate = false) =>
   invoke('export_markdown', { destination, excludePrivate })

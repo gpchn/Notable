@@ -10,5 +10,7 @@ services:
       NOTABLE_BIND: 0.0.0.0:8787
       NOTABLE_DATA_DIR: /data
       NOTABLE_SNAPSHOT_RETENTION: "10"
+      # 管理后台 /admin 的访问令牌；不设置时会自动生成并打印在启动日志中
+      # NOTABLE_ADMIN_TOKEN: change-me
       # NOTABLE_AI_BASE_URL: https://api.deepseek.com/v1
       # NOTABLE_AI_API_KEY: sk-...

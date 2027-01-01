@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notable Server 管理</title>
+<style>
+:root{--bg:#282c34;--panel:#21252b;--panel-2:#2c313a;--input:#1e2227;--ink:#d7dae0;--muted:#7f848e;--border:#3a3f4b;--accent:#61afef;--danger:#e06c75;--ok:#98c379}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}
+a{color:var(--accent)}
+.wrap{max-width:1080px;margin:0 auto;padding:24px}
+.head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+.head h1{margin:0;font-size:20px;font-weight:600}
+button{background:var(--panel-2);color:var(--ink);border:1px solid var(--border);padding:8px 14px;cursor:pointer;font:inherit}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#1e2227;font-weight:600}
+button.danger{color:var(--danger)}
+input,select{background:var(--input);border:1px solid var(--border);color:var(--ink);padding:8px 10px;font:inherit;width:100%}
+input:focus{outline:none;border-color:var(--accent)}
+label{display:block;color:var(--muted);font-size:12px;margin-bottom:4px}
+.panel{background:var(--panel);border:1px solid var(--border);padding:16px;margin-bottom:16px}
+.panel h2{margin:0 0 14px;font-size:15px;font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.stat{background:var(--panel);border:1px solid var(--border);padding:14px}
+.stat .label{color:var(--muted);font-size:12px}
+.stat .value{font-size:22px;font-weight:600;margin-top:4px}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;align-items:end}
+.check{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:14px;margin-top:6px}
+.check input{width:auto}
+.actions{display:flex;gap:10px;align-items:center;margin-top:14px;flex-wrap:wrap}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
+th{color:var(--muted);font-weight:500}
+td.mono{font-family:"Cascadia Code",Consolas,monospace}
+.msg{font-size:13px;color:var(--muted)}
+.msg.error{color:var(--danger)}
+.msg.ok{color:var(--ok)}
+.hidden{display:none}
+.login{max-width:420px;margin:80px auto}
+.login .panel{display:flex;flex-direction:column;gap:12px}
+@media(max-width:720px){table{display:block;overflow-x:auto}}
+</style>
+</head>
+<body>
+<div id="login" class="wrap login">
+  <div class="panel">
+    <h2>Notable Server 管理</h2>
+    <div>
+      <label for="token">管理令牌</label>
+      <input id="token" type="password" autocomplete="off" placeholder="NOTABLE_ADMIN_TOKEN 或启动日志中的 token">
+    </div>
+    <button id="loginBtn" class="primary">进入管理</button>
+    <div id="loginMsg" class="msg error"></div>
+  </div>
+</div>
+
+<div id="app" class="wrap hidden">
+  <div class="head">
+    <h1>Notable Server 管理</h1>
+    <div>
+      <button id="refreshBtn">刷新</button>
+      <button id="logoutBtn">退出</button>
+    </div>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="label">用户</div><div class="value" id="statUsers">-</div></div>
+    <div class="stat"><div class="label">设备</div><div class="value" id="statDevices">-</div></div>
+    <div class="stat"><div class="label">快照</div><div class="value" id="statSnapshots">-</div></div>
+    <div class="stat"><div class="label">今日 Token 用量</div><div class="value" id="statTokens">-</div></div>
+  </div>
+
+  <div class="panel" style="margin-top:16px">
+    <h2>设置</h2>
+    <div class="form-grid">
+      <div style="grid-column:1/-1">
+        <label for="aiBase">AI 上游地址（OpenAI 兼容根地址，留空关闭 AI 代理）</label>
+        <input id="aiBase" autocomplete="off" placeholder="https://api.deepseek.com/v1">
+      </div>
+      <div>
+        <label for="aiKey">AI 上游 API Key</label>
+        <input id="aiKey" type="password" autocomplete="off" placeholder="输入新 Key">
+        <label class="check"><input id="clearAiKey" type="checkbox"> 清除已保存的 Key</label>
+      </div>
+      <div>
+        <label for="dailyQuota">每用户每日 Token 额度</label>
+        <input id="dailyQuota" type="number" min="1" step="1000">
+      </div>
+      <div>
+        <label for="retention">每用户快照保留数量</label>
+        <input id="retention" type="number" min="1" step="1">
+      </div>
+      <div>
+        <label>注册</label>
+        <label class="check"><input id="allowRegistration" type="checkbox"> 允许新用户注册</label>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="saveBtn" class="primary">保存设置</button>
+      <span id="settingsMsg" class="msg"></span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>用户</h2>
+    <table>
+      <thead><tr><th>ID</th><th>邮箱</th><th>创建时间</th><th>设备</th><th>快照</th><th>今日 Tokens</th><th>今日请求</th><th>操作</th></tr></thead>
+      <tbody id="usersBody"></tbody>
+    </table>
+    <div id="usersMsg" class="msg" style="margin-top:10px"></div>
+  </div>
+</div>
+
+<script>
+const tokenKey = 'notable_admin_token'
+const $ = (id) => document.getElementById(id)
+let state = null
+
+function getToken() { return localStorage.getItem(tokenKey) || '' }
+function setToken(token) { token ? localStorage.setItem(tokenKey, token) : localStorage.removeItem(tokenKey) }
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]))
+}
+function fmtTime(ms) {
+  if (!ms) return '-'
+  return new Date(ms).toLocaleString()
+}
+function fmtNum(n) {
+  return Number(n || 0).toLocaleString()
+}
+
+async function api(path, options = {}) {
+  const headers = Object.assign({}, options.headers || {})
+  const token = getToken()
+  if (token) headers['Authorization'] = 'Bearer ' + token
+  if (options.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json'
+  const resp = await fetch(path, Object.assign({}, options, { headers }))
+  if (resp.status === 401) {
+    showLogin('管理令牌无效，请重新输入')
+    throw new Error('unauthorized')
+  }
+  if (!resp.ok) {
+    let message = '请求失败：' + resp.status
+    try {
+      const data = await resp.json()
+      if (data && data.error) message = data.error
+    } catch {}
+    throw new Error(message)
+  }
+  if (resp.status === 204) return null
+  const type = resp.headers.get('content-type') || ''
+  return type.includes('json') ? resp.json() : resp.text()
+}
+
+function showLogin(message = '') {
+  $('login').classList.remove('hidden')
+  $('app').classList.add('hidden')
+  $('loginMsg').textContent = message
+}
+function showApp() {
+  $('login').classList.add('hidden')
+  $('app').classList.remove('hidden')
+}
+
+function render(data) {
+  state = data
+  $('statUsers').textContent = fmtNum(data.stats.users)
+  $('statDevices').textContent = fmtNum(data.stats.devices)
+  $('statSnapshots').textContent = fmtNum(data.stats.snapshots)
+  $('statTokens').textContent = fmtNum(data.stats.tokens_today)
+  const s = data.settings
+  $('aiBase').value = s.ai_base_url || ''
+  $('aiKey').value = ''
+  $('aiKey').placeholder = s.has_ai_api_key ? '已配置，留空保持不变' : '未配置'
+  $('clearAiKey').checked = false
+  $('dailyQuota').value = s.daily_token_quota
+  $('retention').value = s.snapshot_retention
+  $('allowRegistration').checked = Boolean(s.allow_registration)
+  const rows = (data.users || []).map((u) => `
+    <tr>
+      <td>${esc(u.id)}</td>
+      <td>${esc(u.email)}</td>
+      <td>${esc(fmtTime(u.created_at))}</td>
+      <td>${fmtNum(u.devices)}</td>
+      <td>${fmtNum(u.snapshots)}</td>
+      <td>${fmtNum(u.tokens_today)}</td>
+      <td>${fmtNum(u.requests_today)}</td>
+      <td><button class="danger" data-delete="${esc(u.id)}" data-email="${esc(u.email)}">删除</button></td>
+    </tr>`).join('')
+  $('usersBody').innerHTML = rows || '<tr><td colspan="8" class="msg">暂无用户</td></tr>'
+}
+
+async function loadOverview() {
+  try {
+    const data = await api('/admin/api/overview')
+    render(data)
+    showApp()
+  } catch (e) {
+    if (e.message !== 'unauthorized') $('loginMsg').textContent = e.message
+  }
+}
+
+$('loginBtn').addEventListener('click', async () => {
+  const token = $('token').value.trim()
+  if (!token) { $('loginMsg').textContent = '请输入管理令牌'; return }
+  setToken(token)
+  await loadOverview()
+})
+$('token').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('loginBtn').click() })
+$('logoutBtn').addEventListener('click', () => { setToken(''); showLogin() })
+$('refreshBtn').addEventListener('click', loadOverview)
+
+$('saveBtn').addEventListener('click', async () => {
+  const msg = $('settingsMsg')
+  msg.className = 'msg'
+  msg.textContent = '保存中…'
+  try {
+    const body = {
+      ai_base_url: $('aiBase').value.trim(),
+      ai_api_key: $('aiKey').value.trim() || null,
+      clear_ai_api_key: $('clearAiKey').checked,
+      daily_token_quota: Number($('dailyQuota').value),
+      snapshot_retention: Number($('retention').value),
+      allow_registration: $('allowRegistration').checked
+    }
+    const data = await api('/admin/api/settings', { method: 'PUT', body: JSON.stringify(body) })
+    render(data)
+    msg.className = 'msg ok'
+    msg.textContent = '已保存'
+    setTimeout(() => { msg.textContent = '' }, 2500)
+  } catch (e) {
+    msg.className = 'msg error'
+    msg.textContent = e.message
+  }
+})
+
+$('usersBody').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-delete]')
+  if (!btn) return
+  const id = btn.dataset.delete
+  const email = btn.dataset.email
+  if (!confirm(`删除用户 ${email} 及其全部快照、设备与用量记录？此操作不可恢复。`)) return
+  const msg = $('usersMsg')
+  msg.className = 'msg'
+  msg.textContent = '删除中…'
+  try {
+    await api('/admin/api/users/' + encodeURIComponent(id), { method: 'DELETE' })
+    await loadOverview()
+    msg.className = 'msg ok'
+    msg.textContent = '已删除'
+    setTimeout(() => { msg.textContent = '' }, 2500)
+  } catch (e) {
+    msg.className = 'msg error'
+    msg.textContent = e.message
+  }
+})
+
+window.addEventListener('load', () => {
+  if (getToken()) loadOverview()
+  else showLogin()
+})
+</script>
+</body>
+</html>

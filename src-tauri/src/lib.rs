@@ -57,8 +57,8 @@ const KEY_SERVICE: &str = "notable";
 const EXA_KEY_USER: &str = "exa_api_key";
 const DB_KEY_USER: &str = "db_encryption_key";
 const DB_LOCKED_PREFIX: &str = "数据库已锁定";
-const DEFAULT_AI_PROVIDER: &str = "deepseek";
-const DEFAULT_AI_BASE: &str = "https://api.deepseek.com/v1";
+const DEFAULT_AI_PROVIDER: &str = "notable";
+const DEFAULT_AI_BASE: &str = "https://notable.252123.xyz/v1/ai";
 const DEFAULT_AI_MODEL: &str = "deepseek-chat";
 
 fn ai_setting(conn: &Connection, key: &str, default: &str) -> String {
@@ -139,6 +139,9 @@ fn ai_key_entry(provider: &str) -> Result<keyring::Entry, String> {
 }
 
 fn ai_key(provider: &str) -> Option<String> {
+    if provider == "notable" {
+        return cloud::stored_token();
+    }
     ai_key_entry(provider)
         .ok()
         .and_then(|e| e.get_password().ok())
@@ -918,6 +921,9 @@ fn save_ai_config(
 #[tauri::command]
 fn save_api_key(provider: String, key: String) -> Result<(), String> {
     let provider = ai::normalize_provider(&provider)?;
+    if provider == "notable" {
+        return Err("Notable AI 使用云访问令牌，无需单独配置 API Key".into());
+    }
     let entry = ai_key_entry(&provider)?;
     if key.trim().is_empty() {
         let _ = entry.delete_credential();
@@ -1385,6 +1391,9 @@ fn load_ai_settings(state: &State<'_, AppState>) -> Result<AiSettings, String> {
     };
     let key = ai_key(&provider);
     if ai::requires_key(&provider) && key.is_none() {
+        if provider == "notable" {
+            return Err("Notable AI 需要先登录云服务，请到「设置 → 云服务（实验）」登录。".to_string());
+        }
         return Err("未配置 AI API Key，请点左下角「设置」填写。".to_string());
     }
     Ok(AiSettings {
@@ -1909,6 +1918,7 @@ pub fn run() {
             cloud::cloud_list_snapshots,
             cloud::cloud_delete_snapshot,
             cloud::cloud_prepare_restore,
+            cloud::get_ai_quota,
             export_markdown,
             preview_import_package,
             apply_import_package,

@@ -29,22 +29,34 @@ scp server/notable-server.service user@你的服务器IP:/tmp/notable-server.ser
 
 ### 2. 在服务器上安装
 
-登录服务器（以下命令以 `/opt/notable-server` 为安装目录）：
+登录服务器，直接把二进制放到任意你有写权限的目录即可，例如用当前登录用户的 `~/notable-server`（**不需要新建系统用户**）：
 
 ```bash
-sudo useradd --system --home-dir /opt/notable-server --shell /usr/sbin/nologin notable
+mkdir -p ~/notable-server/data
+install -m 0755 /tmp/notable-server ~/notable-server/notable-server
+```
+
+如果想统一放在 `/opt/notable-server`，也可以不新建用户、改用已有用户运行，只需让该用户拥有目录：
+
+```bash
 sudo mkdir -p /opt/notable-server/data
 sudo install -m 0755 /tmp/notable-server /opt/notable-server/notable-server
-sudo chown -R notable:notable /opt/notable-server
+sudo chown -R "$USER":"$USER" /opt/notable-server
 ```
 
 此时可以先手动试运行一次确认能启动（`Ctrl+C` 退出）：
 
 ```bash
-sudo -u notable env \
-  NOTABLE_BIND=127.0.0.1:8787 \
-  NOTABLE_DATA_DIR=/opt/notable-server/data \
-  /opt/notable-server/notable-server
+NOTABLE_BIND=127.0.0.1:8787 \
+NOTABLE_DATA_DIR=~/notable-server/data \
+~/notable-server/notable-server
+```
+
+不用 systemd 也可以直接后台运行：
+
+```bash
+nohup env NOTABLE_BIND=127.0.0.1:8787 NOTABLE_DATA_DIR=~/notable-server/data \
+  ~/notable-server/notable-server >~/notable-server/server.log 2>&1 &
 ```
 
 另开一个终端验证：
@@ -54,7 +66,9 @@ curl http://127.0.0.1:8787/health
 # 返回 {"status":"ok"} 即正常
 ```
 
-### 3. 用 systemd 开机自启
+### 3. 用 systemd 开机自启（可选）
+
+`server/notable-server.service` 默认按 `notable` 用户、`/opt/notable-server` 目录编写。如果不新建 `notable` 用户，请先修改 unit 里的 `User=`/`Group=`（改成你的现有用户名和组）以及 `WorkingDirectory`/`ExecStart`/`NOTABLE_DATA_DIR` 路径，或删除 `User=`/`Group=` 让服务以 root 运行（不推荐）。
 
 ```bash
 sudo cp /tmp/notable-server.service /etc/systemd/system/notable-server.service
@@ -69,7 +83,7 @@ sudo systemctl status notable-server
 journalctl -u notable-server -f
 ```
 
-服务默认只监听 `127.0.0.1:8787`，数据目录是 `/opt/notable-server/data`（包含 `server.db` 和 `blobs/`）。
+服务默认只监听 `127.0.0.1:8787`，数据目录包含 `server.db` 和 `blobs/`（按上面的示例分别是 `~/notable-server/data` 或 `/opt/notable-server/data`）。
 
 ### 4. 配置 HTTPS 反向代理
 
@@ -136,7 +150,7 @@ sudo ufw allow 443/tcp
 ### 5. 在 Notable 客户端中配置
 
 1. 打开 Notable → 设置 → **云服务（实验）**。
-2. 服务器地址填 `https://api.example.com`（本地测试可填 `http://127.0.0.1:8787`）。
+2. 服务器地址默认已填 `https://notable.252123.xyz`，部署自己的服务器时改成你的地址 `https://api.example.com`（本地测试可填 `http://127.0.0.1:8787`）。
 3. 填写邮箱和密码（至少 8 位），点击 **注册**；已有账号点击 **登录**。
 4. 登录后点击 **立即备份** 上传第一份加密快照；列表里会显示快照时间、大小和哈希。
 5. 需要恢复时点击某条快照的 **恢复**：客户端会下载并解密快照，然后自动填入“导入导出”分组的导入预览，确认冲突处理后再点“确认导入”。
@@ -168,11 +182,10 @@ sudo systemctl restart notable-server
 
 客户端配置：
 
-1. 设置 → **AI 接口** → 接口提供商选择 **自定义（OpenAI 兼容）**。
-2. 接口地址填 `https://api.example.com/v1/ai`。
-3. 模型填上游实际模型名，例如 `deepseek-chat`。
-4. API Key 填上一步在“云服务（实验）”里 **复制访问令牌** 得到的令牌。
-5. 保存后即可正常使用 AI 助手、导学、流式输出和工具调用。
+1. 设置 → **AI 接口** 默认提供商就是置顶的 **Notable AI**，会自动使用云服务访问令牌，不需要单独复制/填写 API Key。
+2. 官方服务默认接口地址为 `https://notable.252123.xyz/v1/ai`；如果部署自己的服务器，把接口地址改成 `https://你的域名/v1/ai`，模型填上游实际模型名，例如 `deepseek-chat`。
+3. 使用前先在设置 → **云服务（实验）** 登录云账号。
+4. 保存后即可正常使用 AI 助手、导学、流式输出和工具调用。
 
 未配置 `NOTABLE_AI_BASE_URL` 时，`/v1/ai/chat/completions` 返回 503，不影响备份功能。
 
@@ -203,9 +216,40 @@ sudo systemctl start notable-server
 - 客户端提示无法连接：确认服务器地址带 `https://`、证书域名匹配、防火墙放行 443。
 - 登录 401：检查邮箱/密码；注册要求密码至少 8 位。
 
-## 二、Docker Compose 部署
+## 二、Docker 部署
 
-服务器已安装 Docker 和 Compose 插件时，进入仓库的 `server/` 目录：
+### 方式 A：用 Docker 跑预构建二进制（不需要编译，推荐）
+
+完全不需要 Rust 工具链和源码，只需要两个文件放到服务器同一目录：
+
+```text
+notable-server/
+├── notable-server-linux-x86_64   # 来自本地 server/dist/notable-server-linux-x86_64
+└── docker-compose.prebuilt.yml
+```
+
+`docker-compose.prebuilt.yml` 使用官方 `alpine:3.20` 镜像，把静态二进制只读挂载进容器运行；构建静态二进制时已经使用 musl，不依赖 Alpine 里的任何库。
+
+服务器上执行：
+
+```bash
+cd notable-server
+chmod +x notable-server-linux-x86_64
+mkdir -p data
+docker compose -f docker-compose.prebuilt.yml up -d
+docker compose -f docker-compose.prebuilt.yml logs -f
+curl http://127.0.0.1:8787/health
+```
+
+这个方式没有 `docker build`/`cargo build`，只需要 `docker compose up -d` 拉取 `alpine:3.20` 并启动容器。数据在 `./data`（容器内 `/data`）。
+
+配置 AI 代理：编辑 `docker-compose.prebuilt.yml` 的 `environment` 取消 `NOTABLE_AI_BASE_URL` / `NOTABLE_AI_API_KEY` 注释后执行 `docker compose -f docker-compose.prebuilt.yml up -d`。反向代理的 Caddy/Nginx 配置与上一节相同。
+
+> 如果想把预构建二进制做成独立镜像，也可以另写一个 `FROM scratch` 的 Dockerfile 只 `COPY notable-server-linux-x86_64 /notable-server`；上面的 Compose 方式连这步都省了。
+
+### 方式 B：从源码构建 Docker 镜像
+
+服务器已安装 Docker 和 Compose 插件，并且能访问 crates.io 时，上传 `server/` 目录中的 `Dockerfile`、`docker-compose.yml`、`Cargo.toml`、`Cargo.lock`、`src/main.rs`：
 
 ```bash
 cd server
@@ -213,6 +257,7 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
+- 首次会编译 Rust 依赖，耗时几分钟，需要服务器有足够内存/CPU；不需要编译时优先用方式 A。
 - 默认只把端口绑定到宿主机 `127.0.0.1:8787`，公网访问同样建议在前面放 Caddy/Nginx。
 - 数据挂载在 `server/data/`（容器内 `/data`），备份/迁移复制该目录即可。
 - 修改 `docker-compose.yml` 里的 `environment` 可设置 `NOTABLE_AI_BASE_URL`、`NOTABLE_AI_API_KEY` 等变量，改完执行 `docker compose up -d` 重建容器。
@@ -237,18 +282,42 @@ server/target/x86_64-unknown-linux-musl/release/notable-server
 
 可以复制为 `server/dist/notable-server-linux-x86_64` 后按第一节上传。服务端使用 rustls + 内置 webpki 根证书，不依赖系统 OpenSSL 或 CA 文件，因此静态二进制在极小系统（包括 Alpine）中也能直接运行。
 
-## 四、环境变量
+## 四、管理后台（Web UI）
+
+服务端内置管理页面，访问 `http://127.0.0.1:8787/admin`（通过反代/Cloudflare Tunnel 后为 `https://你的域名/admin`）。
+
+### 登录令牌
+
+管理接口使用独立的 Bearer 管理令牌：
+
+- 推荐在部署环境变量中设置 `NOTABLE_ADMIN_TOKEN`
+- 如果不设置，首次启动会自动生成并存入数据库，同时在启动日志打印一次 `admin token: ...`（`journalctl -u notable-server` 或 `docker compose logs` 查看）
+
+页面上输入令牌即可进入，令牌保存在浏览器 localStorage；退出会清除。
+
+### 管理功能
+
+- 查看统计：用户数、设备数、快照数、今日 Token 总用量
+- AI 上游配置：`AI 上游地址`（OpenAI 兼容根地址，留空即关闭 AI 代理）和 `AI 上游 API Key`（支持覆盖或清除已保存的 Key）
+- 设置每用户每日 Token 额度（默认 `1,000,000` tokens/天，超出后 AI 代理返回 429 并提示额度用完；流式请求解析上游 `usage`，缺失时按请求/响应长度估算）
+- 设置每用户快照保留数量（默认 10）、是否允许新用户注册
+- 用户列表：邮箱、创建时间、设备数、快照数、今日用量，支持删除用户（同时删除设备、快照文件和用量记录）
+
+管理接口位于 `/admin/api/overview`、`/admin/api/settings`（PUT）、`/admin/api/users/:id`（DELETE），均要求 `Authorization: Bearer <管理令牌>`。
+
+## 五、环境变量
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `NOTABLE_BIND` | `127.0.0.1:8787` | 监听地址；容器内使用 `0.0.0.0:8787` |
 | `NOTABLE_DATA_DIR` | `data` | SQLite 与 blob 数据目录 |
 | `NOTABLE_MAX_SNAPSHOT_BYTES` | `104857600` | 单个快照上传上限（100MB） |
-| `NOTABLE_SNAPSHOT_RETENTION` | `10` | 每个用户保留的最近快照数量 |
-| `NOTABLE_AI_BASE_URL` | 未设置 | AI 代理上游的 OpenAI 兼容根地址，如 `https://api.deepseek.com/v1`；未设置时 AI 代理返回 503 |
-| `NOTABLE_AI_API_KEY` | 未设置 | AI 代理上游 API Key |
+| `NOTABLE_SNAPSHOT_RETENTION` | `10` | 首次启动时写入数据库的默认快照保留数量（之后以管理后台设置为准） |
+| `NOTABLE_ADMIN_TOKEN` | 自动生成 | 管理后台 `/admin` 的访问令牌；未设置时自动生成并存库，启动日志打印 |
+| `NOTABLE_AI_BASE_URL` | 未设置 | 首次启动时写入数据库的 AI 上游 OpenAI 兼容根地址；之后以管理后台设置为准；留空时 AI 代理返回 503 |
+| `NOTABLE_AI_API_KEY` | 未设置 | 首次启动时写入数据库的 AI 上游 API Key；之后以管理后台设置为准 |
 
-## 五、接口
+## 六、接口
 
 认证：
 
@@ -265,11 +334,12 @@ server/target/x86_64-unknown-linux-musl/release/notable-server
 
 AI 代理（Bearer token）：
 
-- `POST /v1/ai/chat/completions`：请求体与 OpenAI `/chat/completions` 相同，透传上游响应（含 SSE 流式）；未配置上游时返回 503。
+- `POST /v1/ai/chat/completions`：请求体与 OpenAI `/chat/completions` 相同，透传上游响应（含 SSE 流式）；未配置上游时返回 503；今日额度用完时返回 429
+- `GET /v1/me/quota`：返回 `{ used, limit, remaining, period: "day", reset_at }`（Notable AI 客户端额度显示使用）
 
 `GET /health` 返回 `{ "status": "ok" }`。
 
-## 六、本地开发与说明
+## 七、本地开发与说明
 
 本地运行（默认监听 `127.0.0.1:8787`，数据保存在当前目录 `data/`）：
 

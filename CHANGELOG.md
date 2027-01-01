@@ -11,12 +11,21 @@ Notable 的版本更新记录。版本号与 `package.json`、`src-tauri/Cargo.t
 
 ## [Unreleased]
 
+### 新增
+
+- AI 接口设置页新增 API 额度显示：Notable AI 显示每用户每日 Token 已用/上限/剩余，DeepSeek 显示账户余额（`/user/balance`），硅基流动显示账户余额（`/v1/user/info`），支持手动刷新。
+- 服务端新增按用户每日 Token 用量统计与额度限制（默认 `1,000,000` tokens/天，超出返回 429），新增 `GET /v1/me/quota`；服务端内置 `/admin` Web 管理后台，可配置 AI 上游地址/Key、每日 Token 额度、快照保留数量、注册开关，查看统计和用户并删除用户。
+
+### 变更
+
+- 新增置顶的默认 AI 提供商 **Notable AI**：接口地址 `https://notable.252123.xyz/v1/ai`，复用云服务访问令牌自动鉴权，设置页不再显示单独的 API Key 输入框，选中时下拉框使用蓝色高亮样式；未登录云服务时请求会提示先登录。客户端默认服务器地址改为 `https://notable.252123.xyz`。
+
 ## [0.4.0] - 2027-01-01
 
 ### 新增
 
 - 新增实验性云服务 `server/`（Rust axum + SQLite）：支持多用户注册/登录、设备令牌、端到端加密快照的上传/列表/下载/删除，以及可选的 OpenAI 兼容流式 AI 代理（`POST /v1/ai/chat/completions`，通过服务端环境变量配置上游）。
-- 云服务支持便携部署到 Linux：服务端改用 rustls（不依赖系统 OpenSSL/CA），提供 x86_64 Linux musl 静态二进制构建方式、`server/docker-compose.yml` 和 `server/notable-server.service` systemd 单元；`server/README.md` 提供完整 Linux 部署步骤（静态二进制、systemd、HTTPS 反代、AI 代理、备份升级与排障）。
+- 云服务支持便携部署到 Linux：服务端改用 rustls（不依赖系统 OpenSSL/CA），提供 x86_64 Linux musl 静态二进制构建方式、`server/docker-compose.yml` 和 `server/notable-server.service` systemd 单元；`server/README.md` 提供完整 Linux 部署步骤（静态二进制、systemd、HTTPS 反代、AI 代理、备份升级与排障），并新增 `server/docker-compose.prebuilt.yml`：Docker 直接挂载预构建静态二进制运行，无需源码编译。
 - 客户端设置页新增“云服务（实验）”分组：支持服务器地址、注册/登录/退出、立即备份、云端快照列表、下载并走现有导入预览恢复、删除快照、复制访问令牌；备份包使用从数据库恢复密钥派生的密钥做 AES-256-GCM 加密并以 tar 打包，服务端只保存密文。
 
 ## [0.3.4] - 2027-01-01

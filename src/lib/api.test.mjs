@@ -83,6 +83,7 @@ const cases = [
   [() => api.cloudListSnapshots(), 'cloud_list_snapshots', {}],
   [() => api.cloudDeleteSnapshot('id1'), 'cloud_delete_snapshot', { id: 'id1' }],
   [() => api.cloudPrepareRestore('id1'), 'cloud_prepare_restore', { id: 'id1' }],
+  [() => api.getAiQuota('deepseek'), 'get_ai_quota', { provider: 'deepseek' }],
   [() => api.pickOpenPath({ title: 't' }), 'plugin:dialog|open', { options: { title: 't' } }],
   [
     () => api.exportMarkdown('dir'),

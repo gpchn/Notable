@@ -152,7 +152,7 @@ cargo clippy --all-targets -- -D warnings
 - **导入导出**：导出数据包、导入数据包预览、导入外部 `.md`。
 - **本地数据**：应用数据目录 / 安装目录切换、打开数据目录。
 - **数据库加密**：数据库已使用 SQLCipher 加密，可复制恢复密钥用于换机或重装系统后解锁。
-- **云服务（实验）**：服务器地址、注册/登录/退出、立即上传加密快照、查看/恢复/删除云端快照、复制云访问令牌；AI 代理地址为 `<服务器地址>/v1/ai`，可配合“自定义 OpenAI 兼容”提供商使用。
+- **云服务（实验）**：服务器地址（默认 `https://notable.252123.xyz`）、注册/登录/退出、立即上传加密快照、查看/恢复/删除云端快照、复制云访问令牌；AI 代理地址为 `<服务器地址>/v1/ai`，可通过默认的 Notable AI 提供商或“自定义 OpenAI 兼容”使用。服务端提供 `/admin` 管理后台（AI 上游配置、每日 Token 额度、快照保留数、注册开关、用户管理）。
 - **外部连接（MCP）**：启用本地 MCP 服务、复制 stdio 配置、复制 HTTP Token、重新生成 Token。
 
 自动保存关闭时仍可手动保存；切换笔记、切到看板/AI 助手/AI 导学会先 flush 待保存内容，保存失败会停在原笔记；关闭标签或窗口时有未保存修改会弹窗选择“保存并关闭 / 不保存 / 取消”。
@@ -215,11 +215,13 @@ Notable.exe "C:\path\to\note.md"
 
 ### AI 配置
 
-1. 打开设置 → AI 接口，在「接口提供商」中选择厂商预设；切换预设会自动填入对应的接口地址与推荐模型。
-2. 模型可直接输入任意模型名，切换预设会自动填入推荐模型；「自定义（OpenAI 兼容）」可接入任何 OpenAI 风格 `/chat/completions` 服务或代理。
-3. 接口地址填到 `/v1`（Gemini 为 `/v1beta`）即可；粘贴完整的 `/chat/completions` 或 `/messages` 会自动去掉；Ollama、LM Studio 和自定义服务可留空 API Key。
-4. API Key 按厂商分别保存在 Windows 凭据管理器，不写入 SQLite 或导出包；设置页只显示“已配置/未配置/无需 Key”，可随时清除当前厂商的 Key。
-5. 联网搜索默认使用 Bing RSS；在设置中选择 Exa、Tavily、Brave Search、Serper 或 SearXNG 并保存对应 Key/地址后优先使用该提供商，失败或为空自动回退 Bing。搜索 Key 按提供商保存在 Windows 凭据管理器，不写入数据库或导出包。
+1. 打开设置 → AI 接口，默认使用置顶的 **Notable AI**，接口地址为 `https://notable.252123.xyz/v1/ai`，使用云服务访问令牌自动鉴权（需先在“云服务（实验）”登录，无需单独填 API Key）。
+2. 在「接口提供商」中切换其他厂商预设会自动填入对应的接口地址与推荐模型。
+3. 模型可直接输入任意模型名，切换预设会自动填入推荐模型；「自定义（OpenAI 兼容）」可接入任何 OpenAI 风格 `/chat/completions` 服务或代理。
+4. 接口地址填到 `/v1`（Gemini 为 `/v1beta`）即可；粘贴完整的 `/chat/completions` 或 `/messages` 会自动去掉；Ollama、LM Studio 和自定义服务可留空 API Key。
+5. API Key 按厂商分别保存在 Windows 凭据管理器，不写入 SQLite 或导出包；设置页只显示“已配置/未配置/无需 Key”，可随时清除当前厂商的 Key。
+6. AI 接口分组下方显示 API 额度：Notable AI 显示每日 Token 已用/上限/剩余（超出服务端额度会拒绝请求），DeepSeek 和硅基流动显示账户余额；可点击“刷新额度”重新查询。
+7. 联网搜索默认使用 Bing RSS；在设置中选择 Exa、Tavily、Brave Search、Serper 或 SearXNG 并保存对应 Key/地址后优先使用该提供商，失败或为空自动回退 Bing。搜索 Key 按提供商保存在 Windows 凭据管理器，不写入数据库或导出包。
 
 ### 已知限制
 

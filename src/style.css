@@ -1956,6 +1956,26 @@ button.danger:hover {
 .settings-radio-grid.setting-modified .settings-radio:has(input:checked) {
   box-shadow: inset 2px 0 0 var(--accent);
 }
+.settings-page select.provider-notable {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.settings-page select.provider-notable option {
+  background: var(--panel);
+  color: var(--ink);
+  font-weight: 400;
+}
+.settings-page select.provider-notable option.provider-option-notable {
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+.ai-quota-row {
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
 .cloud-snapshots { display: flex; flex-direction: column; gap: 6px; }
 .cloud-snapshot-row {
   display: flex;

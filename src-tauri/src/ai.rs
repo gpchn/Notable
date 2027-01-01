@@ -40,7 +40,7 @@ pub enum Protocol {
 pub fn normalize_provider(input: &str) -> Result<String, String> {
     let provider = input.trim().to_ascii_lowercase();
     if provider.is_empty() {
-        return Ok("deepseek".to_string());
+        return Ok("notable".to_string());
     }
     if provider.len() > 32
         || !provider
@@ -870,7 +870,7 @@ mod tests {
 
     #[test]
     fn provider_protocol_and_key_rules() {
-        assert_eq!(normalize_provider("  ").unwrap(), "deepseek");
+        assert_eq!(normalize_provider("  ").unwrap(), "notable");
         assert_eq!(normalize_provider(" Anthropic ").unwrap(), "anthropic");
         assert!(normalize_provider("bad provider").is_err());
         assert_eq!(protocol_for("anthropic"), Protocol::Anthropic);

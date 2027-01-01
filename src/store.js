@@ -83,7 +83,7 @@ export const state = reactive({
   selectedSidebarColumnIds: [],
   selectedSidebarCardIds: [],
   trash: [],
-  aiConfig: { provider: 'deepseek', base_url: '', model: '', has_key: false, key_required: true },
+  aiConfig: { provider: 'notable', base_url: '', model: '', has_key: false, key_required: true },
   chatSessions: [],
   chatCurrentId: null,
   chatMessages: [],

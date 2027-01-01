@@ -1,4 +1,10 @@
 export const AI_PROVIDERS = [
+  {
+    id: 'notable',
+    name: 'Notable AI',
+    base: 'https://notable.252123.xyz/v1/ai',
+    model: 'deepseek-chat'
+  },
   { id: 'deepseek', name: 'DeepSeek', base: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   { id: 'openai', name: 'OpenAI', base: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
   {
