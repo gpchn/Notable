@@ -90,7 +90,8 @@ const cases = [
   [() => api.cloudDeleteSnapshot('id1'), 'cloud_delete_snapshot', { id: 'id1' }],
   [() => api.cloudSync(), 'cloud_sync', { force: false }],
   [() => api.cloudSync(true), 'cloud_sync', { force: true }],
-  [() => api.getAiQuota('deepseek'), 'get_ai_quota', { provider: 'deepseek' }],
+  [() => api.getAiQuota('deepseek'), 'get_ai_quota', { provider: 'deepseek', force: false }],
+  [() => api.getAiQuota('deepseek', true), 'get_ai_quota', { provider: 'deepseek', force: true }],
   [() => api.pickOpenPath({ title: 't' }), 'plugin:dialog|open', { options: { title: 't' } }],
   [
     () => api.exportMarkdown('dir'),

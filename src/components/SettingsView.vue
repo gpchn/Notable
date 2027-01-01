@@ -104,7 +104,7 @@ const quotaSupported = computed(() => QUOTA_PROVIDERS.includes(provider.value))
 const quotaView = computed(() => buildQuotaView(quota.value))
 let quotaSeq = 0
 
-async function loadQuota() {
+async function loadQuota(force = false) {
   const target = provider.value
   if (!QUOTA_PROVIDERS.includes(target)) {
     quotaSeq++
@@ -118,7 +118,7 @@ async function loadQuota() {
   quotaLoading.value = true
   quotaError.value = ''
   try {
-    const res = await api.getAiQuota(target)
+    const res = await api.getAiQuota(target, force)
     if (seq === quotaSeq) quota.value = res
   } catch (e) {
     if (seq === quotaSeq) {
@@ -1013,7 +1013,7 @@ async function openDataDir() {
                 :disabled="quotaLoading"
                 title="刷新额度"
                 aria-label="刷新额度"
-                @click="loadQuota"
+                @click="loadQuota(true)"
               >
                 <Icon name="restore" :size="13" class="icon" />
                 <span v-if="quotaLoading">刷新中…</span>

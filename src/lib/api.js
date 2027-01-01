@@ -104,7 +104,7 @@ export const cloudImportBackupKey = (key) => invoke('cloud_import_backup_key', {
 export const cloudListSnapshots = () => invoke('cloud_list_snapshots')
 export const cloudDeleteSnapshot = (id) => invoke('cloud_delete_snapshot', { id })
 export const cloudSync = (force = false) => invoke('cloud_sync', { force })
-export const getAiQuota = (provider) => invoke('get_ai_quota', { provider })
+export const getAiQuota = (provider, force = false) => invoke('get_ai_quota', { provider, force })
 export const pickOpenPath = (options) => invoke('plugin:dialog|open', { options })
 export const exportMarkdown = (destination, excludePrivate = false) =>
   invoke('export_markdown', { destination, excludePrivate })

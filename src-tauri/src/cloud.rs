@@ -86,6 +86,7 @@ impl Drop for SyncBusyGuard<'_> {
 
 const COMPACT_CHANGE_COUNT: i64 = 50;
 const COMPACT_CHANGE_BYTES: i64 = 20 * 1024 * 1024;
+const QUOTA_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Deserialize)]
 struct AuthResponse {
@@ -103,13 +104,13 @@ struct SnapshotList {
     snapshots: Vec<CloudSnapshot>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct AiQuotaItem {
     pub label: String,
     pub value: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct AiQuota {
     pub provider: String,
     pub kind: String,
@@ -151,14 +152,53 @@ fn amount_text(value: Option<&serde_json::Value>) -> Option<String> {
     }
 }
 
+pub(crate) fn clear_quota_cache(conn: &Connection) -> Result<(), String> {
+    conn.execute("DELETE FROM settings WHERE key LIKE 'ai_quota_cache_%'", [])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
-pub async fn get_ai_quota(state: State<'_, AppState>, provider: String) -> Result<AiQuota, String> {
+pub async fn get_ai_quota(
+    state: State<'_, AppState>,
+    provider: String,
+    force: Option<bool>,
+) -> Result<AiQuota, String> {
     let provider = provider.trim().to_ascii_lowercase();
+    let force = force.unwrap_or(false);
+    let cache_key = format!("ai_quota_cache_{provider}");
+    if !force {
+        let cached = {
+            let conn = state.conn()?;
+            db::get_setting(&conn, &cache_key)
+        };
+        if let Some(raw) = cached {
+            if let Ok(quota) = serde_json::from_str::<AiQuota>(&raw) {
+                if now_ms().saturating_sub(quota.checked_at) < QUOTA_CACHE_TTL_MS {
+                    return Ok(quota);
+                }
+            }
+        }
+    }
     let checked_at = now_ms();
+    let quota = fetch_ai_quota(&state, &provider, checked_at).await?;
+    {
+        let conn = state.conn()?;
+        let raw = serde_json::to_string(&quota).map_err(|e| e.to_string())?;
+        db::set_setting(&conn, &cache_key, &raw).map_err(|e| e.to_string())?;
+    }
+    Ok(quota)
+}
+
+async fn fetch_ai_quota(
+    state: &AppState,
+    provider: &str,
+    checked_at: i64,
+) -> Result<AiQuota, String> {
     let client = client()?;
-    match provider.as_str() {
+    match provider {
         "notable" => {
-            let (server_url, token) = cloud_session(&state)?;
+            let (server_url, token) = cloud_session(state)?;
             let resp = client
                 .get(format!("{server_url}/v1/me/quota"))
                 .bearer_auth(&token)
@@ -552,6 +592,7 @@ async fn auth_request(
         }
         db::set_setting(&conn, "cloud_server_url", &server_url).map_err(|e| e.to_string())?;
         db::set_setting(&conn, "cloud_email", &auth.user.email).map_err(|e| e.to_string())?;
+        clear_quota_cache(&conn)?;
     }
     cloud_status_from_state(state)
 }
@@ -580,6 +621,10 @@ pub async fn cloud_login(
 #[tauri::command]
 pub fn cloud_logout(state: State<AppState>) -> Result<CloudStatus, String> {
     clear_token();
+    {
+        let conn = state.conn()?;
+        clear_quota_cache(&conn)?;
+    }
     cloud_status_from_state(&state)
 }
 

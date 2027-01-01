@@ -917,11 +917,16 @@ fn save_ai_config(
     let conn = state.conn()?;
     db::set_setting(&conn, "ai_provider", &provider).map_err(|e| e.to_string())?;
     db::set_setting(&conn, "ai_base_url", &base_url).map_err(|e| e.to_string())?;
-    db::set_setting(&conn, "ai_model", &model).map_err(|e| e.to_string())
+    db::set_setting(&conn, "ai_model", &model).map_err(|e| e.to_string())?;
+    cloud::clear_quota_cache(&conn)
 }
 
 #[tauri::command]
-fn save_api_key(provider: String, key: String) -> Result<(), String> {
+fn save_api_key(
+    state: State<AppState>,
+    provider: String,
+    key: String,
+) -> Result<(), String> {
     let provider = ai::normalize_provider(&provider)?;
     if provider == "notable" {
         return Err("Notable AI 使用云访问令牌，无需单独配置 API Key".into());
@@ -932,7 +937,8 @@ fn save_api_key(provider: String, key: String) -> Result<(), String> {
     } else {
         entry.set_password(key.trim()).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    let conn = state.conn()?;
+    cloud::clear_quota_cache(&conn)
 }
 
 #[derive(serde::Serialize)]
