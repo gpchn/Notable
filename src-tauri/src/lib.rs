@@ -249,9 +249,9 @@ cmd!(create_chat_session(title: String) -> i64 => |conn| db::create_chat_session
 cmd!(rename_chat_session(id: i64, title: String) -> () => |conn| db::rename_chat_session(&conn, id, &title));
 cmd!(delete_chat_session(id: i64) -> () => |conn| db::delete_chat_session(&conn, id));
 cmd!(list_chat_messages(session_id: i64) -> Vec<db::StoredMessage> => |conn| db::list_chat_messages(&conn, session_id));
-cmd!(add_chat_message(session_id: i64, role: String, content: String, sources: Option<serde_json::Value>) -> i64 => |conn| {
+cmd!(add_chat_message(session_id: i64, role: String, content: String, sources: Option<serde_json::Value>, thinking_ms: Option<i64>) -> i64 => |conn| {
     let sources = sources.unwrap_or_else(|| serde_json::json!([])).to_string();
-    db::add_chat_message(&conn, session_id, &role, &content, &sources)
+    db::add_chat_message(&conn, session_id, &role, &content, &sources, thinking_ms.unwrap_or(0))
 });
 
 cmd!(truncate_chat_messages(session_id: i64, from_message_id: i64) -> () => |conn| db::truncate_chat_messages(&conn, session_id, from_message_id));
@@ -264,9 +264,9 @@ cmd!(rename_study_session(id: i64, title: String) -> () => |conn| db::rename_stu
 cmd!(delete_study_session(id: i64) -> () => |conn| db::delete_study_session(&conn, id));
 cmd!(set_study_root_note(id: i64, root_note_id: i64) -> () => |conn| db::set_study_root_note(&conn, id, root_note_id));
 cmd!(list_study_messages(session_id: i64) -> Vec<db::StoredMessage> => |conn| db::list_study_messages(&conn, session_id));
-cmd!(add_study_message(session_id: i64, role: String, content: String, sources: Option<serde_json::Value>) -> i64 => |conn| {
+cmd!(add_study_message(session_id: i64, role: String, content: String, sources: Option<serde_json::Value>, thinking_ms: Option<i64>) -> i64 => |conn| {
     let sources = sources.unwrap_or_else(|| serde_json::json!([])).to_string();
-    db::add_study_message(&conn, session_id, &role, &content, &sources)
+    db::add_study_message(&conn, session_id, &role, &content, &sources, thinking_ms.unwrap_or(0))
 });
 cmd!(study_notes_context(root_note_id: i64) -> db::StudyContext => |conn| db::study_notes_context_info(&conn, root_note_id));
 
@@ -1643,6 +1643,11 @@ fn set_mcp_enabled(app: tauri::AppHandle, enabled: bool) -> Result<mcp::McpConfi
 }
 
 #[tauri::command]
+fn set_mcp_write_enabled(app: tauri::AppHandle, enabled: bool) -> Result<mcp::McpConfig, String> {
+    mcp::set_write_enabled(&app, enabled)
+}
+
+#[tauri::command]
 fn regenerate_mcp_token(app: tauri::AppHandle) -> Result<mcp::McpConfig, String> {
     mcp::regenerate_token(&app)
 }
@@ -1969,6 +1974,7 @@ pub fn run() {
             image_search,
             get_mcp_config,
             set_mcp_enabled,
+            set_mcp_write_enabled,
             regenerate_mcp_token,
             claim_mcp_write,
             resolve_mcp_write

@@ -25,6 +25,7 @@ const splitEl = ref(null)
 const notesEl = ref(null)
 const notice = ref('')
 const repairing = ref(false)
+const selectionAction = ref(null)
 let noticeTimer = null
 let dragStartX = 0
 let dragStartWidth = 0
@@ -61,6 +62,7 @@ watch(
   (id, prevId) => {
     if (prevId != null) drafts.set(prevId, q.value)
     q.value = (id != null && drafts.get(id)) || ''
+    selectionAction.value = null
   }
 )
 const notesStyle = computed(() => {
@@ -83,6 +85,7 @@ function onSend() {
   const text = q.value.trim()
   if (!text || state.studyLoading || !state.studySession) return
   q.value = ''
+  clearSelectionAction()
   sendStudyMessage(text).then((ok) => {
     if (ok === false && !q.value) q.value = text
   })
@@ -111,12 +114,63 @@ async function onRepair() {
 
 function appendToNote(content) {
   const ok = editorRef.value?.appendContent(content)
-  if (!ok) return
-  notice.value = `已追加到「${state.note?.title || '未命名笔记'}」（未保存）`
+  if (!ok) return false
+  notice.value = `已插入「${state.note?.title || '未命名笔记'}」末尾（未保存）`
   clearTimeout(noticeTimer)
   noticeTimer = setTimeout(() => {
     notice.value = ''
   }, 2400)
+  return true
+}
+
+function clearSelectionAction() {
+  selectionAction.value = null
+}
+
+function inAssistantBubble(node) {
+  const el = node?.nodeType === 1 ? node : node?.parentElement
+  return Boolean(el?.closest?.('.msg.assistant .bubble'))
+}
+
+function onMsgsSelection() {
+  if (!state.note || !editorRef.value) {
+    clearSelectionAction()
+    return
+  }
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed || !sel.rangeCount) {
+    clearSelectionAction()
+    return
+  }
+  const text = sel.toString().trim()
+  if (!text || !inAssistantBubble(sel.anchorNode) || !inAssistantBubble(sel.focusNode)) {
+    clearSelectionAction()
+    return
+  }
+  const rect = sel.getRangeAt(0).getBoundingClientRect()
+  if (!rect || (rect.width === 0 && rect.height === 0)) {
+    clearSelectionAction()
+    return
+  }
+  const width = 128
+  const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.left + rect.width / 2 - width / 2))
+  const top = rect.top > 52 ? rect.top - 36 : Math.min(window.innerHeight - 44, rect.bottom + 8)
+  selectionAction.value = { text, left, top }
+}
+
+function onStudyMouseDown(e) {
+  if (e.button === 0 && !e.target.closest?.('.study-selection-action')) {
+    clearSelectionAction()
+  }
+}
+
+function insertSelectionToNote() {
+  const text = selectionAction.value?.text
+  if (!text) return
+  if (appendToNote(text)) {
+    clearSelectionAction()
+    window.getSelection()?.removeAllRanges()
+  }
 }
 
 function startDrag(e) {
@@ -167,7 +221,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="study-view">
+  <div class="study-view" @mousedown="onStudyMouseDown">
     <div class="view-head study-head" data-tauri-drag-region>
       <template v-if="state.studySession">
         <span class="view-title">{{ state.studySession.title }}</span>
@@ -190,7 +244,13 @@ onBeforeUnmount(() => {
     <div v-else ref="splitEl" class="study-work">
       <div class="study-chat">
         <div class="ai-scroll-wrap">
-          <div ref="chatEl" class="ai-msgs study-msgs">
+          <div
+            ref="chatEl"
+            class="ai-msgs study-msgs"
+            @mouseup="onMsgsSelection"
+            @keyup="onMsgsSelection"
+            @scroll="clearSelectionAction"
+          >
             <div ref="msgsInner" class="ai-msgs-inner">
               <div v-if="state.studyHiddenNotice" class="study-hidden-notice">
                 <Icon name="eye-off" :size="12" /> {{ state.studyHiddenNotice }}
@@ -272,6 +332,15 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div v-if="notice" class="study-notice">{{ notice }}</div>
+    </div>
+    <div
+      v-if="selectionAction"
+      class="study-selection-action"
+      :style="{ left: selectionAction.left + 'px', top: selectionAction.top + 'px' }"
+    >
+      <button class="primary" @mousedown.prevent @click="insertSelectionToNote">
+        <Icon name="note" :size="13" /> 插入笔记
+      </button>
     </div>
   </div>
 </template>

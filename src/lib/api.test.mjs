@@ -114,6 +114,7 @@ const cases = [
     'ai_chat_tools',
     { messages: [{ role: 'user', content: 'hi' }], tools: [] }
   ],
+  [() => api.setMcpWriteEnabled(true), 'set_mcp_write_enabled', { enabled: true }],
   [() => api.openExternal('https://example.com'), 'open_external', { url: 'https://example.com' }],
   [() => api.openDataDir(), 'open_data_dir', {}],
   [() => api.setNoteAiVisibility(2, 'private'), 'set_note_ai_visibility', { id: 2, visibility: 'private' }],
@@ -128,7 +129,7 @@ const cases = [
   [
     () => api.addChatMessage(2, 'user', 'hi'),
     'add_chat_message',
-    { sessionId: 2, role: 'user', content: 'hi', sources: [] }
+    { sessionId: 2, role: 'user', content: 'hi', sources: [], thinkingMs: 0 }
   ],
   [
     () => api.truncateChatMessages(2, 9),
@@ -153,7 +154,7 @@ const cases = [
   [
     () => api.addStudyMessage(2, 'assistant', 'answer', [{ title: 't', url: 'u' }]),
     'add_study_message',
-    { sessionId: 2, role: 'assistant', content: 'answer', sources: [{ title: 't', url: 'u' }] }
+    { sessionId: 2, role: 'assistant', content: 'answer', sources: [{ title: 't', url: 'u' }], thinkingMs: 0 }
   ],
   [
     () => api.truncateStudyMessages(2, 9),

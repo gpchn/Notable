@@ -16,6 +16,7 @@ import { QUOTA_PROVIDERS, buildQuotaView } from '../lib/quota.js'
 import { SEARCH_PROVIDERS, findSearchProvider } from '../lib/searchProviders.js'
 import Icon from './Icon.vue'
 
+const emit = defineEmits(['open-guide'])
 const provider = ref('notable')
 const baseUrl = ref('')
 const model = ref('')
@@ -86,8 +87,9 @@ const importPreview = ref(null)
 const importResolutions = ref({})
 const importResult = ref(null)
 const importing = ref(false)
-const mcpConfig = ref({ enabled: false, port: 0, token: '', http_url: '', stdio_config: '' })
+const mcpConfig = ref({ enabled: false, write_enabled: false, port: 0, token: '', http_url: '', stdio_config: '' })
 const mcpEnabled = ref(false)
+const mcpWriteEnabled = ref(false)
 const mcpBusy = ref(false)
 const cloud = ref({ server_url: '', email: '', logged_in: false, last_backup_at: 0 })
 const cloudServerUrl = ref('')
@@ -584,11 +586,15 @@ async function prepareImportPreview(source) {
   importResolutions.value = resolutions
 }
 
+function applyMcpConfig(cfg) {
+  mcpConfig.value = cfg
+  mcpEnabled.value = Boolean(cfg.enabled)
+  mcpWriteEnabled.value = Boolean(cfg.write_enabled)
+}
+
 async function loadMcpConfig() {
   try {
-    const cfg = await api.getMcpConfig()
-    mcpConfig.value = cfg
-    mcpEnabled.value = Boolean(cfg.enabled)
+    applyMcpConfig(await api.getMcpConfig())
   } catch (e) {
     if (!error.value) error.value = String(e)
   }
@@ -599,14 +605,28 @@ async function toggleMcp(e) {
   mcpBusy.value = true
   error.value = ''
   try {
-    const cfg = await api.setMcpEnabled(next)
-    mcpConfig.value = cfg
-    mcpEnabled.value = Boolean(cfg.enabled)
+    applyMcpConfig(await api.setMcpEnabled(next))
     showNotice(next ? 'MCP 已启用' : 'MCP 已关闭')
   } catch (err) {
     error.value = String(err)
     mcpEnabled.value = !next
     e.target.checked = mcpEnabled.value
+  } finally {
+    mcpBusy.value = false
+  }
+}
+
+async function toggleMcpWrite(e) {
+  const next = Boolean(e.target.checked)
+  mcpBusy.value = true
+  error.value = ''
+  try {
+    applyMcpConfig(await api.setMcpWriteEnabled(next))
+    showNotice(next ? 'MCP 写权限已开启' : 'MCP 已设为只读')
+  } catch (err) {
+    error.value = String(err)
+    mcpWriteEnabled.value = !next
+    e.target.checked = mcpWriteEnabled.value
   } finally {
     mcpBusy.value = false
   }
@@ -654,8 +674,7 @@ async function regenerateMcpTokenConfirm() {
   mcpBusy.value = true
   error.value = ''
   try {
-    const cfg = await api.regenerateMcpToken()
-    mcpConfig.value = cfg
+    applyMcpConfig(await api.regenerateMcpToken())
     showNotice('已重新生成 Token')
   } catch (e) {
     error.value = String(e)
@@ -1425,6 +1444,9 @@ async function openDataDir() {
             </div>
           </div>
           <div class="settings-row">
+            <button class="settings-btn" @click="emit('open-guide')">
+              <Icon name="book-open" :size="13" /> 使用引导
+            </button>
             <button class="settings-btn" :disabled="saving" @click="openDataDir">
               <Icon name="folder" :size="13" /> 打开数据目录
             </button>
@@ -1583,7 +1605,7 @@ async function openDataDir() {
           <div class="settings-group-head">
             <span class="settings-group-title">外部连接（MCP）</span>
             <span class="status-badge" :class="{ on: mcpEnabled }">{{
-              mcpEnabled ? '已启用' : '未启用'
+              mcpEnabled ? (mcpWriteEnabled ? '读写' : '只读') : '未启用'
             }}</span>
           </div>
           <label class="settings-check">
@@ -1600,6 +1622,19 @@ async function openDataDir() {
             <span>启用 MCP 服务器</span>
           </label>
           <template v-if="mcpEnabled">
+            <label class="settings-check">
+              <input
+                type="checkbox"
+                class="settings-check-input"
+                :checked="mcpWriteEnabled"
+                :disabled="mcpBusy"
+                @change="toggleMcpWrite"
+              />
+              <span class="settings-check-box" aria-hidden="true">
+                <Icon v-if="mcpWriteEnabled" name="check" :size="12" />
+              </span>
+              <span>允许写入（默认只读；开启后写入仍会进入待确认队列）</span>
+            </label>
             <div class="settings-field">
               <label for="mcp-config">stdio 客户端配置</label>
               <textarea

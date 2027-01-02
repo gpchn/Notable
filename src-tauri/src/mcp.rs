@@ -21,6 +21,7 @@ struct PendingWrite {
 
 pub struct McpState {
     enabled: AtomicBool,
+    write_enabled: AtomicBool,
     port: AtomicU16,
     server_started: Mutex<bool>,
     token: Mutex<String>,
@@ -28,13 +29,13 @@ pub struct McpState {
     request_seq: AtomicU64,
     sessions: Mutex<HashMap<String, String>>,
     client_pending: Mutex<HashMap<String, String>>,
-    write_gate: Mutex<()>,
 }
 
 impl McpState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             enabled: AtomicBool::new(false),
+            write_enabled: AtomicBool::new(false),
             port: AtomicU16::new(0),
             server_started: Mutex::new(false),
             token: Mutex::new(String::new()),
@@ -42,7 +43,6 @@ impl McpState {
             request_seq: AtomicU64::new(1),
             sessions: Mutex::new(HashMap::new()),
             client_pending: Mutex::new(HashMap::new()),
-            write_gate: Mutex::new(()),
         })
     }
 }
@@ -50,6 +50,7 @@ impl McpState {
 #[derive(Serialize)]
 pub struct McpConfig {
     pub enabled: bool,
+    pub write_enabled: bool,
     pub port: u16,
     pub token: String,
     pub http_url: String,
@@ -144,10 +145,14 @@ fn start_server(app: &AppHandle) -> Result<(), String> {
 
 pub fn init_from_settings(app: &AppHandle) -> Result<(), String> {
     let enabled;
+    let write_enabled;
     {
         let state = app.state::<AppState>();
         let conn = state.conn()?;
         enabled = db::get_setting(&conn, "mcp_enabled")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        write_enabled = db::get_setting(&conn, "mcp_write_enabled")
             .map(|v| v == "1")
             .unwrap_or(false);
         let token = if enabled {
@@ -157,6 +162,7 @@ pub fn init_from_settings(app: &AppHandle) -> Result<(), String> {
         };
         drop(conn);
         *state.mcp.token.lock().map_err(|e| e.to_string())? = token;
+        state.mcp.write_enabled.store(write_enabled, Ordering::SeqCst);
     }
     if enabled {
         let state = app.state::<AppState>();
@@ -169,14 +175,21 @@ pub fn init_from_settings(app: &AppHandle) -> Result<(), String> {
 
 pub fn get_config(app: &AppHandle) -> Result<McpConfig, String> {
     let state = app.state::<AppState>();
-    let (enabled, token) = {
+    let (enabled, write_enabled, token) = {
         let conn = state.conn()?;
         let token = ensure_token_locked(&conn)?;
         let enabled = db::get_setting(&conn, "mcp_enabled")
             .map(|v| v == "1")
             .unwrap_or(false);
-        (enabled, token)
+        let write_enabled = db::get_setting(&conn, "mcp_write_enabled")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        (enabled, write_enabled, token)
     };
+    state
+        .mcp
+        .write_enabled
+        .store(write_enabled, Ordering::SeqCst);
     *state.mcp.token.lock().map_err(|e| e.to_string())? = token.clone();
     let port = state.mcp.port.load(Ordering::SeqCst);
     let exe = std::env::current_exe()
@@ -193,6 +206,7 @@ pub fn get_config(app: &AppHandle) -> Result<McpConfig, String> {
     .map_err(|e| e.to_string())?;
     Ok(McpConfig {
         enabled,
+        write_enabled,
         port,
         token: token.clone(),
         http_url: if port > 0 {
@@ -202,6 +216,21 @@ pub fn get_config(app: &AppHandle) -> Result<McpConfig, String> {
         },
         stdio_config,
     })
+}
+
+pub fn set_write_enabled(app: &AppHandle, enabled: bool) -> Result<McpConfig, String> {
+    {
+        let state = app.state::<AppState>();
+        let conn = state.conn()?;
+        db::set_setting(
+            &conn,
+            "mcp_write_enabled",
+            if enabled { "1" } else { "0" },
+        )
+        .map_err(|e| e.to_string())?;
+        state.mcp.write_enabled.store(enabled, Ordering::SeqCst);
+    }
+    get_config(app)
 }
 
 pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<McpConfig, String> {
@@ -269,9 +298,9 @@ pub fn resolve_write(state: &McpState, request_id: &str, result: Value) {
 
 // ---------- tools ----------
 
-fn tools_json() -> Value {
+fn tools_json(write_enabled: bool) -> Value {
     let uid = json!({ "type": "string", "description": "稳定 UUID（notable_id）" });
-    json!([
+    let mut tools = json!([
         {
             "name": "list_notes",
             "description": "列出对 AI 可见的活跃笔记（UUID、标题、父笔记 UUID）。",
@@ -461,7 +490,27 @@ fn tools_json() -> Value {
                 "additionalProperties": false
             }
         }
-    ])
+    ]);
+    if !write_enabled {
+        let read_only = [
+            "list_notes",
+            "search_notes",
+            "read_note",
+            "backlinks",
+            "list_boards",
+            "get_board",
+            "graph",
+        ];
+        if let Some(items) = tools.as_array_mut() {
+            items.retain(|tool| {
+                tool["name"]
+                    .as_str()
+                    .map(|name| read_only.contains(&name))
+                    .unwrap_or(false)
+            });
+        }
+    }
+    tools
 }
 
 type NoteIdMaps = (HashMap<i64, String>, HashMap<String, i64>);
@@ -873,6 +922,9 @@ fn call_tool(
         return Err(format!("未知工具：{name}"));
     }
     let state = app.state::<AppState>();
+    if !state.mcp.write_enabled.load(Ordering::SeqCst) {
+        return Err("MCP 当前为只读模式，请在 Notable 设置中开启写权限".into());
+    }
     let mapped = {
         let conn = state.conn()?;
         map_write_args(&conn, name, args)?
@@ -899,7 +951,6 @@ fn call_tool(
             },
         );
     }
-    let _write_gate = state.mcp.write_gate.lock().map_err(|e| e.to_string())?;
     let still_pending = state
         .mcp
         .pending
@@ -1244,7 +1295,9 @@ fn handle_jsonrpc(
         .unwrap_or_else(|| "MCP client".to_string());
     let result = match method {
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools_json() })),
+        "tools/list" => Ok(json!({
+            "tools": tools_json(state.mcp.write_enabled.load(Ordering::SeqCst))
+        })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -1424,7 +1477,21 @@ mod tests {
 
     #[test]
     fn mcp_tools_use_uuid_and_do_not_expose_dangerous_operations() {
-        let tools = tools_json();
+        let read_only = tools_json(false);
+        let read_names: Vec<String> = read_only
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for expected in ["list_notes", "search_notes", "read_note", "backlinks", "get_board", "graph"] {
+            assert!(read_names.iter().any(|n| n == expected), "missing {expected}");
+        }
+        for write in ["create_note", "append_note", "overwrite_note", "move_card"] {
+            assert!(!read_names.iter().any(|n| n == write), "write tool leaked: {write}");
+        }
+
+        let tools = tools_json(true);
         let names: Vec<String> = tools
             .as_array()
             .unwrap()
@@ -1499,6 +1566,89 @@ mod tests {
         assert!(allowed_origin("http://localhost:1420"));
         assert!(!allowed_origin("https://evil.example"));
     }
+    #[test]
+    fn permission_matrix_mcp_never_exposes_hidden_notes() {
+        let conn = mem();
+        let token = "PM_MCP_TOKEN_9b2c";
+        let visible = db::create_note(&conn, None, "公开入口", "公开正文").unwrap();
+        let hidden = db::create_note(&conn, None, "秘密标题XYZ", &format!("{token} 私密内容")).unwrap();
+        let hidden_child = db::create_note(&conn, Some(hidden), "继承隐藏", &format!("{token} 子内容")).unwrap();
+        let allowed = db::create_note(&conn, Some(hidden), "例外可见", "可见正文").unwrap();
+        db::set_note_ai_visibility(&conn, hidden, "private").unwrap();
+        db::set_note_ai_visibility(&conn, allowed, "allow").unwrap();
+        db::update_note(
+            &conn,
+            visible,
+            "公开入口",
+            &format!("链接 [秘密](note:{hidden}) 和 [隐藏子](note:{hidden_child}) 和 [可见](note:{allowed})"),
+        )
+        .unwrap();
+        let board = db::list_boards(&conn).unwrap()[0].id;
+        let col = db::board_data(&conn, board).unwrap().columns[0].id;
+        db::create_card(&conn, col, visible).unwrap();
+        let hidden_card = db::create_card(&conn, col, hidden).unwrap();
+
+        let notes = db::list_notes_for_export(&conn).unwrap();
+        let uid_of = |id: i64| notes.iter().find(|n| n.id == id).unwrap().uid.clone();
+        let visible_uid = uid_of(visible);
+        let hidden_uid = uid_of(hidden);
+        let child_uid = uid_of(hidden_child);
+        let allowed_uid = uid_of(allowed);
+        let board_uid = db::list_boards(&conn).unwrap()[0].uid.clone();
+        let col_uid = db::board_data(&conn, board).unwrap().columns[0].uid.clone();
+        let hidden_card_uid: String = conn
+            .query_row(
+                "SELECT uid FROM cards WHERE id=?1",
+                rusqlite::params![hidden_card],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        let listed = serde_json::to_string(&read_tool(&conn, "list_notes", &json!({})).unwrap()).unwrap();
+        assert!(listed.contains(&visible_uid) && listed.contains(&allowed_uid));
+        assert!(!listed.contains(&hidden_uid) && !listed.contains(&child_uid));
+        let searched = read_tool(&conn, "search_notes", &json!({ "query": token })).unwrap();
+        assert!(searched["hits"].as_array().unwrap().is_empty());
+        let graph = serde_json::to_string(&read_tool(&conn, "graph", &json!({})).unwrap()).unwrap();
+        assert!(!graph.contains(&hidden_uid) && !graph.contains(&child_uid));
+        let board_json = serde_json::to_string(
+            &read_tool(&conn, "get_board", &json!({ "board_uid": board_uid })).unwrap(),
+        )
+        .unwrap();
+        assert!(board_json.contains(&visible_uid));
+        assert!(!board_json.contains(&hidden_uid) && !board_json.contains(&hidden_card_uid));
+        assert!(read_tool(&conn, "read_note", &json!({ "note_uid": hidden_uid })).is_err());
+        assert!(read_tool(&conn, "read_note", &json!({ "note_uid": child_uid })).is_err());
+        let visible_read = serde_json::to_string(
+            &read_tool(&conn, "read_note", &json!({ "note_uid": visible_uid })).unwrap(),
+        )
+        .unwrap();
+        assert!(!visible_read.contains(token));
+        assert!(!visible_read.contains("秘密标题XYZ"));
+        assert!(visible_read.contains("已隐藏笔记"));
+        assert!(read_tool(&conn, "backlinks", &json!({ "note_uid": hidden_uid })).is_err());
+
+        for (name, args) in [
+            ("append_note", json!({ "note_uid": hidden_uid, "content": "篡改" })),
+            ("overwrite_note", json!({ "note_uid": child_uid, "content": "篡改" })),
+            ("create_note", json!({ "title": "子", "content": "x", "parent_uid": hidden_uid })),
+            ("create_card", json!({ "column_uid": col_uid, "note_uid": hidden_uid })),
+            ("move_card", json!({ "card_uid": hidden_card_uid, "column_uid": col_uid })),
+            ("delete_card", json!({ "card_uid": hidden_card_uid })),
+        ] {
+            assert!(
+                map_write_args(&conn, name, &args).is_err(),
+                "hidden write should be rejected for {name}"
+            );
+        }
+        assert!(map_write_args(
+            &conn,
+            "append_note",
+            &json!({ "note_uid": visible_uid, "content": "允许" })
+        )
+        .is_ok());
+    }
+
     #[test]
     fn bridge_http_post_forwards_auth_and_session_and_reads_response() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

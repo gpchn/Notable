@@ -127,6 +127,23 @@ const showUserActions = computed(
 const showFoot = computed(
   () => Boolean(props.message.sources?.length) || showAppend.value || showUserActions.value
 )
+const thinkingActive = computed(
+  () =>
+    props.message.role === 'assistant' &&
+    props.message.streaming &&
+    !props.message.thinking_ms &&
+    !props.message.error
+)
+const showThinking = computed(
+  () =>
+    thinkingActive.value ||
+    (props.message.role === 'assistant' &&
+      !props.message.error &&
+      (props.message.thinking_ms || 0) > 0)
+)
+const thinkingSeconds = computed(() =>
+  Math.max(1, Math.round((props.message.thinking_ms || 0) / 1000))
+)
 
 function openExternal(url) {
   api
@@ -167,12 +184,15 @@ function onHtmlClick(e) {
 
 <template>
   <div class="msg" :class="[message.role, { error: message.error }]">
-    <div
-      v-if="message.role === 'assistant' && message.streaming && !message.error"
-      class="thinking-row"
-    >
-      <Icon name="sparkles" :size="12" class="thinking-icon" />
-      <ThinkingTicker :text="message.reasoning || '思考中…'" />
+    <div v-if="showThinking" class="thinking-row">
+      <template v-if="thinkingActive">
+        <Icon name="sparkles" :size="12" class="thinking-icon" />
+        <ThinkingTicker :text="message.reasoning || '思考中…'" />
+      </template>
+      <template v-else>
+        <Icon name="sparkles" :size="12" class="thinking-done-icon" />
+        <span class="thinking-done-text">已思考 {{ thinkingSeconds }} 秒</span>
+      </template>
     </div>
     <template v-if="message.role === 'user' && editing">
       <textarea

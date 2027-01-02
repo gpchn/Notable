@@ -122,6 +122,7 @@ export const takeCliOpenFile = () => invoke('take_cli_open_file')
 export const openExternalMd = (path) => invoke('open_external_md', { path })
 export const getMcpConfig = () => invoke('get_mcp_config')
 export const setMcpEnabled = (enabled) => invoke('set_mcp_enabled', { enabled })
+export const setMcpWriteEnabled = (enabled) => invoke('set_mcp_write_enabled', { enabled })
 export const regenerateMcpToken = () => invoke('regenerate_mcp_token')
 export const claimMcpWrite = (requestId) => invoke('claim_mcp_write', { requestId })
 export const resolveMcpWrite = (requestId, result) =>
@@ -134,8 +135,8 @@ export const createChatSession = (title) => invoke('create_chat_session', { titl
 export const renameChatSession = (id, title) => invoke('rename_chat_session', { id, title })
 export const deleteChatSession = (id) => invoke('delete_chat_session', { id })
 export const listChatMessages = (sessionId) => invoke('list_chat_messages', { sessionId })
-export const addChatMessage = (sessionId, role, content, sources = []) =>
-  invoke('add_chat_message', { sessionId, role, content, sources })
+export const addChatMessage = (sessionId, role, content, sources = [], thinkingMs = 0) =>
+  invoke('add_chat_message', { sessionId, role, content, sources, thinkingMs })
 export const truncateChatMessages = (sessionId, fromMessageId) =>
   invoke('truncate_chat_messages', { sessionId, fromMessageId })
 
@@ -152,8 +153,8 @@ export const deleteStudySession = (id) => invoke('delete_study_session', { id })
 export const setStudyRootNote = (id, rootNoteId) =>
   invoke('set_study_root_note', { id, rootNoteId })
 export const listStudyMessages = (sessionId) => invoke('list_study_messages', { sessionId })
-export const addStudyMessage = (sessionId, role, content, sources = []) =>
-  invoke('add_study_message', { sessionId, role, content, sources })
+export const addStudyMessage = (sessionId, role, content, sources = [], thinkingMs = 0) =>
+  invoke('add_study_message', { sessionId, role, content, sources, thinkingMs })
 export const truncateStudyMessages = (sessionId, fromMessageId) =>
   invoke('truncate_study_messages', { sessionId, fromMessageId })
 export const studyNotesContext = (rootNoteId) =>

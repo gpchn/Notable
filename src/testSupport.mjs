@@ -117,24 +117,40 @@ function createBackend() {
     data.notes.set(id, note)
     return id
   }
-  const chatMessage = (sessionId, role, content, sources = []) => {
+  const chatMessage = (sessionId, role, content, sources = [], thinkingMs = 0) => {
     const session = data.chatSessions.get(sessionId)
     if (!session) throw new Error('session not found')
     const id = nextId()
     const time = now()
-    data.chatMessages.push({ id, session_id: sessionId, role, content, sources, created_at: time })
+    data.chatMessages.push({
+      id,
+      session_id: sessionId,
+      role,
+      content,
+      sources,
+      thinking_ms: thinkingMs,
+      created_at: time
+    })
     if (role === 'user' && (!session.title.trim() || session.title === '新对话')) {
       session.title = content.trim().slice(0, 30)
     }
     session.updated_at = time
     return id
   }
-  const studyMessage = (sessionId, role, content, sources = []) => {
+  const studyMessage = (sessionId, role, content, sources = [], thinkingMs = 0) => {
     const session = data.studySessions.get(sessionId)
     if (!session) throw new Error('session not found')
     const id = nextId()
     const time = now()
-    data.studyMessages.push({ id, session_id: sessionId, role, content, sources, created_at: time })
+    data.studyMessages.push({
+      id,
+      session_id: sessionId,
+      role,
+      content,
+      sources,
+      thinking_ms: thinkingMs,
+      created_at: time
+    })
     session.updated_at = time
     return id
   }
@@ -423,7 +439,7 @@ function createBackend() {
         return null
       }
       case 'add_chat_message':
-        return chatMessage(a.sessionId, a.role, a.content, a.sources || [])
+        return chatMessage(a.sessionId, a.role, a.content, a.sources || [], a.thinkingMs || 0)
       case 'list_study_sessions':
         return [...data.studySessions.values()]
           .sort((x, y) => y.updated_at - x.updated_at || y.id - x.id)
@@ -476,7 +492,7 @@ function createBackend() {
         )
         return null
       case 'add_study_message':
-        return studyMessage(a.sessionId, a.role, a.content, a.sources || [])
+        return studyMessage(a.sessionId, a.role, a.content, a.sources || [], a.thinkingMs || 0)
       case 'study_notes_context': {
         const root = active(a.rootNoteId)
         const rootHidden = Boolean(root && !isVisible(root))
@@ -536,6 +552,8 @@ function createBackend() {
         return true
       case 'resolve_mcp_write':
         return null
+      case 'set_mcp_write_enabled':
+        return { enabled: true, write_enabled: Boolean(a.enabled), port: 1, token: 't', http_url: 'http://127.0.0.1:1/mcp', stdio_config: '{}' }
       default:
         throw new Error(`unexpected command: ${cmd}`)
     }

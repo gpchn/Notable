@@ -116,6 +116,7 @@ pub struct StoredMessage {
     pub role: String,
     pub content: String,
     pub sources: serde_json::Value,
+    pub thinking_ms: i64,
     pub created_at: i64,
 }
 
@@ -223,6 +224,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes(
            role TEXT NOT NULL,
            content TEXT NOT NULL,
            sources TEXT NOT NULL DEFAULT '[]',
+           thinking_ms INTEGER NOT NULL DEFAULT 0,
            created_at INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id);
@@ -241,6 +243,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes(
            role TEXT NOT NULL,
            content TEXT NOT NULL,
            sources TEXT NOT NULL DEFAULT '[]',
+           thinking_ms INTEGER NOT NULL DEFAULT 0,
            created_at INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_study_messages_session ON study_messages(session_id);";
@@ -319,6 +322,8 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "boards", "uid", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "columns", "uid", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "cards", "uid", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "chat_messages", "thinking_ms", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "study_messages", "thinking_ms", "INTEGER NOT NULL DEFAULT 0")?;
     for table in ["notes", "boards", "columns", "cards"] {
         backfill_uids(conn, table)?;
     }
@@ -1808,7 +1813,8 @@ fn message_rows(
             role: r.get(1)?,
             content: r.get(2)?,
             sources,
-            created_at: r.get(4)?,
+            thinking_ms: r.get(4)?,
+            created_at: r.get(5)?,
         })
     })?;
     rows.collect()
@@ -1817,7 +1823,7 @@ fn message_rows(
 pub fn list_chat_messages(conn: &Connection, session_id: i64) -> rusqlite::Result<Vec<StoredMessage>> {
     message_rows(
         conn,
-        "SELECT id, role, content, sources, created_at FROM chat_messages WHERE session_id=?1 ORDER BY id",
+        "SELECT id, role, content, sources, thinking_ms, created_at FROM chat_messages WHERE session_id=?1 ORDER BY id",
         session_id,
     )
 }
@@ -1828,6 +1834,7 @@ pub fn add_chat_message(
     role: &str,
     content: &str,
     sources: &str,
+    thinking_ms: i64,
 ) -> rusqlite::Result<i64> {
     let tx = conn.unchecked_transaction()?;
     let title: Option<String> = tx
@@ -1842,8 +1849,8 @@ pub fn add_chat_message(
     };
     let now = now_ms();
     tx.execute(
-        "INSERT INTO chat_messages(session_id, role, content, sources, created_at) VALUES(?1,?2,?3,?4,?5)",
-        params![session_id, role, content, sources, now],
+        "INSERT INTO chat_messages(session_id, role, content, sources, thinking_ms, created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![session_id, role, content, sources, thinking_ms.max(0), now],
     )?;
     let id = tx.last_insert_rowid();
     if role == "user" && (title.trim().is_empty() || title == "新对话") {
@@ -2015,7 +2022,7 @@ pub fn set_study_root_note(conn: &Connection, id: i64, root_note_id: i64) -> Res
 pub fn list_study_messages(conn: &Connection, session_id: i64) -> rusqlite::Result<Vec<StoredMessage>> {
     message_rows(
         conn,
-        "SELECT id, role, content, sources, created_at FROM study_messages WHERE session_id=?1 ORDER BY id",
+        "SELECT id, role, content, sources, thinking_ms, created_at FROM study_messages WHERE session_id=?1 ORDER BY id",
         session_id,
     )
 }
@@ -2026,6 +2033,7 @@ pub fn add_study_message(
     role: &str,
     content: &str,
     sources: &str,
+    thinking_ms: i64,
 ) -> rusqlite::Result<i64> {
     let tx = conn.unchecked_transaction()?;
     let exists: Option<i64> = tx
@@ -2040,8 +2048,8 @@ pub fn add_study_message(
     }
     let now = now_ms();
     tx.execute(
-        "INSERT INTO study_messages(session_id, role, content, sources, created_at) VALUES(?1,?2,?3,?4,?5)",
-        params![session_id, role, content, sources, now],
+        "INSERT INTO study_messages(session_id, role, content, sources, thinking_ms, created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![session_id, role, content, sources, thinking_ms.max(0), now],
     )?;
     let id = tx.last_insert_rowid();
     tx.execute(

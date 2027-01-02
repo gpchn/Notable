@@ -23,7 +23,7 @@ import {
   isImageRequest,
   hasInvalidImageMarkdown
 } from './lib/aiTools.js'
-import { alertDialog, confirmDialog, saveChoiceDialog, cancelDialog } from './dialog.js'
+import { alertDialog, confirmDialog, saveChoiceDialog } from './dialog.js'
 
 function loadGraphPrefs() {
   try {
@@ -119,7 +119,8 @@ export const state = reactive({
   graphAnimate: savedGraphPrefs.animate !== false,
   graphSettingsOpen: false,
   graphLoading: false,
-  graphLoaded: false
+  graphLoaded: false,
+  pendingWrites: []
 })
 let openSeq = 0
 let boardSeq = 0
@@ -1530,34 +1531,162 @@ async function prepareMutation(name, args) {
   return { error: `未知工具：${name}` }
 }
 
-const pendingToolConfirms = new Map()
-let toolConfirmSeq = 0
+const pendingWriteRunners = new Map()
+let pendingWriteSeq = 0
+let pendingBatchRunning = false
 
-function requestToolConfirm(prepared, targetMessages) {
-  return new Promise((resolve) => {
-    const id = `confirm-${Date.now()}-${++toolConfirmSeq}`
-    targetMessages.push({
-      id,
-      role: 'confirm',
-      pending: true,
-      status: 'pending',
-      title: prepared.title,
-      message: prepared.message,
-      confirmText: prepared.confirmText,
-      danger: Boolean(prepared.danger)
-    })
-    const msg = targetMessages[targetMessages.length - 1]
-    pendingToolConfirms.set(id, { resolve, message: msg })
+function findPendingWriteItem(id) {
+  return state.pendingWrites.find((w) => w.id === id) || null
+}
+
+function removePendingWriteItem(id) {
+  const index = state.pendingWrites.findIndex((w) => w.id === id)
+  if (index >= 0) state.pendingWrites.splice(index, 1)
+}
+
+function enqueuePendingWrite({
+  id,
+  source,
+  sessionId = null,
+  client = '',
+  tool = '',
+  title,
+  message,
+  confirmText,
+  danger = false,
+  messageRef = null,
+  requestId = null,
+  timeoutMs = 0,
+  timeoutError = '等待确认超时，操作已取消',
+  run
+}) {
+  const itemId = id || `write-${Date.now()}-${++pendingWriteSeq}`
+  let resolveSettled
+  const settled = new Promise((resolve) => {
+    resolveSettled = resolve
   })
+  state.pendingWrites.push({
+    id: itemId,
+    source,
+    sessionId,
+    client,
+    tool,
+    title,
+    message,
+    confirmText,
+    danger,
+    status: 'pending',
+    createdAt: Date.now()
+  })
+  const runner = {
+    run,
+    resolve: resolveSettled,
+    messageRef,
+    requestId,
+    timeoutError,
+    timer: null,
+    running: false
+  }
+  pendingWriteRunners.set(itemId, runner)
+  if (timeoutMs > 0) {
+    runner.timer = setTimeout(() => {
+      settlePendingWriteRejected(itemId, runner.timeoutError)
+    }, timeoutMs)
+  }
+  return { id: itemId, settled }
+}
+
+function clearPendingWriteTimer(runner) {
+  if (runner?.timer != null) {
+    clearTimeout(runner.timer)
+    runner.timer = null
+  }
+}
+
+function settlePendingWriteRejected(id, error = '用户拒绝执行该操作', { silent = false } = {}) {
+  const runner = pendingWriteRunners.get(id)
+  if (!runner || runner.running) return
+  pendingWriteRunners.delete(id)
+  clearPendingWriteTimer(runner)
+  removePendingWriteItem(id)
+  if (runner.messageRef) {
+    runner.messageRef.pending = false
+    runner.messageRef.status = 'cancelled'
+  }
+  runner.resolve(
+    silent
+      ? { approved: false, cancelled: true, silent: true }
+      : { approved: false, cancelled: true, error }
+  )
+}
+
+async function confirmPendingWrite(id) {
+  const runner = pendingWriteRunners.get(id)
+  if (!runner || runner.running) return
+  runner.running = true
+  clearPendingWriteTimer(runner)
+  const item = findPendingWriteItem(id)
+  if (item) item.status = 'running'
+  if (runner.messageRef) runner.messageRef.status = 'running'
+  let outcome
+  try {
+    const result = await runner.run()
+    outcome = { approved: true, result }
+  } catch (e) {
+    outcome = { approved: true, error: String(e) }
+  }
+  pendingWriteRunners.delete(id)
+  removePendingWriteItem(id)
+  if (runner.messageRef) runner.messageRef.pending = false
+  runner.resolve(outcome)
 }
 
 export function resolveToolConfirm(id, approved) {
-  const pending = pendingToolConfirms.get(id)
-  if (!pending) return
-  pendingToolConfirms.delete(id)
-  pending.message.pending = false
-  pending.message.status = approved ? 'running' : 'cancelled'
-  pending.resolve({ approved, message: pending.message })
+  if (approved) return confirmPendingWrite(id)
+  settlePendingWriteRejected(id)
+  return Promise.resolve()
+}
+
+export async function resolvePendingWrites(approved) {
+  if (pendingBatchRunning) return
+  const ids = state.pendingWrites.filter((w) => w.status === 'pending').map((w) => w.id)
+  if (!ids.length) return
+  if (!approved) {
+    for (const id of ids) settlePendingWriteRejected(id)
+    return
+  }
+  pendingBatchRunning = true
+  try {
+    for (const id of ids) await confirmPendingWrite(id)
+  } finally {
+    pendingBatchRunning = false
+  }
+}
+
+function requestToolConfirm(prepared, targetMessages) {
+  const id = `confirm-${Date.now()}-${++pendingWriteSeq}`
+  targetMessages.push({
+    id,
+    role: 'confirm',
+    pending: true,
+    status: 'pending',
+    title: prepared.title,
+    message: prepared.message,
+    confirmText: prepared.confirmText,
+    danger: Boolean(prepared.danger)
+  })
+  const msg = targetMessages[targetMessages.length - 1]
+  const { settled } = enqueuePendingWrite({
+    id,
+    source: 'ai',
+    title: prepared.title,
+    message: prepared.message,
+    confirmText: prepared.confirmText,
+    danger: Boolean(prepared.danger),
+    messageRef: msg,
+    run: () => prepared.execute()
+  })
+  return settled.then((outcome) => ({ ...outcome, message: msg }))
 }
 
 function mutationDoneText(name, result) {
@@ -1569,67 +1698,73 @@ function mutationDoneText(name, result) {
   return '已完成'
 }
 
-async function executeToolCall(call, toolSources, toolState, targetMessages) {
+async function queueOrRunToolCall(call, toolSources, toolState, targetMessages) {
   const args = parseToolArgs(call.arguments)
-  if (!args) return toolResult({ error: '工具参数不是有效的 JSON 对象' })
+  if (!args) return { result: toolResult({ error: '工具参数不是有效的 JSON 对象' }) }
   if (MUTATING_TOOLS.has(call.name)) {
     let prepared
     try {
       prepared = await prepareMutation(call.name, args)
     } catch (e) {
-      return toolResult({ error: String(e) })
+      return { result: toolResult({ error: String(e) }) }
     }
-    if (prepared.error) return toolResult({ error: prepared.error })
+    if (prepared.error) return { result: toolResult({ error: prepared.error }) }
     if (['create_note', 'append_note', 'overwrite_note'].includes(call.name)) {
       toolState.saveAttempted = true
     }
-    const { approved, message: confirmMsg } = await requestToolConfirm(
-      prepared,
-      targetMessages
-    )
-    if (!approved) return toolResult({ error: '用户拒绝执行该操作', cancelled: true })
-    try {
-      const result = await prepared.execute()
-      if (confirmMsg) {
-        confirmMsg.status = 'done'
-        confirmMsg.resultText = mutationDoneText(call.name, result)
-      }
-      if (
-        ['create_note', 'append_note', 'overwrite_note'].includes(call.name) &&
-        result?.ok &&
-        result.note_id != null
-      ) {
-        toolState.noteSaved = true
-        const existing = toolSources.find((s) => s.id === result.note_id)
-        if (existing) existing.title = result.title || existing.title || '未命名笔记'
-        else toolSources.push({ id: result.note_id, title: result.title || '未命名笔记' })
-      }
-      return toolResult(result)
-    } catch (e) {
-      if (confirmMsg) {
-        confirmMsg.status = 'error'
-        confirmMsg.resultText = String(e)
-      }
-      return toolResult({ error: String(e) })
-    }
+    return { waiter: requestToolConfirm(prepared, targetMessages) }
   }
   try {
     const result = await runReadTool(call.name, args, toolSources)
-    if (result == null) return toolResult({ error: `未知工具：${call.name}` })
+    if (result == null) return { result: toolResult({ error: `未知工具：${call.name}` }) }
     if (call.name === 'image_search' && !result.error) toolState.imageSearched = true
-    return toolResult(result)
+    return { result: toolResult(result) }
   } catch (e) {
-    return toolResult({ error: String(e) })
+    return { result: toolResult({ error: String(e) }) }
   }
 }
 
-let activeMcpRequestId = null
+async function finishQueuedToolCall(call, waiter, toolSources, toolState) {
+  const { approved, message: confirmMsg, result, error } = await waiter
+  if (!approved) {
+    if (confirmMsg) confirmMsg.status = 'cancelled'
+    return toolResult({ error: '用户拒绝执行该操作', cancelled: true })
+  }
+  if (error) {
+    if (confirmMsg) {
+      confirmMsg.status = 'error'
+      confirmMsg.resultText = error
+    }
+    return toolResult({ error })
+  }
+  if (confirmMsg) {
+    confirmMsg.status = 'done'
+    confirmMsg.resultText = mutationDoneText(call.name, result)
+  }
+  if (
+    ['create_note', 'append_note', 'overwrite_note'].includes(call.name) &&
+    result?.ok &&
+    result.note_id != null
+  ) {
+    toolState.noteSaved = true
+    const existing = toolSources.find((s) => s.id === result.note_id)
+    if (existing) existing.title = result.title || existing.title || '未命名笔记'
+    else toolSources.push({ id: result.note_id, title: result.title || '未命名笔记' })
+  }
+  return toolResult(result)
+}
+
 const cancelledMcpRequests = new Set()
 
 export function cancelMcpWriteRequest(requestId) {
-  if (!requestId || activeMcpRequestId !== requestId) return
+  if (!requestId) return
+  const item = state.pendingWrites.find((w) => w.requestId === requestId)
+  if (item) {
+    settlePendingWriteRejected(item.id, '请求已取消', { silent: true })
+    cancelledMcpRequests.delete(requestId)
+    return
+  }
   cancelledMcpRequests.add(requestId)
-  cancelDialog()
 }
 
 export async function handleMcpWriteRequest(payload) {
@@ -1644,77 +1779,50 @@ export async function handleMcpWriteRequest(payload) {
   const tool = payload?.tool || ''
   const args = payload?.args && typeof payload.args === 'object' ? payload.args : {}
   const timeoutMs = Math.max(1000, Number(payload?.timeout_ms) || 120000)
-  activeMcpRequestId = requestId
-  const clearActive = () => {
-    cancelledMcpRequests.delete(requestId)
-    if (activeMcpRequestId === requestId) activeMcpRequestId = null
-  }
   let prepared
   try {
     prepared = await prepareMutation(tool, args)
   } catch (e) {
-    clearActive()
+    cancelledMcpRequests.delete(requestId)
     await resolveResult({ error: String(e) })
     return
   }
-  if (cancelledMcpRequests.has(requestId) || activeMcpRequestId !== requestId) {
-    clearActive()
-    return
-  }
+  if (cancelledMcpRequests.delete(requestId)) return
   if (!prepared || prepared.error) {
-    clearActive()
     await resolveResult({ error: prepared?.error || `未知工具：${tool}` })
     return
   }
-  let settled = false
-  let timer = null
-  const finish = async (result) => {
-    if (settled) return
-    settled = true
-    clearActive()
-    if (timer != null) {
-      clearTimeout(timer)
-      timer = null
-    }
-    await resolveResult(result)
-  }
-  const message = `来源：${client}\n工具：${tool}\n\n${prepared.message}`
-  const confirmPromise = confirmDialog({
-    title: 'MCP 写入请求',
-    message,
+  const { settled } = enqueuePendingWrite({
+    id: `mcp-${requestId}`,
+    source: 'mcp',
+    client,
+    tool,
+    title: prepared.title || tool,
+    message: `来源：${client}\n工具：${tool}\n\n${prepared.message}`,
     confirmText: prepared.confirmText || '确认执行',
-    danger: Boolean(prepared.danger)
+    danger: Boolean(prepared.danger),
+    requestId,
+    timeoutMs,
+    timeoutError: '等待确认超时，操作已取消',
+    run: async () => {
+      let claimed = false
+      try {
+        claimed = await api.claimMcpWrite(requestId)
+      } catch {}
+      if (!claimed) throw new Error('请求已超时或取消')
+      return await prepared.execute()
+    }
   })
-  timer = setTimeout(async () => {
-    if (settled) return
-    cancelDialog()
-    await finish({ error: '等待确认超时，操作已取消', cancelled: true })
-  }, timeoutMs)
-  const approved = await confirmPromise
-  if (settled) return
-  if (!approved) {
-    await finish({ error: '用户拒绝执行该操作', cancelled: true })
+  const outcome = await settled
+  if (outcome.silent) return
+  if (outcome.error) {
+    await resolveResult({
+      error: outcome.error,
+      ...(outcome.cancelled ? { cancelled: true } : {})
+    })
     return
   }
-  if (timer != null) {
-    clearTimeout(timer)
-    timer = null
-  }
-  let claimed = false
-  try {
-    claimed = await api.claimMcpWrite(requestId)
-  } catch {}
-  if (settled) return
-  if (!claimed) {
-    await finish({ error: '请求已超时或取消', cancelled: true })
-    return
-  }
-  try {
-    const result = await prepared.execute()
-    await finish(result)
-  } catch (e) {
-    await finish({ error: String(e) })
-  }
+  await resolveResult(outcome.result)
 }
 
 export async function recallChatMessage(messageId) {
@@ -1769,12 +1877,24 @@ export async function editChatMessage(messageId, rawContent) {
 
 let streamSeq = 0
 
+function streamNow() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now()
+}
+
+function finishStreamThinking(streamMsg, startedAt) {
+  if (!streamMsg || streamMsg.thinking_ms > 0) return
+  streamMsg.thinking_ms = Math.max(1, Math.round(streamNow() - startedAt))
+}
+
 function pushStreamMessage(target) {
   target.push({
     id: `stream-${Date.now()}-${++streamSeq}`,
     role: 'assistant',
     content: '',
     reasoning: '',
+    thinking_ms: 0,
     sources: [],
     streaming: true
   })
@@ -1886,6 +2006,7 @@ export async function sendChatMessage(rawQuestion) {
     const maxRounds = 6
     for (let round = 0; round < maxRounds; round++) {
       const roundStream = pushStreamMessage(messages)
+      const roundStartedAt = streamNow()
       let res
       try {
         res = await api.aiChatTools(
@@ -1893,25 +2014,30 @@ export async function sendChatMessage(rawQuestion) {
           ASSISTANT_TOOLS,
           (delta) => {
             roundStream.content += delta
+            finishStreamThinking(roundStream, roundStartedAt)
           },
           (delta) => {
             roundStream.reasoning += delta
           }
         )
+        finishStreamThinking(roundStream, roundStartedAt)
       } catch (err) {
         removeStreamMessage(messages, roundStream.id)
         if (round === 0) {
           const fallback = pushStreamMessage(messages)
+          const fallbackStartedAt = streamNow()
           try {
             answer = await api.aiChat(
               baseMessages,
               (delta) => {
                 fallback.content += delta
+                finishStreamThinking(fallback, fallbackStartedAt)
               },
               (delta) => {
                 fallback.reasoning += delta
               }
             )
+            finishStreamThinking(fallback, fallbackStartedAt)
           } catch (fallbackErr) {
             removeStreamMessage(messages, fallback.id)
             throw fallbackErr
@@ -1959,24 +2085,36 @@ export async function sendChatMessage(rawQuestion) {
       }
       if (res.content) assistantMsg.content = res.content
       working.push(assistantMsg)
+      const results = new Map()
+      const queued = []
       for (const call of calls) {
-        const result = await executeToolCall(call, sources, toolState, messages)
-        working.push({ role: 'tool', tool_call_id: call.id, content: result })
+        const out = await queueOrRunToolCall(call, sources, toolState, messages)
+        if (out.waiter) queued.push({ call, waiter: out.waiter })
+        else results.set(call.id, out.result)
+      }
+      for (const { call, waiter } of queued) {
+        results.set(call.id, await finishQueuedToolCall(call, waiter, sources, toolState))
+      }
+      for (const call of calls) {
+        working.push({ role: 'tool', tool_call_id: call.id, content: results.get(call.id) })
       }
     }
     if (!answer && !degraded) {
       const finalMsg = pushStreamMessage(messages)
+      const finalStartedAt = streamNow()
       try {
         const finalRes = await api.aiChatTools(
           working,
           [],
           (delta) => {
             finalMsg.content += delta
+            finishStreamThinking(finalMsg, finalStartedAt)
           },
           (delta) => {
             finalMsg.reasoning += delta
           }
         )
+        finishStreamThinking(finalMsg, finalStartedAt)
         answer = finalRes?.content || finalMsg.content || ''
         streamMsg = finalMsg
       } catch {
@@ -1987,12 +2125,14 @@ export async function sendChatMessage(rawQuestion) {
       answer += '\n\n（当前 AI 接口不支持工具调用，本次已降级为普通回答。）'
     }
     if (!answer) answer = '操作已完成。'
-    const assistantId = await api.addChatMessage(sid, 'assistant', answer, sources)
+    const thinkingMs = streamMsg?.thinking_ms || 0
+    const assistantId = await api.addChatMessage(sid, 'assistant', answer, sources, thinkingMs)
     finalizeStreamMessage(messages, streamMsg, {
       id: assistantId,
       role: 'assistant',
       content: answer,
-      sources
+      sources,
+      thinking_ms: thinkingMs
     })
     await refreshChatSessions()
     return true
@@ -2329,17 +2469,20 @@ async function studyAiReply({ session, sid, history, userContent, searchQuery, m
     userContent
   })
   const streamMsg = pushStreamMessage(messages)
+  const startedAt = streamNow()
   let answer
   try {
     answer = await api.aiChat(
       requestMessages,
       (delta) => {
         streamMsg.content += delta
+        finishStreamThinking(streamMsg, startedAt)
       },
       (delta) => {
         streamMsg.reasoning += delta
       }
     )
+    finishStreamThinking(streamMsg, startedAt)
   } catch (e) {
     removeStreamMessage(messages, streamMsg.id)
     throw e
@@ -2348,7 +2491,13 @@ async function studyAiReply({ session, sid, history, userContent, searchQuery, m
     .slice(0, 4)
     .filter((r) => r.url)
     .map((r) => ({ title: r.title || r.url, url: r.url }))
-  const assistantId = await api.addStudyMessage(sid, 'assistant', answer, sources)
+  const assistantId = await api.addStudyMessage(
+    sid,
+    'assistant',
+    answer,
+    sources,
+    streamMsg.thinking_ms || 0
+  )
   return { assistantId, answer, sources, streamMsg }
 }
 
@@ -2383,7 +2532,8 @@ export async function startStudy() {
       id: assistantId,
       role: 'assistant',
       content: answer,
-      sources
+      sources,
+      thinking_ms: streamMsg?.thinking_ms || 0
     })
     await refreshStudySessions()
     return true
@@ -2485,7 +2635,8 @@ export async function sendStudyMessage(rawText) {
       id: assistantId,
       role: 'assistant',
       content: answer,
-      sources
+      sources,
+      thinking_ms: streamMsg?.thinking_ms || 0
     })
     await refreshStudySessions()
     return true

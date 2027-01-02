@@ -63,6 +63,7 @@ import Icon from './components/Icon.vue'
 import TreeItem from './components/TreeItem.vue'
 import NoteEditor from './components/NoteEditor.vue'
 import AppDialog from './components/AppDialog.vue'
+import PendingWritesPanel from './components/PendingWritesPanel.vue'
 import { confirmDialog, promptDialog, alertDialog, saveChoiceDialog } from './dialog.js'
 import {
   flushPending,
@@ -76,11 +77,13 @@ const AiPanel = defineAsyncComponent(() => import('./components/AiPanel.vue'))
 const StudyView = defineAsyncComponent(() => import('./components/StudyView.vue'))
 const GraphView = defineAsyncComponent(() => import('./components/GraphView.vue'))
 const NewStudyModal = defineAsyncComponent(() => import('./components/NewStudyModal.vue'))
+const OnboardingGuide = defineAsyncComponent(() => import('./components/OnboardingGuide.vue'))
 const SettingsView = defineAsyncComponent(() => import('./components/SettingsView.vue'))
 
 const appWindow = getCurrentWindow()
 const isMaximized = ref(false)
 const studyModalOpen = ref(false)
+const guideOpen = ref(false)
 const sidebarOpen = ref(true)
 const savedWidth = Number(localStorage.getItem('notable.sidebarWidth'))
 const sidebarWidth = ref(Number.isFinite(savedWidth) && savedWidth >= 200 ? savedWidth : 300)
@@ -1073,12 +1076,12 @@ async function initWithRecovery() {
   for (;;) {
     try {
       await init()
-      return
+      return true
     } catch (e) {
       const message = String(e)
       if (!message.includes('数据库已锁定')) {
         await alertDialog({ title: '启动失败', message })
-        return
+        return false
       }
       const key = await promptDialog({
         title: '解锁数据库',
@@ -1088,7 +1091,7 @@ async function initWithRecovery() {
       })
       if (!key) {
         await alertDialog({ title: '数据库未解锁', message: '未输入恢复密钥，无法打开数据库。' })
-        return
+        return false
       }
       try {
         await api.unlockDatabase(key)
@@ -1097,6 +1100,21 @@ async function initWithRecovery() {
       }
     }
   }
+}
+
+function guideSeen() {
+  try {
+    return localStorage.getItem('notable.guideSeen') === '1'
+  } catch {
+    return false
+  }
+}
+
+function closeGuide() {
+  guideOpen.value = false
+  try {
+    localStorage.setItem('notable.guideSeen', '1')
+  } catch {}
 }
 
 onMounted(async () => {
@@ -1141,7 +1159,7 @@ onMounted(async () => {
     run(restoreWindow)
   ])
   refreshMaximized()
-  await initPromise
+  const ready = await initPromise
   initCloudSync().catch(() => {})
   requestAnimationFrame(() => {
     refreshBoards().catch(() => {})
@@ -1150,6 +1168,7 @@ onMounted(async () => {
     const cliPath = await api.takeCliOpenFile()
     if (cliPath) await openExternalFile(cliPath)
   } catch {}
+  if (ready && !guideSeen()) guideOpen.value = true
 })
 
 onBeforeUnmount(() => {
@@ -1871,7 +1890,7 @@ onBeforeUnmount(() => {
         <AiPanel v-else-if="state.mode === 'ai'" />
         <StudyView v-else-if="state.mode === 'study'" @new-study="studyModalOpen = true" />
         <GraphView v-else-if="state.mode === 'graph'" />
-        <SettingsView v-else-if="state.mode === 'settings'" />
+        <SettingsView v-else-if="state.mode === 'settings'" @open-guide="guideOpen = true" />
       </main>
     </div>
     <div
@@ -1900,6 +1919,8 @@ onBeforeUnmount(() => {
       <button class="danger" @click="deleteColumnFromMenu">删除列</button>
     </div>
     <NewStudyModal v-if="studyModalOpen" @close="studyModalOpen = false" />
+    <OnboardingGuide v-if="guideOpen" @close="closeGuide" />
+    <PendingWritesPanel />
     <AppDialog />
   </div>
 </template>

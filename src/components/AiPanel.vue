@@ -3,7 +3,6 @@ import { computed, ref, watch } from 'vue'
 import {
   state,
   sendChatMessage,
-  resolveToolConfirm,
   editChatMessage,
   recallChatMessage
 } from '../store.js'
@@ -88,11 +87,7 @@ function send() {
       <div ref="msgsEl" class="ai-msgs">
         <div ref="msgsInner" class="ai-msgs-inner">
           <template v-for="(m, i) in state.chatMessages" :key="m.id ?? i">
-            <ToolConfirmCard
-              v-if="m.role === 'confirm'"
-              :message="m"
-              @resolve="resolveToolConfirm"
-            />
+            <ToolConfirmCard v-if="m.role === 'confirm'" :message="m" />
             <ChatBubble
               v-else
               :message="m"

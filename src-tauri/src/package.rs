@@ -1885,6 +1885,7 @@ pub fn apply_import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn mem() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -1900,6 +1901,29 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn read_manifest(dir: &Path) -> Manifest {
+        serde_json::from_str(
+            &std::fs::read_to_string(dir.join("notable-export.json")).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn all_package_files(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        walk(dir, &mut out);
+        out
     }
 
     #[test]
@@ -2204,6 +2228,275 @@ mod tests {
         assert_eq!(preview.summary.conflicts, 0);
         assert!(preview.warnings.is_empty(), "warnings={:?}", preview.warnings);
         assert_eq!(preview.summary.unchanged, preview.notes.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrip_preserves_edge_titles_tree_boards_and_visibility_losslessly() {
+        let conn = mem();
+        let empty = db::create_note(&conn, None, "", "空标题正文").unwrap();
+        let special = db::create_note(
+            &conn,
+            None,
+            "  a/b\\c:d*e?f\"g<h>i|j\u{0007}\nline.  ",
+            "特殊标题正文",
+        )
+        .unwrap();
+        let reserved = db::create_note(&conn, None, "CON", "保留设备名").unwrap();
+        let long_title = format!("{}😀", "长标题".repeat(30));
+        let long_note = db::create_note(&conn, None, &long_title, "长标题正文").unwrap();
+        let collision_a = db::create_note(&conn, None, "A/B", "碰撞一").unwrap();
+        let collision_b = db::create_note(&conn, None, "A:B", "碰撞二").unwrap();
+        let parent = db::create_note(&conn, None, "同名", "父正文").unwrap();
+        let child = db::create_note(&conn, Some(parent), "同名", "子正文").unwrap();
+        let mut deep = child;
+        for i in 0..6 {
+            deep = db::create_note(&conn, Some(deep), &format!("层级 {i}"), &format!("深 {i}"))
+                .unwrap();
+        }
+        let private_root = db::create_note(&conn, None, "私密根", "私密正文").unwrap();
+        let allowed = db::create_note(&conn, Some(private_root), "例外可见", "例外正文").unwrap();
+        db::set_note_ai_visibility(&conn, private_root, "private").unwrap();
+        db::set_note_ai_visibility(&conn, allowed, "allow").unwrap();
+        let denied = db::create_note(&conn, None, "单笔记隐藏", "隐藏正文").unwrap();
+        db::set_note_ai_visibility(&conn, denied, "deny").unwrap();
+        let original_links = format!(
+            "---\nuser_key: keep\n---\n子 [同名](note:{child})、空 [空](note:{empty})、例外 [例外](note:{allowed})；手写 [[未收录]] 与 `[代码](note:{child})`。"
+        );
+        let linked = db::create_note(&conn, None, "链接来源", &original_links).unwrap();
+        let external = db::open_or_create_external_note(&conn, "临时外部", "外部内容", "C:/tmp/外部.md")
+            .unwrap();
+        let trashed = db::create_note(&conn, None, "回收站笔记", "不应导出").unwrap();
+        db::delete_note(&conn, trashed).unwrap();
+
+        let board = db::create_board(&conn, "项目/看板: A").unwrap();
+        let col_a = db::create_column(&conn, board, "待办/列").unwrap();
+        let col_b = db::create_column(&conn, board, "待办:列").unwrap();
+        let board_note_a = db::create_board_note(&conn, col_a).unwrap();
+        let board_note_b = db::create_board_note(&conn, col_a).unwrap();
+        let board_note_c = db::create_board_note(&conn, col_b).unwrap();
+        db::update_note(&conn, board_note_a, "看板任务/一", "任务一").unwrap();
+        db::update_note(&conn, board_note_b, "看板任务:一", "任务二").unwrap();
+        db::update_note(&conn, board_note_c, "", "空标题任务").unwrap();
+        db::create_card(&conn, col_a, linked).unwrap();
+        db::create_card(&conn, col_a, allowed).unwrap();
+        let card_to_move = db::create_card(&conn, col_b, linked).unwrap();
+        let first_col_b_card = db::board_data(&conn, board)
+            .unwrap()
+            .cards
+            .iter()
+            .find(|c| c.column_id == col_b && c.note_id != linked)
+            .unwrap()
+            .id;
+        db::move_card(&conn, card_to_move, col_b, Some(first_col_b_card)).unwrap();
+        let default_board = db::list_boards(&conn).unwrap()[0].id;
+        let default_col = db::board_data(&conn, default_board).unwrap().columns[0].id;
+        db::create_card(&conn, default_col, denied).unwrap();
+
+        let dir = temp_dir("edge-roundtrip");
+        export_package(&conn, &dir, &mut |_, _| {}).unwrap();
+        let source_manifest = read_manifest(&dir);
+        assert!(!dir.join("笔记树/临时外部.md").exists());
+        assert!(!dir.join("笔记树/回收站笔记.md").exists());
+        assert!(source_manifest.notes.len() >= 16);
+
+        let fresh = mem();
+        for board in db::list_boards(&fresh).unwrap() {
+            db::delete_board(&fresh, board.id).unwrap();
+        }
+        let preview = preview_import(&fresh, &dir).unwrap();
+        assert_eq!(preview.summary.new_notes, source_manifest.notes.len());
+        assert!(!preview.notes.iter().any(|n| n.title == "临时外部" || n.title == "回收站笔记"));
+        apply_import(&fresh, &dir, &HashMap::new()).unwrap();
+
+        let notes = db::list_notes_for_export(&fresh).unwrap();
+        assert_eq!(notes.len(), source_manifest.notes.len());
+        assert_eq!(
+            notes.iter().filter(|n| n.board_only).count(),
+            source_manifest.notes.iter().filter(|n| n.board_only).count()
+        );
+        let by_uid: HashMap<&str, &db::ExportNote> =
+            notes.iter().map(|n| (n.uid.as_str(), n)).collect();
+        let source_by_uid: HashMap<&str, &ManifestNote> = source_manifest
+            .notes
+            .iter()
+            .map(|n| (n.uid.as_str(), n))
+            .collect();
+        for (uid, mnote) in &source_by_uid {
+            let note = by_uid.get(uid).unwrap_or_else(|| panic!("missing uid {uid}"));
+            assert_eq!(note.title, mnote.title);
+            assert_eq!(note.board_only, mnote.board_only);
+            assert_eq!(db::normalize_ai_visibility(&note.ai_visibility), mnote.ai_visibility);
+        }
+        let imported_by_uid: HashMap<&str, &db::ExportNote> = notes.iter().map(|n| (n.uid.as_str(), n)).collect();
+        for imported in &notes {
+            let source = source_by_uid.get(imported.uid.as_str()).unwrap();
+            let imported_parent_uid = imported
+                .parent_id
+                .and_then(|pid| notes.iter().find(|n| n.id == pid))
+                .map(|p| p.uid.as_str());
+            assert_eq!(imported_parent_uid, source.parent_uid.as_deref(), "parent mismatch for {}", imported.title);
+        }
+        let linked_uid = source_manifest
+            .notes
+            .iter()
+            .find(|n| n.title == "链接来源")
+            .unwrap()
+            .uid
+            .clone();
+        let linked_new = imported_by_uid.get(linked_uid.as_str()).unwrap();
+        let linked_content = db::get_note(&fresh, linked_new.id).unwrap().unwrap().content;
+        assert!(linked_content.starts_with("---\nuser_key: keep\n---\n"));
+        assert!(linked_content.contains(&format!("[同名](note:{})", by_uid.values().find(|n| n.title == "同名" && n.parent_id.is_some() && n.board_only == false).map(|n| n.id).unwrap_or(0))));
+        assert!(linked_content.contains("手写 [[未收录]]"));
+        assert!(linked_content.contains(&format!("`[代码](note:{child})`")));
+        let empty_new = notes.iter().find(|n| n.uid == source_manifest.notes.iter().find(|n| n.title.is_empty() && !n.board_only && n.ai_visibility == "inherit").map(|n| n.uid.as_str()).unwrap_or("")).unwrap();
+        assert!(linked_content.contains(&format!("[空](note:{})", empty_new.id)));
+        assert!(!linked_content.contains("[已隐藏笔记]"));
+
+        let dir2 = temp_dir("edge-reexport");
+        export_package(&fresh, &dir2, &mut |_, _| {}).unwrap();
+        let roundtrip_manifest = read_manifest(&dir2);
+        let a = serde_json::to_value(&source_manifest).unwrap();
+        let b = serde_json::to_value(&roundtrip_manifest).unwrap();
+        assert_eq!(a["notes"], b["notes"], "manifest notes changed after round-trip");
+        assert_eq!(a["boards"], b["boards"], "manifest boards changed after round-trip");
+
+        let preview_again = preview_import(&fresh, &dir).unwrap();
+        assert_eq!(preview_again.summary.conflicts, 0);
+        assert_eq!(preview_again.summary.unchanged, source_manifest.notes.len());
+        let _ = (special, reserved, long_note, collision_a, collision_b, deep, external);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn preview_is_read_only_and_failed_import_rolls_back_sqlite() {
+        let conn = mem();
+        let note = db::create_note(&conn, None, "基础", "原始内容").unwrap();
+        let board = db::create_board(&conn, "看板").unwrap();
+        let col = db::create_column(&conn, board, "列").unwrap();
+        let task = db::create_board_note(&conn, col).unwrap();
+        db::update_note(&conn, task, "任务", "任务正文").unwrap();
+        let dir = temp_dir("sqlite-truth");
+        export_package(&conn, &dir, &mut |_, _| {}).unwrap();
+        let file = dir.join("笔记树/基础.md");
+        let original_file = std::fs::read(&file).unwrap();
+        let modified = String::from_utf8(original_file.clone())
+            .unwrap()
+            .replace("原始内容", "文件外部修改");
+        std::fs::write(&file, modified.as_bytes()).unwrap();
+        let modified_bytes = std::fs::read(&file).unwrap();
+        let before = db::list_notes_for_export(&conn).unwrap();
+        let preview = preview_import(&conn, &dir).unwrap();
+        assert_eq!(preview.summary.updated_notes, 1);
+        assert_eq!(db::get_note(&conn, note).unwrap().unwrap().content, "原始内容");
+        assert_eq!(std::fs::read(&file).unwrap(), modified_bytes);
+        assert_eq!(
+            db::list_notes_for_export(&conn).unwrap().len(),
+            before.len()
+        );
+        // 重复预览仍只读，文件外部修改不会自动写回 SQLite。
+        let preview2 = preview_import(&conn, &dir).unwrap();
+        assert_eq!(preview2.summary.updated_notes, 1);
+        assert_eq!(db::get_note(&conn, note).unwrap().unwrap().content, "原始内容");
+
+        // 损坏的 manifest 不会修改 SQLite。
+        let bad_dir = temp_dir("bad-manifest");
+        std::fs::copy(dir.join("notable-export.json"), bad_dir.join("notable-export.json")).unwrap();
+        std::fs::write(bad_dir.join("notable-export.json"), b"{not-json").unwrap();
+        assert!(preview_import(&conn, &bad_dir).is_err());
+        assert!(apply_import(&conn, &bad_dir, &HashMap::new()).is_err());
+        assert_eq!(db::get_note(&conn, note).unwrap().unwrap().content, "原始内容");
+
+        // 导入中途失败（重复卡片 UID）必须整体回滚，不能留下半成品笔记。
+        let rollback_dir = temp_dir("rollback");
+        export_package(&conn, &rollback_dir, &mut |_, _| {}).unwrap();
+        let manifest_path = rollback_dir.join("notable-export.json");
+        let mut manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let card = manifest["boards"][1]["columns"][0]["cards"][0].clone();
+        manifest["boards"][1]["columns"][0]["cards"]
+            .as_array_mut()
+            .unwrap()
+            .push(card);
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        let fresh = mem();
+        let before_notes = db::list_notes_for_export(&fresh).unwrap().len();
+        let before_boards = db::list_boards(&fresh).unwrap().len();
+        assert!(apply_import(&fresh, &rollback_dir, &HashMap::new()).is_err());
+        assert_eq!(db::list_notes_for_export(&fresh).unwrap().len(), before_notes);
+        assert_eq!(db::list_boards(&fresh).unwrap().len(), before_boards);
+        let _ = (board, original_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bad_dir);
+        let _ = std::fs::remove_dir_all(&rollback_dir);
+    }
+
+    #[test]
+    fn permission_matrix_export_excludes_hidden_notes_without_leaking_tokens() {
+        let conn = mem();
+        let token = "PM_EXPORT_SECRET_4c8e";
+        let visible = db::create_note(&conn, None, "公开", "公开正文").unwrap();
+        let private_root = db::create_note(&conn, None, "私密导出标题", &format!("{token} 私密正文")).unwrap();
+        let hidden_child = db::create_note(&conn, Some(private_root), "继承隐藏", &format!("{token} 子正文")).unwrap();
+        let allowed = db::create_note(&conn, Some(private_root), "例外可见", "例外正文").unwrap();
+        let denied = db::create_note(&conn, None, "单笔记隐藏", &format!("{token} 拒绝正文")).unwrap();
+        db::set_note_ai_visibility(&conn, private_root, "private").unwrap();
+        db::set_note_ai_visibility(&conn, allowed, "allow").unwrap();
+        db::set_note_ai_visibility(&conn, denied, "deny").unwrap();
+        db::update_note(
+            &conn,
+            visible,
+            "公开",
+            &format!(
+                "链接 [私密标题](note:{private_root}) [继承](note:{hidden_child}) [例外](note:{allowed}) [拒绝](note:{denied})"
+            ),
+        )
+        .unwrap();
+        let board = db::create_board(&conn, "看板").unwrap();
+        let col = db::create_column(&conn, board, "列").unwrap();
+        db::create_card(&conn, col, visible).unwrap();
+        db::create_card(&conn, col, private_root).unwrap();
+        db::create_card(&conn, col, hidden_child).unwrap();
+        db::create_card(&conn, col, denied).unwrap();
+        db::create_card(&conn, col, allowed).unwrap();
+
+        let dir = temp_dir("permission-export");
+        let bundle = collect_export_bundle(&conn, true).unwrap();
+        export_bundle(&bundle, &dir, &mut |_, _| {}).unwrap();
+        let manifest_raw = std::fs::read_to_string(dir.join("notable-export.json")).unwrap();
+        assert!(!manifest_raw.contains(token));
+        assert!(!manifest_raw.contains("私密导出标题"));
+        assert!(!manifest_raw.contains("继承隐藏"));
+        for path in all_package_files(&dir) {
+            let raw = std::fs::read(&path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&raw);
+            assert!(!text.contains(token), "secret token leaked in {}", path.display());
+            assert!(!text.contains("私密导出标题"), "hidden title leaked in {}", path.display());
+        }
+        let manifest = read_manifest(&dir);
+        assert_eq!(manifest.notes.len(), 2);
+        assert!(manifest.notes.iter().all(|n| n.title == "公开" || n.title == "例外可见"));
+        let visible_file = std::fs::read_to_string(dir.join("笔记树/公开.md")).unwrap();
+        assert!(visible_file.contains("[已隐藏笔记]"));
+        assert!(visible_file.contains("[[笔记树/例外可见|例外]]"));
+        assert!(!visible_file.contains("note:"));
+
+        let fresh = mem();
+        apply_import(&fresh, &dir, &HashMap::new()).unwrap();
+        let notes = db::list_notes_for_export(&fresh).unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(!notes.iter().any(|n| n.title == "私密导出标题" || n.title == "继承隐藏" || n.title == "单笔记隐藏"));
+        let allowed_new = notes.iter().find(|n| n.title == "例外可见").unwrap();
+        assert_eq!(allowed_new.ai_visibility, "allow");
+        assert_eq!(allowed_new.parent_id, None);
+        let boards = db::list_boards(&fresh).unwrap();
+        let cards = boards
+            .iter()
+            .flat_map(|b| db::board_data(&fresh, b.id).unwrap().cards)
+            .count();
+        assert_eq!(cards, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
