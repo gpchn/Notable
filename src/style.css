@@ -2196,37 +2196,22 @@ button.danger:hover {
   min-height: 0;
   position: relative;
 }
-.study-progress-row {
-  height: 28px;
-  flex: 0 0 28px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 0 16px;
-  background: var(--bg);
-  font-size: 11.5px;
-  color: var(--muted);
-}
-.study-progress-label { flex: 0 0 auto; white-space: nowrap; }
-.study-progress-track {
-  flex: 1;
-  min-width: 60px;
-  height: 6px;
+.study-head { position: relative; }
+.study-head-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
   background: var(--panel-3);
   overflow: hidden;
+  pointer-events: none;
 }
-.study-progress-fill {
+.study-head-progress-fill {
   display: block;
   height: 100%;
   background: var(--accent);
   transition: width var(--ease);
-}
-.study-progress-value {
-  flex: 0 0 auto;
-  min-width: 34px;
-  text-align: right;
-  color: var(--accent-ink);
-  font-variant-numeric: tabular-nums;
 }
 .study-work { flex: 1; display: flex; min-height: 0; min-width: 0; position: relative; }
 .study-chat { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }

@@ -235,24 +235,20 @@ onBeforeUnmount(() => {
         >
       </template>
       <span v-else class="view-title">AI 导学</span>
-    </div>
-    <div
-      v-if="state.studySession"
-      class="study-progress-row"
-      :title="`AI 评估当前学习进度：${studyProgress}%`"
-    >
-      <span class="study-progress-label">学习进度</span>
       <span
-        class="study-progress-track"
+        v-if="state.studySession"
+        class="study-head-progress"
         role="progressbar"
         aria-label="学习进度"
         aria-valuemin="0"
         aria-valuemax="100"
         :aria-valuenow="studyProgress"
       >
-        <span class="study-progress-fill" :style="{ width: studyProgress + '%' }"></span>
+        <span
+          class="study-head-progress-fill"
+          :style="{ width: studyProgress + '%' }"
+        ></span>
       </span>
-      <span class="study-progress-value">{{ studyProgress }}%</span>
     </div>
     <div v-if="!state.studySession" class="empty">
       <div class="empty-icon"><Icon name="study" :size="26" /></div>
