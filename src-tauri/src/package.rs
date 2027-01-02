@@ -2347,7 +2347,7 @@ mod tests {
         let linked_new = imported_by_uid.get(linked_uid.as_str()).unwrap();
         let linked_content = db::get_note(&fresh, linked_new.id).unwrap().unwrap().content;
         assert!(linked_content.starts_with("---\nuser_key: keep\n---\n"));
-        assert!(linked_content.contains(&format!("[同名](note:{})", by_uid.values().find(|n| n.title == "同名" && n.parent_id.is_some() && n.board_only == false).map(|n| n.id).unwrap_or(0))));
+        assert!(linked_content.contains(&format!("[同名](note:{})", by_uid.values().find(|n| n.title == "同名" && n.parent_id.is_some() && !n.board_only).map(|n| n.id).unwrap_or(0))));
         assert!(linked_content.contains("手写 [[未收录]]"));
         assert!(linked_content.contains(&format!("`[代码](note:{child})`")));
         let empty_new = notes.iter().find(|n| n.uid == source_manifest.notes.iter().find(|n| n.title.is_empty() && !n.board_only && n.ai_visibility == "inherit").map(|n| n.uid.as_str()).unwrap_or("")).unwrap();

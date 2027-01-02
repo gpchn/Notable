@@ -1056,10 +1056,10 @@ pub fn merge_remote_tx(conn: &Connection, remote: &SyncPayload) -> Result<MergeO
     let mut applied = false;
     let tx: &Connection = conn;
     for (kind, uid) in tombstone_removes {
-        remove_tombstone(&tx, &kind, &uid)?;
+        remove_tombstone(tx, &kind, &uid)?;
     }
     for (kind, uid, deleted_at) in tombstone_adds {
-        touch_tombstone(&tx, &kind, &uid, deleted_at)?;
+        touch_tombstone(tx, &kind, &uid, deleted_at)?;
     }
     let mut pending_parents: Vec<(i64, Option<String>)> = Vec::new();
     let mut pending_links: Vec<(i64, String)> = Vec::new();
@@ -1068,7 +1068,7 @@ pub fn merge_remote_tx(conn: &Connection, remote: &SyncPayload) -> Result<MergeO
             NoteOp::Upsert { existing_id, note } => {
                 let parent_uid = note.parent_uid.clone();
                 let content = note.content.clone();
-                let id = upsert_note(&tx, existing_id, &note)?;
+                let id = upsert_note(tx, existing_id, &note)?;
                 pending_parents.push((id, parent_uid));
                 pending_links.push((id, content));
                 applied = true;
@@ -1080,11 +1080,11 @@ pub fn merge_remote_tx(conn: &Connection, remote: &SyncPayload) -> Result<MergeO
                 copy.board_only = false;
                 copy.created_at = now;
                 copy.updated_at = now;
-                let fresh_uid = crate::db::new_uid(&tx).map_err(|e| e.to_string())?;
+                let fresh_uid = crate::db::new_uid(tx).map_err(|e| e.to_string())?;
                 copy.uid = fresh_uid;
                 let parent_uid = copy.parent_uid.clone();
                 let content = copy.content.clone();
-                let id = upsert_note(&tx, None, &copy)?;
+                let id = upsert_note(tx, None, &copy)?;
                 pending_parents.push((id, parent_uid));
                 pending_links.push((id, content));
                 applied = true;
@@ -1102,7 +1102,7 @@ pub fn merge_remote_tx(conn: &Connection, remote: &SyncPayload) -> Result<MergeO
                     .map_err(|e| e.to_string())?;
                 if changed > 0 {
                     if let Some(uid) = uid.filter(|u| !u.is_empty()) {
-                        touch_tombstone(&tx, "note", &uid, now)?;
+                        touch_tombstone(tx, "note", &uid, now)?;
                     }
                     applied = true;
                 }
@@ -1110,7 +1110,7 @@ pub fn merge_remote_tx(conn: &Connection, remote: &SyncPayload) -> Result<MergeO
         }
     }
     // 重新解析父级 uid，避免批量新增/移动后父级尚未落库，并打断并发移动形成的环。
-    let note_ids = active_note_ids_by_uid(&tx)?;
+    let note_ids = active_note_ids_by_uid(tx)?;
     let mut parent_map: HashMap<i64, Option<i64>> = {
         let mut stmt = tx
             .prepare("SELECT id, parent_id FROM notes WHERE deleted_at IS NULL AND external_path IS NULL")
@@ -1163,7 +1163,7 @@ pub fn merge_remote_tx(conn: &Connection, remote: &SyncPayload) -> Result<MergeO
         )
         .map_err(|e| e.to_string())?;
     }
-    let note_ids = active_note_ids_by_uid(&tx)?;
+    let note_ids = active_note_ids_by_uid(tx)?;
     let uid_to_id: HashMap<String, i64> = note_ids
         .iter()
         .map(|(uid, id)| (uid.clone(), *id))
@@ -1175,7 +1175,7 @@ pub fn merge_remote_tx(conn: &Connection, remote: &SyncPayload) -> Result<MergeO
             params![id, content],
         )
         .map_err(|e| e.to_string())?;
-        crate::db::sync_links(&tx, id, &content).map_err(|e| e.to_string())?;
+        crate::db::sync_links(tx, id, &content).map_err(|e| e.to_string())?;
     }
     for op in board_ops {
         match op {
@@ -1184,16 +1184,16 @@ pub fn merge_remote_tx(conn: &Connection, remote: &SyncPayload) -> Result<MergeO
                 board,
             } => {
                 if let Some(id) = existing_id {
-                    replace_board(&tx, id, &board, &note_ids)?;
+                    replace_board(tx, id, &board, &note_ids)?;
                 } else {
-                    insert_board(&tx, &board, &note_ids, false)?;
+                    insert_board(tx, &board, &note_ids, false)?;
                 }
                 applied = true;
             }
             BoardOp::Copy { source } => {
                 let mut copy = source;
                 copy.name = format!("{}（冲突副本）", copy.name);
-                insert_board(&tx, &copy, &note_ids, true)?;
+                insert_board(tx, &copy, &note_ids, true)?;
                 applied = true;
             }
             BoardOp::Delete { id } => {
@@ -1209,7 +1209,7 @@ pub fn merge_remote_tx(conn: &Connection, remote: &SyncPayload) -> Result<MergeO
                 )
                 .map_err(|e| e.to_string())?;
                 if let Some(board_uid) = board_uid.filter(|u| !u.is_empty()) {
-                    touch_tombstone(&tx, "board", &board_uid, now)?;
+                    touch_tombstone(tx, "board", &board_uid, now)?;
                 }
                 applied = true;
             }

@@ -1116,7 +1116,7 @@ fn permission_matrix_retrieval_blocks_private_hidden_notes_and_links() {
     assert!(get_note_for_ai(&conn, hidden_child).unwrap().is_none());
     assert!(get_note_for_ai(&conn, denied).unwrap().is_none());
     let visible_ai = get_note_for_ai(&conn, visible).unwrap().unwrap();
-    assert!(!visible_ai.content.contains(&token));
+    assert!(!visible_ai.content.contains(token));
     assert!(!visible_ai.content.contains(&format!("note:{private_root}")));
     assert!(!visible_ai.content.contains(&format!("note:{hidden_child}")));
     assert!(visible_ai.content.contains("[已隐藏笔记]"));
