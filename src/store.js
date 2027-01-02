@@ -24,7 +24,11 @@ import {
   hasInvalidImageMarkdown
 } from './lib/aiTools.js'
 import { alertDialog, confirmDialog, saveChoiceDialog } from './dialog.js'
-import { clampStudyProgress, extractStudyProgress } from './lib/studyProgress.js'
+import {
+  clampStudyProgress,
+  extractStudyProgress,
+  findStudyProgress
+} from './lib/studyProgress.js'
 
 function loadGraphPrefs() {
   try {
@@ -2478,6 +2482,14 @@ async function studyAiReply({ session, sid, history, userContent, searchQuery, m
       (delta) => {
         streamMsg.content += delta
         finishStreamThinking(streamMsg, startedAt)
+        const liveProgress = findStudyProgress(streamMsg.content)
+        if (
+          liveProgress != null &&
+          state.studyCurrentId === sid &&
+          state.studySession?.id === sid
+        ) {
+          state.studySession.progress = liveProgress
+        }
       },
       (delta) => {
         streamMsg.reasoning += delta

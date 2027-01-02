@@ -1400,14 +1400,14 @@ test('study sessions persist turns, always search, repair and delete keep notes'
   await withBackend(
     {
       ai_chat: () =>
-        '继续。\n\n<!--notable-progress: 80 -->'
+        '继续。\n\n【学习进度】80'
     },
     async () => {
       await sendStudyMessage('继续')
     }
   )
   assert.equal(state.studySession.progress, 80)
-  assert.ok(!state.studyMessages.at(-1).content.includes('notable-progress'))
+  assert.ok(!state.studyMessages.at(-1).content.includes('学习进度】'))
 
   const noteCount = backend.data.notes.size
   await deleteStudySession(id)

@@ -42,6 +42,7 @@ test('ai: prompt keeps citation and grounding rules', () => {
 test('ai: study prompt enforces a calm socratic teaching cadence', () => {
   assert.ok(STUDY_SYSTEM_PROMPT.includes('禁止大段文字'))
   assert.ok(STUDY_SYSTEM_PROMPT.includes('【学习进度】数字'))
+  assert.ok(STUDY_SYSTEM_PROMPT.trimEnd().endsWith('不能省略或沿用旧值。'))
   assert.ok(STUDY_SYSTEM_PROMPT.includes('提问是可选工具'))
   assert.ok(STUDY_SYSTEM_PROMPT.includes('每次最多 1 个问题'))
   assert.ok(STUDY_SYSTEM_PROMPT.includes('不能连续两轮只提问'))
