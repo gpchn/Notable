@@ -28,6 +28,7 @@ Notable 的版本更新记录。版本号与 `package.json`、`src-tauri/Cargo.t
 
 ### 修复
 
+- 修复新增 `progress`/`thinking_ms` 列时未递增 schema 版本，导致已有数据库加载 AI 学习记录/对话时出现“no such column”的问题。
 - 修复同步竞态、设置页状态串账号、邮箱验证码重试、额度异常值显示、AI 流式/配额错误提示与上下文过长等问题。
 
 ## [0.3.4] - 2027-01-01

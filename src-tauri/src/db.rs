@@ -334,7 +334,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 // 新增需要迁移的 schema 变更时递增。
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SYNC_PROTOCOL_VERSION: &str = "3";
 
 fn reset_legacy_sync_state(conn: &Connection) -> rusqlite::Result<()> {

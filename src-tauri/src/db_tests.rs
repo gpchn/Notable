@@ -1138,3 +1138,23 @@ fn permission_matrix_retrieval_blocks_private_hidden_notes_and_links() {
     assert_eq!(ai_board.cards[0].note_id, visible);
     let _ = allowed;
 }
+
+#[test]
+fn migration_from_v1_adds_progress_and_thinking_columns() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE chat_sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+         CREATE TABLE chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);
+         CREATE TABLE study_sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, goal TEXT NOT NULL DEFAULT '', root_note_id INTEGER NOT NULL, web_search INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+         CREATE TABLE study_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL);
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    prepare(&conn).unwrap();
+    let session = create_study_session(&conn, "旧库升级", "", None, true).unwrap();
+    add_study_message(&conn, session, "assistant", "内容", "[]", 0, Some(60)).unwrap();
+    assert_eq!(list_study_sessions(&conn).unwrap()[0].progress, 60);
+    let sid = create_chat_session(&conn, "旧对话").unwrap();
+    add_chat_message(&conn, sid, "assistant", "回答", "[]", 1200).unwrap();
+    assert_eq!(list_chat_messages(&conn, sid).unwrap()[0].thinking_ms, 1200);
+}

@@ -89,7 +89,7 @@
 - `vite.config.js` 的 `server.watch.ignored: ['**/src-tauri/**']` 不能删，否则链接 exe 时 Vite watcher 会 EBUSY 崩溃。
 - Tauri capabilities 需要窗口权限：minimize / toggle-maximize / close / destroy / is-maximized / start-dragging / set-size / set-position。
 - `tauri.conf.json` 的 CSP 放行远程图片（`img-src ... https: http:`）和 Vditor 需要的 inline/eval；如果编辑器或 IPC 在实机上报 CSP 错误，先看缺失的 directive，不要直接改回 `null`。
-- 修改 schema 时，现有用户数据库会保留；用 `prepare()` 里的迁移处理，不要假设全新建库。
+- 修改 schema 时，现有用户数据库会保留；用 `prepare()` 里的迁移处理，不要假设全新建库；新增列/索引时必须同时递增 `db.rs` 的 `SCHEMA_VERSION`（当前 `2`），否则 `user_version` 已是最新版的旧库会跳过 `migrate()`。
 - 不要删除 `src-tauri/icons` 或 `public/vditor`；根目录 `index.html` 是 Vite 应用入口（挂载 `/src/main.js`），删掉会导致前端构建失败。
 - Windows 构建 Tauri 客户端需要 NASM 与原生 Perl（Strawberry Perl 或在 PATH 中的 `perl`），Vendored OpenSSL 首次编译耗时较长且之后走缓存；根 `.cargo/config.toml` 用 `scripts/openssl-perl.cmd` 定位 Perl，不要删除。`lib.rs` 与 `main.rs` 顶部保留 `#![allow(linker_messages)]` 以屏蔽 OpenSSL 缺少 `ossl_static.pdb` 的 LNK4099 链接警告。
 - 云服务端 `server/` 独立于 Tauri crate；`server/target/`、`server/data/`、`server/dist/` 在 `.gitignore` 中。Linux 部署文档在 `server/README.md`（静态二进制、systemd、Caddy/Nginx HTTPS 反代、Docker Compose、AI 代理配置和排障）；`server/dist/notable-server-linux-x86_64` 是本地构建产物，不随 git 提交。
