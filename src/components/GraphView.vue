@@ -475,7 +475,7 @@ watch(
 </script>
 
 <template>
-  <div class="graph-view">
+  <div class="graph-view" data-guide="graph-view">
     <div class="view-head" data-tauri-drag-region>
       <span class="view-title">关系图谱</span>
     </div>
@@ -483,7 +483,7 @@ watch(
       <canvas ref="canvasEl"></canvas>
       <div v-if="!state.graphNodes.length && !state.graphLoading" class="graph-empty">
         <div class="empty-icon"><Icon name="graph" :size="26" /></div>
-        <p>还没有笔记可以绘制关系图谱</p>
+        <p data-guide-avoid>还没有笔记可以绘制关系图谱</p>
       </div>
       <div v-if="state.graphLoading" class="graph-loading">加载中…</div>
     </div>

@@ -13,6 +13,7 @@ const ICONS = {
   'chevron-right': ['m9 18 6-6-6-6'],
   'chevron-left': ['m15 18-6-6 6-6'],
   'chevron-down': ['m6 9 6 6 6-6'],
+  copy: ['M8 8h14v14H8Z', 'M16 8V4H4v12h4'],
   'book-open': [
     'M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z',
     'M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z'

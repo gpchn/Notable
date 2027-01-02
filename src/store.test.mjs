@@ -1388,15 +1388,26 @@ test('study sessions persist turns, always search, repair and delete keep notes'
   await withBackend(
     {
       ai_chat: () =>
-        '已经理解所有权规则。\n\n<!--notable-progress: 65 -->'
+        '已经理解所有权规则。\n\n【学习进度】65'
     },
     async () => {
       await sendStudyMessage('我理解了，因为值只能有一个所有者')
     }
   )
   assert.equal(state.studySession.progress, 65)
-  assert.ok(!state.studyMessages.at(-1).content.includes('notable-progress'))
+  assert.ok(!state.studyMessages.at(-1).content.includes('学习进度】'))
   assert.ok(state.studyMessages.at(-1).content.includes('已经理解所有权规则'))
+  await withBackend(
+    {
+      ai_chat: () =>
+        '继续。\n\n<!--notable-progress: 80 -->'
+    },
+    async () => {
+      await sendStudyMessage('继续')
+    }
+  )
+  assert.equal(state.studySession.progress, 80)
+  assert.ok(!state.studyMessages.at(-1).content.includes('notable-progress'))
 
   const noteCount = backend.data.notes.size
   await deleteStudySession(id)

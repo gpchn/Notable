@@ -34,11 +34,14 @@ test('ai: prompt keeps citation and grounding rules', () => {
   assert.ok(SYSTEM_PROMPT.includes('tools'))
   assert.ok(SYSTEM_PROMPT.includes('[1][2]'))
   assert.ok(SYSTEM_PROMPT.includes('不要编造'))
+  assert.ok(SYSTEM_PROMPT.includes('禁止大段文字'))
   assert.ok(STUDY_SYSTEM_PROMPT.includes('费曼'))
   assert.ok(STUDY_SYSTEM_PROMPT.includes('不能修改用户笔记'))
 })
 
 test('ai: study prompt enforces a calm socratic teaching cadence', () => {
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('禁止大段文字'))
+  assert.ok(STUDY_SYSTEM_PROMPT.includes('【学习进度】数字'))
   assert.ok(STUDY_SYSTEM_PROMPT.includes('提问是可选工具'))
   assert.ok(STUDY_SYSTEM_PROMPT.includes('每次最多 1 个问题'))
   assert.ok(STUDY_SYSTEM_PROMPT.includes('不能连续两轮只提问'))

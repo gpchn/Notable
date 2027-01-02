@@ -145,7 +145,7 @@ async function removeCard(id) {
 </script>
 
 <template>
-  <div class="board-view">
+  <div class="board-view" data-guide="board-view">
     <div class="columns" v-if="state.boardData" @scroll.passive="hidePreview">
       <div
         class="column"
@@ -157,6 +157,7 @@ async function removeCard(id) {
       >
         <div
           class="column-head"
+          data-guide-avoid
           tabindex="0"
           @keydown="onColumnKey($event, col)"
           @contextmenu.prevent="emit('column-context', col, $event)"
@@ -229,7 +230,7 @@ async function removeCard(id) {
     </div>
     <div v-else class="empty">
       <div class="empty-icon"><Icon name="board" :size="26" /></div>
-      <p>还没有看板。先在左侧新建一个看板。</p>
+      <p data-guide-avoid>还没有看板。先在左侧新建一个看板。</p>
     </div>
     <Teleport to="body">
       <div

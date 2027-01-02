@@ -79,7 +79,7 @@ function send() {
 </script>
 
 <template>
-  <div class="ai-view ai-main">
+  <div class="ai-view ai-main" data-guide="ai-panel">
     <div class="view-head" data-tauri-drag-region>
       <span class="view-title">{{ currentTitle }}</span>
     </div>
@@ -124,7 +124,7 @@ function send() {
         <Icon name="chevron-down" :size="16" />
       </button>
     </div>
-    <div class="ai-input">
+    <div class="ai-input" data-guide-avoid>
       <input
         v-model="q"
         autocomplete="off"

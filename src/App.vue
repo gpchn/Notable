@@ -1241,6 +1241,7 @@ onBeforeUnmount(() => {
       <aside
         v-if="state.view !== 'settings'"
         class="sidebar"
+        :data-guide="'sidebar-' + state.view"
         :class="{ collapsed: !sidebarOpen }"
         :inert="!sidebarOpen"
         :style="sidebarOpen ? { width: sidebarWidth + 'px', flexBasis: sidebarWidth + 'px' } : null"
@@ -1888,8 +1889,8 @@ onBeforeUnmount(() => {
         <NoteEditor v-if="state.mode === 'notes' && state.note" />
         <div v-else-if="state.mode === 'notes'" class="empty">
           <div class="empty-icon"><Icon name="note" :size="26" /></div>
-          <p>选择左侧的笔记，或新建一篇开始写。</p>
-          <button class="primary" @click="newNote(null)">
+          <p data-guide-avoid>选择左侧的笔记，或新建一篇开始写。</p>
+          <button class="primary" data-guide-avoid @click="newNote(null)">
             <Icon name="plus" :size="15" /> 新建笔记
           </button>
         </div>

@@ -472,11 +472,34 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+fn html_title(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let start = lower.find("<title")?;
+    let open_end = lower[start..].find('>')? + start + 1;
+    let close = lower[open_end..].find("</title>")? + open_end;
+    let title = body[open_end..close]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title: String = title.chars().take(120).collect();
+    (!title.is_empty()).then_some(title)
+}
+
 fn server_error_text(status: reqwest::StatusCode, body: &str) -> String {
-    let message = serde_json::from_str::<serde_json::Value>(body)
+    let trimmed = body.trim();
+    if let Some(message) = serde_json::from_str::<serde_json::Value>(trimmed)
         .ok()
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
-        .unwrap_or_else(|| body.trim().chars().take(200).collect());
+    {
+        return message;
+    }
+    if trimmed.starts_with('<') {
+        return match html_title(trimmed) {
+            Some(title) => format!("服务器返回 {}：{}", status.as_u16(), title),
+            None => format!("服务器返回 {}（响应不是 JSON）", status.as_u16()),
+        };
+    }
+    let message: String = trimmed.chars().take(200).collect();
     if message.is_empty() {
         format!("服务器返回 {}", status.as_u16())
     } else {

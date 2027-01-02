@@ -572,6 +572,7 @@ onBeforeUnmount(() => {
         <div v-if="!state.note.external_path" class="ai-visibility-wrap">
           <button
             class="icon-btn"
+            data-guide="visibility"
             :class="{
               'ai-visibility-active': !state.note.ai_visible,
               'ai-visibility-inherited': !state.note.ai_visible && state.note.ai_visibility === 'inherit'

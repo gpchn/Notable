@@ -17,3 +17,12 @@ test('extractStudyProgress falls back to previous progress when marker is missin
   assert.equal(clampStudyProgress('abc'), 0)
   assert.equal(extractStudyProgress('第一次\n<!--notable-progress:20-->\n<!--notable-progress:25-->', 0).progress, 25)
 })
+
+test('extractStudyProgress supports visible progress line markers', () => {
+  const visible = extractStudyProgress('讲清楚了。\n【学习进度】45', 10)
+  assert.equal(visible.content, '讲清楚了。')
+  assert.equal(visible.progress, 45)
+  const plain = extractStudyProgress('继续。\n学习进度：60%', 10)
+  assert.equal(plain.content, '继续。')
+  assert.equal(plain.progress, 60)
+})

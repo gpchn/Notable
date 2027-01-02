@@ -5,6 +5,7 @@ import * as api from '../lib/api.js'
 import { loadVditor } from '../lib/vditorLoader.js'
 import { alertDialog } from '../dialog.js'
 import { stripStudyProgressMarker } from '../lib/studyProgress.js'
+import { parseQuotedContent } from '../lib/studyQuote.js'
 import {
   cleanupMermaidDiagrams,
   renderMermaidDiagrams
@@ -145,6 +146,11 @@ const showThinking = computed(
 const thinkingSeconds = computed(() =>
   Math.max(1, Math.round((props.message.thinking_ms || 0) / 1000))
 )
+const quotedMessage = computed(() =>
+  props.message.role === 'user'
+    ? parseQuotedContent(props.message.content || '')
+    : { quote: '', body: props.message.content || '' }
+)
 
 function openExternal(url) {
   api
@@ -220,6 +226,14 @@ function onHtmlClick(e) {
         @click="onHtmlClick"
       ></div>
       <div v-else-if="message.content" class="bubble">{{ message.content }}</div>
+    </template>
+    <template v-else-if="message.role === 'user'">
+      <div class="bubble user-bubble">
+        <blockquote v-if="quotedMessage.quote" class="msg-quote">
+          {{ quotedMessage.quote }}
+        </blockquote>
+        <div v-if="quotedMessage.body" class="msg-quote-body">{{ quotedMessage.body }}</div>
+      </div>
     </template>
     <div v-else class="bubble">{{ message.content }}</div>
     <div v-if="!editing && showFoot" class="msg-foot">

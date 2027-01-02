@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   state,
   startStudy,
@@ -10,6 +10,7 @@ import {
 } from '../store.js'
 import { useChatScroll } from '../lib/useChatScroll.js'
 import { clampStudyProgress } from '../lib/studyProgress.js'
+import { buildQuotedContent, parseQuotedContent } from '../lib/studyQuote.js'
 import Icon from './Icon.vue'
 import NoteEditor from './NoteEditor.vue'
 import ChatBubble from './ChatBubble.vue'
@@ -17,6 +18,7 @@ import ThinkingTicker from './ThinkingTicker.vue'
 
 const emit = defineEmits(['new-study'])
 const q = ref('')
+const inputEl = ref(null)
 const drafts = new Map()
 const chatEl = ref(null)
 const msgsInner = ref(null)
@@ -27,6 +29,7 @@ const notesEl = ref(null)
 const notice = ref('')
 const repairing = ref(false)
 const selectionAction = ref(null)
+const quoteDraft = ref(null)
 let noticeTimer = null
 let dragStartX = 0
 let dragStartWidth = 0
@@ -54,7 +57,9 @@ async function onRecallStudyMessage(id) {
   const target = state.studyMessages.find((m) => m.id === id)
   const ok = await recallStudyMessage(id)
   if (ok && target && state.studyCurrentId === sid) {
-    q.value = target.content || ''
+    const parsed = parseQuotedContent(target.content || '')
+    q.value = parsed.body
+    quoteDraft.value = parsed.quote ? { text: parsed.quote } : null
     drafts.set(sid, q.value)
   }
 }
@@ -65,6 +70,7 @@ watch(
     if (prevId != null) drafts.set(prevId, q.value)
     q.value = (id != null && drafts.get(id)) || ''
     selectionAction.value = null
+    quoteDraft.value = null
   }
 )
 const notesStyle = computed(() => {
@@ -85,11 +91,17 @@ watch(
 
 function onSend() {
   const text = q.value.trim()
-  if (!text || state.studyLoading || !state.studySession) return
+  const quote = quoteDraft.value?.text || ''
+  if ((!text && !quote) || state.studyLoading || !state.studySession) return
+  const content = buildQuotedContent(text, quote)
   q.value = ''
+  quoteDraft.value = null
   clearSelectionAction()
-  sendStudyMessage(text).then((ok) => {
-    if (ok === false && !q.value) q.value = text
+  sendStudyMessage(content).then((ok) => {
+    if (ok === false && !q.value) {
+      q.value = text
+      quoteDraft.value = quote ? { text: quote } : null
+    }
   })
 }
 
@@ -114,15 +126,43 @@ async function onRepair() {
   }
 }
 
-function appendToNote(content) {
-  const ok = editorRef.value?.appendContent(content)
-  if (!ok) return false
-  notice.value = `已插入「${state.note?.title || '未命名笔记'}」末尾（未保存）`
+function showNotice(text) {
+  notice.value = text
   clearTimeout(noticeTimer)
   noticeTimer = setTimeout(() => {
     notice.value = ''
   }, 2400)
+}
+
+function appendToNote(content) {
+  const ok = editorRef.value?.appendContent(content)
+  if (!ok) return false
   return true
+}
+
+function clearNativeSelection() {
+  clearSelectionAction()
+  window.getSelection()?.removeAllRanges()
+}
+
+async function copySelectedText() {
+  const text = selectionAction.value?.text
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    showNotice('已复制选中内容')
+    clearNativeSelection()
+  } catch (e) {
+    showNotice('复制失败：' + String(e))
+  }
+}
+
+function quoteSelectedText() {
+  const text = selectionAction.value?.text
+  if (!text) return
+  quoteDraft.value = { text }
+  clearNativeSelection()
+  nextTick(() => inputEl.value?.focus())
 }
 
 function clearSelectionAction() {
@@ -154,9 +194,9 @@ function onMsgsSelection() {
     clearSelectionAction()
     return
   }
-  const width = 128
+  const width = 218
   const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.left + rect.width / 2 - width / 2))
-  const top = rect.top > 52 ? rect.top - 36 : Math.min(window.innerHeight - 44, rect.bottom + 8)
+  const top = rect.top > 52 ? rect.top - 38 : Math.min(window.innerHeight - 46, rect.bottom + 8)
   selectionAction.value = { text, left, top }
 }
 
@@ -169,10 +209,7 @@ function onStudyMouseDown(e) {
 function insertSelectionToNote() {
   const text = selectionAction.value?.text
   if (!text) return
-  if (appendToNote(text)) {
-    clearSelectionAction()
-    window.getSelection()?.removeAllRanges()
-  }
+  if (appendToNote(text)) clearNativeSelection()
 }
 
 function startDrag(e) {
@@ -235,6 +272,9 @@ onBeforeUnmount(() => {
         >
       </template>
       <span v-else class="view-title">AI 导学</span>
+      <span v-if="state.studySession" class="study-head-progress-value">
+        {{ studyProgress }}%
+      </span>
       <span
         v-if="state.studySession"
         class="study-head-progress"
@@ -252,8 +292,8 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="!state.studySession" class="empty">
       <div class="empty-icon"><Icon name="study" :size="26" /></div>
-      <p>选一个学习主题，让 AI 边讲边提问，直到你真正掌握。</p>
-      <button class="primary" @click="emit('new-study')">
+      <p data-guide-avoid>选一个学习主题，让 AI 边讲边提问，直到你真正掌握。</p>
+      <button class="primary" data-guide-avoid @click="emit('new-study')">
         <Icon name="plus" :size="15" /> 新建学习
       </button>
     </div>
@@ -294,7 +334,7 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <div v-if="!state.studyLoading && !hasRealMessages" class="study-start">
-                <button class="primary" @click="onStart">
+                <button class="primary" data-guide-avoid @click="onStart">
                   <Icon name="sparkles" :size="14" /> 开始学习
                 </button>
               </div>
@@ -311,23 +351,40 @@ onBeforeUnmount(() => {
             <Icon name="chevron-down" :size="16" />
           </button>
         </div>
-        <div class="ai-input study-input">
-          <input
-            v-model="q"
-            autocomplete="off"
-            placeholder="回答 AI 的问题，或说出你的疑惑…"
-            aria-label="回复 AI 导学"
-            @keydown.enter="onAskEnter"
-          />
-          <button
-            class="send-btn"
-            title="发送"
-            aria-label="发送"
-            :disabled="state.studyLoading || !q.trim()"
-            @click="onSend"
-          >
-            <Icon name="send" :size="16" />
-          </button>
+        <div class="study-input">
+          <div v-if="quoteDraft" class="study-quote-draft">
+            <div class="study-quote-draft-head">
+              <span><Icon name="quote" :size="12" /> 引用 AI 回答</span>
+              <button
+                class="study-quote-remove"
+                title="移除引用"
+                aria-label="移除引用"
+                @click="quoteDraft = null"
+              >
+                <Icon name="x" :size="12" />
+              </button>
+            </div>
+            <div class="study-quote-draft-text">{{ quoteDraft.text }}</div>
+          </div>
+          <div class="ai-input study-input-row">
+            <input
+              ref="inputEl"
+              v-model="q"
+              autocomplete="off"
+              :placeholder="quoteDraft ? '针对引用内容提问（可留空直接发送）…' : '回答 AI 的问题，或说出你的疑惑…'"
+              aria-label="回复 AI 导学"
+              @keydown.enter="onAskEnter"
+            />
+            <button
+              class="send-btn"
+              title="发送"
+              aria-label="发送"
+              :disabled="state.studyLoading || (!q.trim() && !quoteDraft)"
+              @click="onSend"
+            >
+              <Icon name="send" :size="16" />
+            </button>
+          </div>
         </div>
       </div>
       <div
@@ -353,9 +410,16 @@ onBeforeUnmount(() => {
       v-if="selectionAction"
       class="study-selection-action"
       :style="{ left: selectionAction.left + 'px', top: selectionAction.top + 'px' }"
+      @mousedown.prevent
     >
-      <button class="primary" @mousedown.prevent @click="insertSelectionToNote">
+      <button class="selection-action-primary" @click="insertSelectionToNote">
         <Icon name="note" :size="13" /> 插入笔记
+      </button>
+      <button @click="copySelectedText">
+        <Icon name="copy" :size="13" /> 复制
+      </button>
+      <button @click="quoteSelectedText">
+        <Icon name="quote" :size="13" /> 引用
       </button>
     </div>
   </div>

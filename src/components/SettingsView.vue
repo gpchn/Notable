@@ -96,6 +96,7 @@ const cloudServerUrl = ref('')
 const cloudEmail = ref('')
 const cloudPassword = ref('')
 const cloudSnapshots = ref([])
+const cloudError = ref('')
 const cloudBusy = ref(false)
 let cloudSnapshotSeq = 0
 let pendingVerification = null
@@ -370,6 +371,7 @@ async function loadCloudSnapshots() {
   if (!state.cloudSync.logged_in) return
   const seq = ++cloudSnapshotSeq
   const sessionKey = `${state.cloudSync.server_url}|${state.cloudSync.email}`
+  cloudError.value = ''
   try {
     const list = await api.cloudListSnapshots()
     if (
@@ -383,7 +385,7 @@ async function loadCloudSnapshots() {
   } catch (e) {
     if (seq === cloudSnapshotSeq && state.cloudSync.logged_in) {
       cloudSnapshots.value = []
-      error.value = String(e)
+      cloudError.value = String(e)
     }
   }
 }
@@ -471,6 +473,7 @@ async function cloudLogoutNow() {
     pendingVerification = null
     cloud.value = await api.cloudLogout()
     cloudSnapshots.value = []
+    cloudError.value = ''
     forgetQuota('notable')
     if (provider.value === 'notable') {
       quota.value = null
@@ -995,8 +998,9 @@ async function openDataDir() {
     <div class="view-head" data-tauri-drag-region>
       <span class="view-title">设置</span>
     </div>
-    <div class="settings-scroll">
+    <div class="settings-scroll" data-guide="settings-content">
       <div class="settings-page" data-guide="settings-page">
+        <p v-if="error" class="settings-error">{{ error }}</p>
         <div class="settings-group">
           <div class="settings-group-head">
             <span class="settings-group-title">AI 接口</span>
@@ -1444,9 +1448,6 @@ async function openDataDir() {
             </div>
           </div>
           <div class="settings-row">
-            <button class="settings-btn" @click="emit('open-guide')">
-              <Icon name="book-open" :size="13" /> 使用引导
-            </button>
             <button class="settings-btn" :disabled="saving" @click="openDataDir">
               <Icon name="folder" :size="13" /> 打开数据目录
             </button>
@@ -1578,6 +1579,7 @@ async function openDataDir() {
                 </button>
               </span>
             </div>
+            <p v-if="cloudError" class="cloud-error">{{ cloudError }}</p>
             <div v-if="cloudSnapshots.length" class="cloud-snapshots">
               <div v-for="s in cloudSnapshots" :key="s.id" class="cloud-snapshot-row">
                 <span class="cloud-snapshot-meta">
@@ -1669,7 +1671,19 @@ async function openDataDir() {
           </template>
         </div>
 
-        <p v-if="error" class="settings-error">{{ error }}</p>
+        <div class="settings-group" data-guide="settings-help">
+          <span class="settings-group-title">帮助</span>
+          <div class="settings-row">
+            <button
+              class="settings-btn"
+              data-guide="settings-guide"
+              @click="emit('open-guide')"
+            >
+              <Icon name="book-open" :size="13" /> 使用引导
+            </button>
+          </div>
+        </div>
+
         <div v-if="notice" class="settings-actions">
           <span class="settings-saved">{{ notice }}</span>
         </div>

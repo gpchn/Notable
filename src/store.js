@@ -24,7 +24,7 @@ import {
   hasInvalidImageMarkdown
 } from './lib/aiTools.js'
 import { alertDialog, confirmDialog, saveChoiceDialog } from './dialog.js'
-import { extractStudyProgress } from './lib/studyProgress.js'
+import { clampStudyProgress, extractStudyProgress } from './lib/studyProgress.js'
 
 function loadGraphPrefs() {
   try {
@@ -2420,7 +2420,7 @@ async function blockHiddenStudy(session) {
 }
 
 function buildStudyRequest({ session, notesContext, webResults, history, userContent }) {
-  let ctx = `\n\n【本次学习】\n主题：${session.title}\n学习目标：${session.goal || '未指定'}`
+  let ctx = `\n\n【本次学习】\n主题：${session.title}\n学习目标：${session.goal || '未指定'}\n当前学习进度：${clampStudyProgress(session.progress)}%（请本轮重新评估并输出新进度）`
   ctx += `\n\n【用户的学习笔记（根笔记及所有子笔记，只读，不能修改）】\n${notesContext || '（暂无笔记内容）'}`
   if (webResults?.length) {
     ctx +=
@@ -2495,6 +2495,9 @@ async function studyAiReply({ session, sid, history, userContent, searchQuery, m
   const parsed = extractStudyProgress(answer, session.progress || 0)
   answer = parsed.content
   const progress = parsed.progress
+  if (state.studyCurrentId === sid && state.studySession?.id === sid) {
+    state.studySession.progress = progress
+  }
   const assistantId = await api.addStudyMessage(
     sid,
     'assistant',
