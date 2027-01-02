@@ -4,6 +4,7 @@ import { openNote, openStudyNote, state } from '../store.js'
 import * as api from '../lib/api.js'
 import { loadVditor } from '../lib/vditorLoader.js'
 import { alertDialog } from '../dialog.js'
+import { stripStudyProgressMarker } from '../lib/studyProgress.js'
 import {
   cleanupMermaidDiagrams,
   renderMermaidDiagrams
@@ -53,7 +54,7 @@ async function renderMarkdown(md) {
   try {
     const Vditor = await loadVditor()
     if (current !== seq) return
-    const out = await Vditor.md2html(md || '', {
+    const out = await Vditor.md2html(stripStudyProgressMarker(md || ''), {
       cdn: '/vditor',
       mode: 'dark',
       theme: { current: 'dark' },

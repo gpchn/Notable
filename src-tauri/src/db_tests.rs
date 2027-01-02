@@ -680,10 +680,10 @@ fn truncate_messages_removes_from_target_and_resets_empty_chat_title() {
     assert!(list_chat_messages(&conn, sid).unwrap().is_empty());
 
     let study = create_study_session(&conn, "主题", "", None, true).unwrap();
-    let s1 = add_study_message(&conn, study, "user", "q1", "[]", 0).unwrap();
-    add_study_message(&conn, study, "assistant", "a1", "[]", 0).unwrap();
-    let s2 = add_study_message(&conn, study, "user", "q2", "[]", 0).unwrap();
-    add_study_message(&conn, study, "assistant", "a2", "[]", 0).unwrap();
+    let s1 = add_study_message(&conn, study, "user", "q1", "[]", 0, None).unwrap();
+    add_study_message(&conn, study, "assistant", "a1", "[]", 0, None).unwrap();
+    let s2 = add_study_message(&conn, study, "user", "q2", "[]", 0, None).unwrap();
+    add_study_message(&conn, study, "assistant", "a2", "[]", 0, None).unwrap();
     truncate_study_messages(&conn, study, s2).unwrap();
     let smsgs = list_study_messages(&conn, study).unwrap();
     assert_eq!(smsgs.len(), 2);
@@ -763,7 +763,7 @@ fn study_session_creates_note_and_collects_subtree_notes() {
     assert!(ctx.contains("标注引用存活范围"));
     assert!(!ctx.contains("不应出现"));
 
-    add_study_message(&conn, sid, "user", "讲讲借用", "[]", 0).unwrap();
+    add_study_message(&conn, sid, "user", "讲讲借用", "[]", 0, None).unwrap();
     add_study_message(
         &conn,
         sid,
@@ -771,11 +771,13 @@ fn study_session_creates_note_and_collects_subtree_notes() {
         "借用分两种",
         r#"[{"title":"Rust Book","url":"https://doc.rust-lang.org"}]"#,
         0,
+        Some(42),
     )
     .unwrap();
     let msgs = list_study_messages(&conn, sid).unwrap();
     assert_eq!(msgs.len(), 2);
     assert_eq!(msgs[1].sources[0]["url"], "https://doc.rust-lang.org");
+    assert_eq!(list_study_sessions(&conn).unwrap()[0].progress, 42);
     assert!(study_notes_context(&conn, 999_999).unwrap().is_empty());
 
     let existing = mk(&conn, "已有笔记", None);
@@ -928,7 +930,7 @@ fn add_chat_message_title_rules_and_studies_missing_sessions() {
             .title,
         "已有标题"
     );
-    assert!(add_study_message(&conn, 999, "user", "x", "[]", 0).is_err());
+    assert!(add_study_message(&conn, 999, "user", "x", "[]", 0, None).is_err());
     let root = mk(&conn, "学习根", None);
     assert!(set_study_root_note(&conn, 999, root).is_err());
 }

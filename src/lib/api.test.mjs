@@ -154,7 +154,7 @@ const cases = [
   [
     () => api.addStudyMessage(2, 'assistant', 'answer', [{ title: 't', url: 'u' }]),
     'add_study_message',
-    { sessionId: 2, role: 'assistant', content: 'answer', sources: [{ title: 't', url: 'u' }], thinkingMs: 0 }
+    { sessionId: 2, role: 'assistant', content: 'answer', sources: [{ title: 't', url: 'u' }], thinkingMs: 0, progress: null }
   ],
   [
     () => api.truncateStudyMessages(2, 9),

@@ -996,7 +996,7 @@ async function openDataDir() {
       <span class="view-title">设置</span>
     </div>
     <div class="settings-scroll">
-      <div class="settings-page">
+      <div class="settings-page" data-guide="settings-page">
         <div class="settings-group">
           <div class="settings-group-head">
             <span class="settings-group-title">AI 接口</span>

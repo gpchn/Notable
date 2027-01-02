@@ -106,6 +106,7 @@ pub struct StudySession {
     pub goal: String,
     pub root_note_id: i64,
     pub web_search: bool,
+    pub progress: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -234,6 +235,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS notes(
            goal TEXT NOT NULL DEFAULT '',
            root_note_id INTEGER NOT NULL,
            web_search INTEGER NOT NULL DEFAULT 1,
+           progress INTEGER NOT NULL DEFAULT 0,
            created_at INTEGER NOT NULL,
            updated_at INTEGER NOT NULL
          );
@@ -324,6 +326,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "cards", "uid", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "chat_messages", "thinking_ms", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "study_messages", "thinking_ms", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "study_sessions", "progress", "INTEGER NOT NULL DEFAULT 0")?;
     for table in ["notes", "boards", "columns", "cards"] {
         backfill_uids(conn, table)?;
     }
@@ -1919,7 +1922,7 @@ pub fn truncate_study_messages(
 
 pub fn list_study_sessions(conn: &Connection) -> rusqlite::Result<Vec<StudySession>> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, goal, root_note_id, web_search, created_at, updated_at FROM study_sessions ORDER BY updated_at DESC, id DESC",
+        "SELECT id, title, goal, root_note_id, web_search, progress, created_at, updated_at FROM study_sessions ORDER BY updated_at DESC, id DESC",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(StudySession {
@@ -1928,8 +1931,9 @@ pub fn list_study_sessions(conn: &Connection) -> rusqlite::Result<Vec<StudySessi
             goal: r.get(2)?,
             root_note_id: r.get(3)?,
             web_search: r.get::<_, i64>(4)? != 0,
-            created_at: r.get(5)?,
-            updated_at: r.get(6)?,
+            progress: r.get::<_, i64>(5)?,
+            created_at: r.get(6)?,
+            updated_at: r.get(7)?,
         })
     })?;
     rows.collect()
@@ -2034,6 +2038,7 @@ pub fn add_study_message(
     content: &str,
     sources: &str,
     thinking_ms: i64,
+    progress: Option<i64>,
 ) -> rusqlite::Result<i64> {
     let tx = conn.unchecked_transaction()?;
     let exists: Option<i64> = tx
@@ -2052,10 +2057,18 @@ pub fn add_study_message(
         params![session_id, role, content, sources, thinking_ms.max(0), now],
     )?;
     let id = tx.last_insert_rowid();
-    tx.execute(
-        "UPDATE study_sessions SET updated_at=?2 WHERE id=?1",
-        params![session_id, now],
-    )?;
+    if let Some(progress) = progress.filter(|_| role == "assistant") {
+        let progress = progress.clamp(0, 100);
+        tx.execute(
+            "UPDATE study_sessions SET updated_at=?2, progress=?3 WHERE id=?1",
+            params![session_id, now, progress],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE study_sessions SET updated_at=?2 WHERE id=?1",
+            params![session_id, now],
+        )?;
+    }
     tx.commit()?;
     Ok(id)
 }

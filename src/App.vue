@@ -1117,6 +1117,13 @@ function closeGuide() {
   } catch {}
 }
 
+async function startGuide() {
+  if (state.view === 'settings') await setView('settings')
+  if (state.view !== 'notes') await setView('notes')
+  if (state.view === 'notes') sidebarOpen.value = true
+  guideOpen.value = true
+}
+
 onMounted(async () => {
   window.addEventListener('resize', refreshMaximized)
   window.addEventListener('keydown', onKeydown)
@@ -1168,7 +1175,7 @@ onMounted(async () => {
     const cliPath = await api.takeCliOpenFile()
     if (cliPath) await openExternalFile(cliPath)
   } catch {}
-  if (ready && !guideSeen()) guideOpen.value = true
+  if (ready && !guideSeen()) await startGuide()
 })
 
 onBeforeUnmount(() => {
@@ -1213,6 +1220,7 @@ onBeforeUnmount(() => {
           :aria-pressed="state.view === v"
           :title="label"
           :aria-label="label"
+          :data-guide="'nav-' + v"
           @click="setView(v)"
         >
           <Icon :name="icon" :size="19" />
@@ -1224,6 +1232,7 @@ onBeforeUnmount(() => {
           :aria-pressed="state.view === 'settings'"
           title="设置"
           aria-label="设置"
+          data-guide="nav-settings"
           @click="setView('settings')"
         >
           <Icon name="settings" :size="19" />
@@ -1269,6 +1278,7 @@ onBeforeUnmount(() => {
                   class="icon-btn"
                   title="新建笔记"
                   aria-label="新建笔记"
+                  data-guide="new-note"
                   @click="newNote(null)"
                 >
                   <Icon name="plus" :size="14" />
@@ -1788,7 +1798,7 @@ onBeforeUnmount(() => {
         @keydown.right.prevent="nudge(16)"
       ></div>
       <main class="main" :class="{ 'with-resizer': sidebarOpen && state.view !== 'settings' }">
-        <div v-if="state.mode === 'notes'" class="editor-bar">
+        <div v-if="state.mode === 'notes'" class="editor-bar" data-guide="editor-bar">
           <div ref="tabsEl" class="tabs" @wheel="onTabsWheel">
             <div
               v-for="t in tabs"
@@ -1890,7 +1900,7 @@ onBeforeUnmount(() => {
         <AiPanel v-else-if="state.mode === 'ai'" />
         <StudyView v-else-if="state.mode === 'study'" @new-study="studyModalOpen = true" />
         <GraphView v-else-if="state.mode === 'graph'" />
-        <SettingsView v-else-if="state.mode === 'settings'" @open-guide="guideOpen = true" />
+        <SettingsView v-else-if="state.mode === 'settings'" @open-guide="startGuide" />
       </main>
     </div>
     <div

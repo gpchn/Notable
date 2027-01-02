@@ -264,9 +264,9 @@ cmd!(rename_study_session(id: i64, title: String) -> () => |conn| db::rename_stu
 cmd!(delete_study_session(id: i64) -> () => |conn| db::delete_study_session(&conn, id));
 cmd!(set_study_root_note(id: i64, root_note_id: i64) -> () => |conn| db::set_study_root_note(&conn, id, root_note_id));
 cmd!(list_study_messages(session_id: i64) -> Vec<db::StoredMessage> => |conn| db::list_study_messages(&conn, session_id));
-cmd!(add_study_message(session_id: i64, role: String, content: String, sources: Option<serde_json::Value>, thinking_ms: Option<i64>) -> i64 => |conn| {
+cmd!(add_study_message(session_id: i64, role: String, content: String, sources: Option<serde_json::Value>, thinking_ms: Option<i64>, progress: Option<i64>) -> i64 => |conn| {
     let sources = sources.unwrap_or_else(|| serde_json::json!([])).to_string();
-    db::add_study_message(&conn, session_id, &role, &content, &sources, thinking_ms.unwrap_or(0))
+    db::add_study_message(&conn, session_id, &role, &content, &sources, thinking_ms.unwrap_or(0), progress)
 });
 cmd!(study_notes_context(root_note_id: i64) -> db::StudyContext => |conn| db::study_notes_context_info(&conn, root_note_id));
 

@@ -153,8 +153,22 @@ export const deleteStudySession = (id) => invoke('delete_study_session', { id })
 export const setStudyRootNote = (id, rootNoteId) =>
   invoke('set_study_root_note', { id, rootNoteId })
 export const listStudyMessages = (sessionId) => invoke('list_study_messages', { sessionId })
-export const addStudyMessage = (sessionId, role, content, sources = [], thinkingMs = 0) =>
-  invoke('add_study_message', { sessionId, role, content, sources, thinkingMs })
+export const addStudyMessage = (
+  sessionId,
+  role,
+  content,
+  sources = [],
+  thinkingMs = 0,
+  progress = null
+) =>
+  invoke('add_study_message', {
+    sessionId,
+    role,
+    content,
+    sources,
+    thinkingMs,
+    progress
+  })
 export const truncateStudyMessages = (sessionId, fromMessageId) =>
   invoke('truncate_study_messages', { sessionId, fromMessageId })
 export const studyNotesContext = (rootNoteId) =>

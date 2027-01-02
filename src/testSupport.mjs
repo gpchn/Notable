@@ -137,7 +137,7 @@ function createBackend() {
     session.updated_at = time
     return id
   }
-  const studyMessage = (sessionId, role, content, sources = [], thinkingMs = 0) => {
+  const studyMessage = (sessionId, role, content, sources = [], thinkingMs = 0, progress = null) => {
     const session = data.studySessions.get(sessionId)
     if (!session) throw new Error('session not found')
     const id = nextId()
@@ -151,6 +151,10 @@ function createBackend() {
       thinking_ms: thinkingMs,
       created_at: time
     })
+    if (role === 'assistant' && progress != null) {
+      const n = Number(progress)
+      session.progress = Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0
+    }
     session.updated_at = time
     return id
   }
@@ -456,6 +460,7 @@ function createBackend() {
           goal: a.goal || '',
           root_note_id: root,
           web_search: Boolean(a.webSearch),
+          progress: 0,
           created_at: time,
           updated_at: time
         })
@@ -492,7 +497,14 @@ function createBackend() {
         )
         return null
       case 'add_study_message':
-        return studyMessage(a.sessionId, a.role, a.content, a.sources || [], a.thinkingMs || 0)
+        return studyMessage(
+          a.sessionId,
+          a.role,
+          a.content,
+          a.sources || [],
+          a.thinkingMs || 0,
+          a.progress ?? null
+        )
       case 'study_notes_context': {
         const root = active(a.rootNoteId)
         const rootHidden = Boolean(root && !isVisible(root))

@@ -24,6 +24,7 @@ import {
   hasInvalidImageMarkdown
 } from './lib/aiTools.js'
 import { alertDialog, confirmDialog, saveChoiceDialog } from './dialog.js'
+import { extractStudyProgress } from './lib/studyProgress.js'
 
 function loadGraphPrefs() {
   try {
@@ -2491,14 +2492,18 @@ async function studyAiReply({ session, sid, history, userContent, searchQuery, m
     .slice(0, 4)
     .filter((r) => r.url)
     .map((r) => ({ title: r.title || r.url, url: r.url }))
+  const parsed = extractStudyProgress(answer, session.progress || 0)
+  answer = parsed.content
+  const progress = parsed.progress
   const assistantId = await api.addStudyMessage(
     sid,
     'assistant',
     answer,
     sources,
-    streamMsg.thinking_ms || 0
+    streamMsg.thinking_ms || 0,
+    progress
   )
-  return { assistantId, answer, sources, streamMsg }
+  return { assistantId, answer, sources, streamMsg, progress }
 }
 
 export async function startStudy() {
@@ -2520,7 +2525,7 @@ export async function startStudy() {
     const userContent = `请开始本次学习。主题：${session.title}。${
       session.goal ? `我的目标：${session.goal}。` : ''
     }请先用 2–3 句给出本次学习路线图，再直接讲清第一个核心概念并配一个直觉解释或例子，最后可选一个低压力确认问题；不要一次讲太多，也不要求我立刻回答。`
-    const { assistantId, answer, sources, streamMsg } = await studyAiReply({
+    const { assistantId, answer, sources, streamMsg, progress } = await studyAiReply({
       session,
       sid,
       history: [],
@@ -2535,6 +2540,9 @@ export async function startStudy() {
       sources,
       thinking_ms: streamMsg?.thinking_ms || 0
     })
+    if (state.studyCurrentId === sid && state.studySession?.id === sid) {
+      state.studySession.progress = progress
+    }
     await refreshStudySessions()
     return true
   } catch (e) {
@@ -2623,7 +2631,7 @@ export async function sendStudyMessage(rawText) {
     const userId = await api.addStudyMessage(sid, 'user', content, [])
     messages.push({ id: userId, role: 'user', content, sources: [] })
     const searchQuery = `${session.title} ${content}`.trim()
-    const { assistantId, answer, sources, streamMsg } = await studyAiReply({
+    const { assistantId, answer, sources, streamMsg, progress } = await studyAiReply({
       session,
       sid,
       history,
@@ -2638,6 +2646,9 @@ export async function sendStudyMessage(rawText) {
       sources,
       thinking_ms: streamMsg?.thinking_ms || 0
     })
+    if (state.studyCurrentId === sid && state.studySession?.id === sid) {
+      state.studySession.progress = progress
+    }
     await refreshStudySessions()
     return true
   } catch (e) {

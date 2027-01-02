@@ -2196,6 +2196,38 @@ button.danger:hover {
   min-height: 0;
   position: relative;
 }
+.study-progress-row {
+  height: 28px;
+  flex: 0 0 28px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px;
+  background: var(--bg);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.study-progress-label { flex: 0 0 auto; white-space: nowrap; }
+.study-progress-track {
+  flex: 1;
+  min-width: 60px;
+  height: 6px;
+  background: var(--panel-3);
+  overflow: hidden;
+}
+.study-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width var(--ease);
+}
+.study-progress-value {
+  flex: 0 0 auto;
+  min-width: 34px;
+  text-align: right;
+  color: var(--accent-ink);
+  font-variant-numeric: tabular-nums;
+}
 .study-work { flex: 1; display: flex; min-height: 0; min-width: 0; position: relative; }
 .study-chat { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 .study-msgs { padding: 12px 20px; }
@@ -2303,49 +2335,67 @@ button.danger:hover {
 .embedded-crumbs .crumb.current { color: var(--faint); }
 
 .new-study-modal { width: 500px; max-width: calc(100vw - 48px); }
-.guide-modal { width: 560px; max-width: calc(100vw - 48px); gap: 16px; }
-.guide-head { display: flex; align-items: center; justify-content: space-between; }
-.guide-step-label { font-size: 12px; color: var(--muted); }
-.guide-hero { display: flex; align-items: center; gap: 12px; }
-.guide-icon {
-  width: 40px;
-  height: 40px;
-  flex: 0 0 40px;
-  display: grid;
-  place-items: center;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
+.guide-layer { position: fixed; inset: 0; z-index: 300; pointer-events: none; }
+.guide-block {
+  position: fixed;
+  z-index: 300;
+  background: rgba(0, 0, 0, 0.58);
+  pointer-events: auto;
 }
-.guide-hero h3 { margin: 0; }
-.guide-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
+.guide-full-block { inset: 0; }
+.guide-spotlight {
+  position: fixed;
+  z-index: 301;
+  border: 2px solid var(--accent);
+  box-shadow: 0 0 0 1px rgba(97, 175, 239, 0.35), 0 0 24px rgba(97, 175, 239, 0.4);
+  pointer-events: none;
+}
+.guide-hole-blocker { position: fixed; z-index: 301; background: transparent; pointer-events: auto; }
+.guide-tooltip {
+  position: fixed;
+  z-index: 302;
+  width: 340px;
+  max-width: calc(100vw - 24px);
+  padding: 14px 16px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 10px;
+  pointer-events: auto;
 }
-.guide-list li {
-  position: relative;
-  padding-left: 16px;
-  font-size: 13px;
-  line-height: 1.65;
-  color: var(--ink-2);
+.guide-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.guide-step-label { font-size: 11.5px; color: var(--muted); }
+.guide-exit {
+  padding: 2px 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  background: transparent;
 }
-.guide-list li::before {
-  content: '';
-  position: absolute;
-  left: 2px;
-  top: 9px;
-  width: 5px;
-  height: 5px;
-  background: var(--accent);
+.guide-exit:hover { color: var(--ink); background: var(--panel-2); }
+.guide-tooltip h3 { margin: 0; font-size: 16px; color: var(--ink); letter-spacing: -0.01em; }
+.guide-body { margin: 0; font-size: 13px; line-height: 1.65; color: var(--ink-2); }
+.guide-action-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--accent-ink);
 }
-.guide-footer { display: flex; align-items: center; gap: 12px; padding-top: 4px; }
+.guide-footer { display: flex; align-items: center; gap: 12px; padding-top: 2px; }
 .guide-dots { display: flex; gap: 6px; }
 .guide-dot { width: 7px; height: 7px; background: var(--panel-3); }
 .guide-dot.active { background: var(--accent); }
 .guide-actions { display: flex; gap: 8px; margin-left: auto; }
+.guide-actions button { padding: 5px 12px; font-size: 12.5px; }
+.guide-reopen {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+}
 .study-note-trigger {
   width: 100%;
   height: 36px;

@@ -9,6 +9,7 @@ import {
   recallStudyMessage
 } from '../store.js'
 import { useChatScroll } from '../lib/useChatScroll.js'
+import { clampStudyProgress } from '../lib/studyProgress.js'
 import Icon from './Icon.vue'
 import NoteEditor from './NoteEditor.vue'
 import ChatBubble from './ChatBubble.vue'
@@ -35,6 +36,7 @@ const savedWidth = Number(localStorage.getItem('notable.studyNoteWidth'))
 const noteWidth = ref(Number.isFinite(savedWidth) && savedWidth >= 240 ? savedWidth : null)
 
 const hasRealMessages = computed(() => state.studyMessages.some((m) => !m.error))
+const studyProgress = computed(() => clampStudyProgress(state.studySession?.progress))
 const lastStudyUserId = computed(() => {
   for (let i = state.studyMessages.length - 1; i >= 0; i--) {
     const m = state.studyMessages[i]
@@ -221,7 +223,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="study-view" @mousedown="onStudyMouseDown">
+  <div class="study-view" data-guide="study-view" @mousedown="onStudyMouseDown">
     <div class="view-head study-head" data-tauri-drag-region>
       <template v-if="state.studySession">
         <span class="view-title">{{ state.studySession.title }}</span>
@@ -233,6 +235,24 @@ onBeforeUnmount(() => {
         >
       </template>
       <span v-else class="view-title">AI 导学</span>
+    </div>
+    <div
+      v-if="state.studySession"
+      class="study-progress-row"
+      :title="`AI 评估当前学习进度：${studyProgress}%`"
+    >
+      <span class="study-progress-label">学习进度</span>
+      <span
+        class="study-progress-track"
+        role="progressbar"
+        aria-label="学习进度"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        :aria-valuenow="studyProgress"
+      >
+        <span class="study-progress-fill" :style="{ width: studyProgress + '%' }"></span>
+      </span>
+      <span class="study-progress-value">{{ studyProgress }}%</span>
     </div>
     <div v-if="!state.studySession" class="empty">
       <div class="empty-icon"><Icon name="study" :size="26" /></div>

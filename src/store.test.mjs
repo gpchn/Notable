@@ -1370,6 +1370,7 @@ test('study sessions persist turns, always search, repair and delete keep notes'
   assert.equal(state.studyCurrentId, id)
   assert.equal(state.studySession.title, 'Rust 所有权')
   assert.equal(state.studySession.web_search, true)
+  assert.equal(state.studySession.progress, 0)
   assert.equal(state.studyMessages.length, 1)
   assert.equal(state.studyMessages[0].role, 'assistant')
   assert.equal(state.studyMessages[0].sources[0].url, 'https://example.com')
@@ -1383,6 +1384,19 @@ test('study sessions persist turns, always search, repair and delete keep notes'
   assert.equal(callsOf('web_search').length, beforeSearch + 1)
   assert.equal(state.studyMessages.length, 3)
   assert.equal(state.studyMessages[2].sources[0].url, 'https://example.com')
+
+  await withBackend(
+    {
+      ai_chat: () =>
+        '已经理解所有权规则。\n\n<!--notable-progress: 65 -->'
+    },
+    async () => {
+      await sendStudyMessage('我理解了，因为值只能有一个所有者')
+    }
+  )
+  assert.equal(state.studySession.progress, 65)
+  assert.ok(!state.studyMessages.at(-1).content.includes('notable-progress'))
+  assert.ok(state.studyMessages.at(-1).content.includes('已经理解所有权规则'))
 
   const noteCount = backend.data.notes.size
   await deleteStudySession(id)
